@@ -23,6 +23,37 @@ html[data-density="spacious"] [data-pane-root] {
 /* ---------------------------------------------------------------- page width */
 html[data-width="full"] [data-pane-root] .page { max-width: none; }
 
+/* ---------------------------------------------------------------- resizing: the menu, table columns, pop-ups
+   (App.tsx nav-grip, components/layout/ColumnResize.tsx, components/ui/Overlay.tsx) */
+.nav-grip { position: absolute; top: 0; bottom: 0; right: -4px; width: 8px; z-index: 5; cursor: col-resize; touch-action: none; }
+.nav-grip::after, .col-grip::after, .ov-edge::after {
+  content: ""; position: absolute; border-radius: 2px; background: transparent; transition: background .15s;
+}
+.nav-grip::after { top: 0; bottom: 0; left: 3px; width: 2px; }
+.nav-grip:hover::after, .nav-grip:active::after { background: var(--color-sky-500); }
+.col-grip { position: fixed; width: 10px; z-index: 95; cursor: col-resize; touch-action: none; }
+.col-grip::after { top: 15%; bottom: 15%; left: 4px; width: 2px; background: color-mix(in oklab, var(--color-sky-500) 45%, transparent); }
+.col-grip:hover::after, .col-grip:active::after { top: 0; bottom: 0; background: var(--color-sky-500); }
+table[data-cols-sized] > * > tr > :is(th, td) { overflow: hidden; text-overflow: ellipsis; }
+.ov-edge { position: absolute; z-index: 5; touch-action: none; }
+.ov-edge-left { top: 0; bottom: 0; left: -4px; width: 8px; cursor: col-resize; }
+.ov-edge-right { top: 16px; bottom: 16px; right: 0; width: 8px; cursor: col-resize; }
+.ov-edge-bottom { left: 16px; right: 16px; bottom: 0; height: 8px; cursor: row-resize; }
+.ov-edge-corner { right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize; }
+.ov-edge-left::after { top: 0; bottom: 0; left: 3px; width: 2px; }
+.ov-edge-right::after { top: 0; bottom: 0; right: 2px; width: 2px; }
+.ov-edge-bottom::after { left: 0; right: 0; bottom: 2px; height: 2px; }
+.ov-edge-corner::after { right: 3px; bottom: 3px; width: 8px; height: 8px; border-radius: 0 0 4px 0;
+  border-right: 2px solid var(--color-slate-600); border-bottom: 2px solid var(--color-slate-600); }
+.ov-edge:not(.ov-edge-corner):hover::after, .ov-edge:not(.ov-edge-corner):active::after { background: var(--color-sky-500); }
+.ov-edge-corner:hover::after { border-color: var(--color-sky-500); }
+@media (max-width: 640px) { .ov-edge, .col-grip { display: none; } }
+
+/* ---------------------------------------------------------------- find on this page (components/search/PageFind.tsx) */
+[data-find-hide] { display: none !important; }
+::highlight(brt-find) { background-color: rgb(251 191 36 / .42); color: inherit; }
+::highlight(brt-find-current) { background-color: rgb(249 115 22 / .85); color: #fff; }
+
 /* ---------------------------------------------------------------- two pages side by side */
 .split-view {
   display: grid; grid-template-columns: minmax(0, var(--split-a, 1fr)) 10px minmax(0, var(--split-b, 1fr));
@@ -96,12 +127,67 @@ html[data-docked] [data-pane-root] { margin-right: calc(var(--dock-w) / var(--ap
     var(--app-bg);
   background-attachment: fixed;
 }
-[data-app-nav] {
-  background: linear-gradient(180deg, color-mix(in oklab, var(--color-sky-500) 6%, var(--app-panel)) 0%, var(--app-panel) 45%) !important;
+/* ---------------------------------------------------------------- the shell (App.tsx)
+   A solid accent top bar with white text, a clean side menu with a "you" card, light-tinted active items and a
+   floating assistant button. The bar's colours are written out (#fff), not Tailwind's, so they stay white in
+   every theme; the menus that open from it keep the theme's own colours. */
+:root, [data-theme] {
+  --shell-head: color-mix(in oklab, var(--color-sky-600) 72%, var(--app-panel)); /* dark themes: a deep accent */
+  --shell-brand: color-mix(in oklab, #000 16%, var(--shell-head));
 }
-[data-app-nav] [aria-current="page"] {
-  background: linear-gradient(90deg, color-mix(in oklab, var(--color-sky-500) 20%, transparent), color-mix(in oklab, var(--a2-500) 6%, transparent)) !important;
+[data-theme="light"] {
+  --shell-head: color-mix(in oklab, var(--color-sky-500) 90%, #fff); /* light: the accent, a touch softened */
+  --shell-brand: color-mix(in oklab, #000 9%, var(--shell-head));
 }
+.shell-head { background: var(--shell-head); color: #fff;
+  box-shadow: 0 1px 0 rgb(0 0 0 / .08), 0 6px 18px -10px color-mix(in oklab, var(--shell-head) 70%, transparent); }
+.shell-brand { background: var(--shell-brand); }
+.shell-head .shell-dim { color: rgb(255 255 255 / .74); }
+.shell-btn { display: inline-flex; align-items: center; color: #fff; border-radius: 10px; transition: background-color .15s; }
+.shell-btn:hover, .shell-btn[aria-expanded="true"] { background: rgb(255 255 255 / .16); }
+.shell-btn-solid { background: rgb(255 255 255 / .18); }
+.shell-btn-solid:hover { background: rgb(255 255 255 / .28); }
+/* the bar's icon buttons (bell, theme, log out, Layout) - their own classes are for an ordinary surface */
+.shell-head :is(.shell-icon, .pk-view-button) { color: rgb(255 255 255 / .92) !important; border-color: rgb(255 255 255 / .3) !important; background: transparent !important; }
+.shell-head :is(.shell-icon, .pk-view-button):is(:hover, [aria-expanded="true"]) { color: #fff !important; background: rgb(255 255 255 / .16) !important; }
+.shell-head .pk-view-button { height: 40px; }
+.shell-head .pk-badge { background: #fff; color: var(--shell-brand); }
+.shell-search { color: rgb(255 255 255 / .82); background: rgb(255 255 255 / .15); border: 1px solid rgb(255 255 255 / .2); transition: background-color .15s; }
+.shell-search:hover { color: #fff; background: rgb(255 255 255 / .24); }
+.shell-kbd { padding: 1px 6px; font-size: 11px; font-weight: 600; color: rgb(255 255 255 / .85); border: 1px solid rgb(255 255 255 / .32); border-radius: 6px; }
+.shell-divider { background: rgb(255 255 255 / .3); }
+.shell-avatar { color: #fff; background: rgb(255 255 255 / .22); box-shadow: 0 0 0 2px rgb(255 255 255 / .4); }
+.shell-env > span { color: #7c2d12 !important; background: #fff7ed !important; border-color: transparent !important; }
+
+/* the side menu */
+[data-app-nav] { background: var(--app-panel); }
+.shell-usercard {
+  background:
+    radial-gradient(circle at 96% 4%, color-mix(in oklab, var(--color-sky-500) 8%, transparent) 0 30%, transparent 31%),
+    radial-gradient(circle at 72% 118%, color-mix(in oklab, var(--color-teal-500) 9%, transparent) 0 38%, transparent 39%),
+    color-mix(in oklab, var(--color-sky-500) 5%, var(--app-panel));
+  border: 1px solid color-mix(in oklab, var(--color-sky-500) 12%, var(--color-slate-800));
+}
+.shell-nav-item[aria-current="page"] { color: var(--color-sky-500); background: color-mix(in oklab, var(--color-sky-500) 12%, transparent); font-weight: 600; }
+
+/* the floating assistant button */
+.shell-fab { color: #fff; background: linear-gradient(135deg, var(--color-sky-500), var(--a2-600));
+  box-shadow: 0 12px 28px -10px color-mix(in oklab, var(--a2-600) 75%, transparent), 0 0 0 4px color-mix(in oklab, var(--color-sky-500) 14%, transparent);
+  transition: transform .15s, box-shadow .15s; }
+.shell-fab:hover { transform: translateY(-2px) scale(1.03); }
+.shell-fab-dot { background: #22c55e; border: 2px solid #fff; }
+@media (prefers-reduced-motion: reduce) { .shell-fab { transition: none; } .shell-fab:hover { transform: none; } }
+
+/* the Classic (light) look is flat and quiet: no ambient glow or card sheen, solid primary buttons, plain table heads */
+[data-theme="light"] { --glow-a: 0%; --glow-b: 0%; }
+[data-theme="light"] [data-app-body] { background: var(--app-bg); }
+[data-theme="light"] [data-pk-pane]:not([class*="bg-gradient"]):not([class*="bg-linear"]):not([data-pk-dock]) { background-image: none; }
+[data-theme="light"] :is(button, a, label):is(.bg-sky-600, .bg-sky-500) {
+  background-image: none; box-shadow: 0 1px 2px rgb(15 23 42 / .14);
+}
+[data-theme="light"] :is(button, a, label):is(.bg-sky-600, .bg-sky-500):hover:not(:disabled) { filter: brightness(1.06); box-shadow: 0 2px 6px rgb(15 23 42 / .16); }
+[data-theme="light"] [data-pane-root] thead tr { background: #f8fafc; }
+[data-theme="light"] [data-pane-root] thead th { color: #475569; }
 
 /* a card with an open menu (role="menu") rises above the cards after it - a blurred or animated card is its own
    stacking layer, so a menu's own z-index would otherwise lose to the next card in the page */

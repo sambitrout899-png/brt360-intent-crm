@@ -29,10 +29,19 @@ die()  { printf '\033[31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 ram_mb()   { awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo; }
 avail_mb() { awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo; }
 
+# the largest GPU's memory in MB (0: no NVIDIA GPU)
+vram_mb() {
+  command -v nvidia-smi >/dev/null 2>&1 || { echo 0; return; }
+  nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1 | tr -dc 0-9 || echo 0
+}
+
 # Small enough to answer in seconds on CPU, big enough to follow the CRM's JSON prompts.
+# On a GPU: as big as its memory holds (Qwen 2.5, so a fine-tuned GGUF keeps its chat template).
 pick_base() {
-  local ram cores; ram="$(ram_mb)"; cores="$(nproc)"
-  if   (( ram < 6000 ));                    then echo "qwen2.5:1.5b-instruct"
+  local ram cores vram; ram="$(ram_mb)"; cores="$(nproc)"; vram="$(vram_mb)"; vram="${vram:-0}"
+  if   (( vram >= 20000 ));                 then echo "qwen2.5:14b-instruct"
+  elif (( vram >= 7000 ));                  then echo "qwen2.5:7b-instruct"
+  elif (( ram < 6000 ));                    then echo "qwen2.5:1.5b-instruct"
   elif (( ram < 16000 || cores < 8 ));      then echo "qwen2.5:3b-instruct"
   else                                           echo "qwen2.5:7b-instruct"
   fi
@@ -74,15 +83,23 @@ cmd_install() {
     echo "Ollama already installed: $(ollama --version 2>/dev/null | head -1)"
   fi
 
-  step "Configuring the model server (localhost only, kept in memory, one request at a time)"
+  # a GPU answers several users at once; a CPU one at a time
+  local parallel="${PARALLEL:-1}" gpu_opts=""
+  if (( $(vram_mb) >= 7000 )); then
+    parallel="${PARALLEL:-2}"
+    # flash attention + 8-bit context cache: about half the memory per request, so the whole model stays on the GPU
+    gpu_opts=$'Environment="OLLAMA_FLASH_ATTENTION=1"\nEnvironment="OLLAMA_KV_CACHE_TYPE=q8_0"'
+  fi
+  step "Configuring the model server (localhost only, kept in memory, $parallel request(s) at a time)"
   $SUDO mkdir -p /etc/systemd/system/ollama.service.d
   $SUDO tee /etc/systemd/system/ollama.service.d/brt360.conf >/dev/null <<EOF
 [Service]
 Environment="OLLAMA_HOST=$HOST"
 Environment="OLLAMA_KEEP_ALIVE=24h"
-Environment="OLLAMA_NUM_PARALLEL=1"
+Environment="OLLAMA_NUM_PARALLEL=$parallel"
 Environment="OLLAMA_MAX_LOADED_MODELS=1"
 Environment="OLLAMA_CONTEXT_LENGTH=$CONTEXT"
+$gpu_opts
 EOF
   $SUDO systemctl daemon-reload
   $SUDO systemctl enable ollama >/dev/null 2>&1 || true

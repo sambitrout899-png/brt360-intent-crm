@@ -93,6 +93,31 @@ class OmOrderDetail(Base):
     installation_address: Mapped[str | None] = mapped_column(String(400), nullable=True)
 
 
+class B2cJourney(Base):
+    """A consumer order's guided journey (crm_core/b2c_journey.py, eTOM Order Handling - app/etom.py): which stage it
+    is at, what was done (by whom, when), what was reserved (number, SIM / network resources), the prepaid advance
+    and the SIM's shipping."""
+
+    __tablename__ = "b2c_journeys"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"))
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), unique=True)
+    service_type: Mapped[str] = mapped_column(String(20), default="fixed")  # fixed / fixed_voip / mobile
+    payment_type: Mapped[str] = mapped_column(String(20), default="postpaid")  # prepaid / postpaid
+    sim_type: Mapped[str] = mapped_column(String(20), default="")  # physical / esim (mobile)
+    stage: Mapped[str] = mapped_column(String(30), default="configure")
+    done_json: Mapped[str] = mapped_column(Text, default="[]")  # [{stage, at, by, note}]
+    selection_json: Mapped[str] = mapped_column(Text, default="{}")  # msisdn, iccid, imsi, resources ...
+    advance_due: Mapped[float] = mapped_column(Float, default=0.0)
+    advance_paid: Mapped[float] = mapped_column(Float, default=0.0)
+    shipping: Mapped[str] = mapped_column(String(20), default="")  # needed / skipped / shipped / ""
+    shipping_json: Mapped[str] = mapped_column(Text, default="{}")
+    approval_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(default=utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+
+
 class OmLine(Base):
     """One line of a quote or an order."""
 

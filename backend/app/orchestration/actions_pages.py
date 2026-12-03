@@ -26,6 +26,26 @@ def build_int103_steps(db: Session, tenant_id: int, execution_id: int, entities:
         changes: list[str] = []
         engine = None
         instruction = str(entities.get("instruction") or "").strip()
+        if str(entities.get("target") or "") == "draft":
+            # the Page Designer's assistant: the reviewed changes go into the page's draft (published only when asked)
+            from app.crm_core import page_versions
+
+            ops = entities.get("ops") if isinstance(entities.get("ops"), list) else None
+            if ops is None:
+                current = page_versions.draft(db, tenant_id, key)
+                shown = current["draft"] or current["page"]
+                plan = page_service.plan_page(db, tenant_id, found["entity_type"], found["segment"], instruction, key, shown["layout"])
+                ops, engine = plan["ops"], plan["engine"]
+            if not ops:
+                raise ValueError("I couldn't tell what to change on the page")
+            actor = int(entities["_actor_user_id"]) if entities.get("_actor_user_id") else None
+            state = page_versions.apply_ops(db, tenant_id, key, ops, actor, str(entities.get("note") or ""))
+            changes = page_service.describe_page_ops(ops, page_service.catalog(db, tenant_id, found["entity_type"], found["segment"]))
+            published = any(o.get("op") == "publish" for o in ops)
+            event_bus.publish(db, execution_id, "page.drafted", {"page_key": key, "changes": len(changes), "published": published})
+            return {"page_key": key, "page": found["name"], "entity_type": found["entity_type"], "segment": found["segment"], "changes": changes,
+                    "engine": engine, "target": "draft", "published": published, "has_draft": state["has_draft"],
+                    "live_version": state["live_version"]}
         if instruction:
             plan = page_service.plan_page(db, tenant_id, found["entity_type"], found["segment"], instruction, key)
             if not plan["ops"]:

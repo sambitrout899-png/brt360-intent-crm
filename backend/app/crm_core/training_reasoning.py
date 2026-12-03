@@ -234,6 +234,84 @@ def intents(per_template: int, seed: int = 11) -> Iterator[tuple[str, str]]:
                                        "confidence": 0.9, "alternatives": []}, ensure_ascii=False)
 
 
+# records the agent's goal planner takes from a named customer's own (orchestration/goal_planner.py) - the model
+# only has to read the action; it must not invent the number or ask for it
+PLANNER_FILLS = {"party_id", "lead_id", "opportunity_id", "quote_id", "order_id", "asset_id", "ticket_id", "work_order_id",
+                 "proposal_id", "msisdn", "invoice"}
+_NAMED = ["{label} for {company}", "{company}: {lower}", "please {lower} for {company}", "can you {lower} for {company}",
+          "{lower} - customer {company}", "for {company}, {lower}"]
+
+
+def customer_named(per_intent: int = 3, seed: int = 17) -> Iterator[tuple[str, str]]:
+    """Requests that name the customer and no record number ("Swap the SIM for Mu Mobile") - the right reading is the
+    action alone: the planner fills its records from the customer's. For every built-in intent whose required records
+    the planner can fill."""
+    from app.crm_core import training_data as td
+    from app.intent_engine.intent_registry import BUILTIN
+
+    rnd = random.Random(seed)
+    for code, meta in sorted(BUILTIN.items()):
+        required = required_of(code)
+        records = [k for k in required if k in PLANNER_FILLS]
+        if not records or any(k not in PLANNER_FILLS and k not in ("decision", "action") for k in required):
+            continue
+        label = meta.label
+        for template in rnd.sample(_NAMED, min(per_intent, len(_NAMED))):
+            company = rnd.choice(td._COMPANIES)
+            text = _polite(td._typo(template.format(label=label, lower=label[:1].lower() + label[1:], company=company), rnd), rnd)
+            said = ", ".join(_say(k) for k in records)
+            yield text, json.dumps({"rationale": f"Asks to {label[:1].lower()}{label[1:]} for {company}. The {said} comes from {company}'s own "
+                                                 f"records - not given here, not invented, not asked for.",
+                                    "intent_type": code, "entities": {}, "confidence": 0.9, "alternatives": []}, ensure_ascii=False)
+
+
+def journal_plans(db, tenant_id: int | None) -> Iterator[dict[str, Any]]:
+    """Real chains that ran to the end (the assistant's journal) - what users ask, planned the way that worked."""
+    from app.crm_core import training_data as td
+    from app.intent_engine.intent_registry import BUILTIN
+    from app.orchestration import agent
+    from app.orchestration.agent_scorecard import _rows
+
+    if tenant_id is None:
+        return
+    catalog = planning_catalog()
+    seen: set[str] = set()
+    for row in _rows(db, tenant_id, 2000):
+        steps = [c for c in row["steps"] if c in BUILTIN]
+        key = " ".join((row["request"] or "").lower().split())
+        if row["outcome"] not in ("done", "executed") or len(steps) < 2 or len(steps) != len(row["steps"]) or key in seen:
+            continue
+        seen.add(key)
+        out = [{"text": BUILTIN[c].label, "intent_type": c, "entities": {}, "why": f"{BUILTIN[c].label}."} for c in steps]
+        yield td._example(agent._PLAN_PROMPT, agent.plan_prompt(catalog, row["request"], None, tuple(steps)), json.dumps({"steps": out}, ensure_ascii=False))
+
+
+def catalog_examples(per_template: int = 2, seed: int = 21) -> dict[str, Any]:
+    """Phrasings for the command bar's catalog (orchestration/command_catalog.py, via the capability
+    training.command_examples): every template rendered with realistic values, the customer-named forms, the
+    multi-step goals, the vague requests and the out-of-scope ones - the same material the model is trained on."""
+    from app.crm_core import training_data as td
+
+    rnd = random.Random(seed)
+    templates: dict[str, list[str]] = {}
+    for code, items in td._T + EXTRA_TEMPLATES:
+        for text_t, _ent in items:
+            for _ in range(per_template):
+                text = text_t.format(**td._fill(rnd))
+                if text not in templates.setdefault(code, []):
+                    templates[code].append(text)
+    named: dict[str, list[str]] = {}
+    for text, answer in customer_named(2, seed):
+        named.setdefault(json.loads(answer)["intent_type"], []).append(text)
+    goals = []
+    for parts, steps in GOALS:
+        slots = td._fill(rnd)
+        goals.append({"text": ", then ".join(p.format(**slots) for p in parts), "steps": [code for code, _ in steps]})
+    return {"templates": templates, "named": named, "goals": goals,
+            "ambiguous": [{"text": t, "intent": c, "alternatives": alts, "why": why} for t, c, _e, alts, _conf, why in AMBIGUOUS],
+            "unknown": [{"text": t, "why": why} for t, why in UNKNOWN]}
+
+
 def planning_catalog() -> dict[str, dict[str, Any]]:
     """Every built-in action as the planning agent lists it (code -> label, description, fields)."""
     from app.intent_engine.intent_registry import BUILTIN

@@ -21,7 +21,6 @@ from app.crm_core import approval_service, page_service, process_service
 from app.crm_core.approval_service import DEFAULT_SEED_TEMPLATES
 from app.db import SessionLocal
 from app.models.approval import ApprovalChainTemplate, ApprovalChainTier
-from app.models.assurance import Technician
 from app.models.auth import User, UserRole
 from app.models.catalog import BundleCompatibilityRule, ProductSpecification
 from app.models.crm import TerritoryRule
@@ -67,12 +66,8 @@ TERRITORY_RULES = [
     ("ALL", "Unassigned Pool"),
 ]
 
-TECHNICIANS = [
-    # name, skills (comma-separated), region
-    ("Dev Prakash", "fiber_install,network", "North"),
-    ("Simran Kaur", "fiber_install,network,mobile", "South"),
-    ("general", "general", "ALL"),
-]
+# No field engineers are seeded: engineers are the users holding the Installer Engineer position or the Network Team role
+# (crm_core/fs_roster.py). The sample engineers once seeded here are retired by the roster.
 
 
 def get_or_create_tenant(db, slug: str, name: str, vertical: TenantVertical = TenantVertical.both) -> Tenant:
@@ -105,10 +100,6 @@ def seed_reference_data(db, tenant_id: int) -> None:
         for region, owner_name in TERRITORY_RULES:
             db.add(TerritoryRule(tenant_id=tenant_id, region=region, owner_name=owner_name))
 
-    if db.query(Technician).filter(Technician.tenant_id == tenant_id).count() == 0:
-        for name, skills, region in TECHNICIANS:
-            db.add(Technician(tenant_id=tenant_id, name=name, skills=skills, region=region, status="available"))
-
     new_approval_chains = db.query(ApprovalChainTemplate).filter(ApprovalChainTemplate.tenant_id == tenant_id).count() == 0
     if new_approval_chains:
         for name, segment, min_pct, max_pct, tiers in DEFAULT_SEED_TEMPLATES:
@@ -131,6 +122,11 @@ def seed_reference_data(db, tenant_id: int) -> None:
     # The standard B2B/B2C prospect and lead fields (Page Designer) - only
     # keys the tenant has no field for yet; a tenant's own field is kept.
     page_service.seed_defaults(db, tenant_id)
+    # The out-of-the-box fulfillment plans (B2B / B2C fixed line, with VoIP, mobile - prepaid and postpaid);
+    # only the ones the tenant doesn't have - a plan its admin changed is kept as it is.
+    from app.orchestration import fulfillment_engine
+
+    fulfillment_engine.ensure_standard(db, tenant_id)
     # A new tenant's default approval steps get a position each, so an admin
     # only has to put people in it (until then anyone allowed to approve
     # decides them, as before). Existing tenants' steps are never re-bound
@@ -162,6 +158,9 @@ def seed() -> None:
         # of the Page Designer - only keys it has no field for yet.
         for other in db.query(Tenant).all():
             page_service.seed_defaults(db, other.id)
+            from app.orchestration import fulfillment_engine
+
+            fulfillment_engine.ensure_standard(db, other.id)  # existing organizations get the out-of-the-box plans too
             from app.crm_core import abo_service
             abo_service.backfill(db, other.id)
 
@@ -185,7 +184,7 @@ def seed() -> None:
         print(
             f"Seeded tenant '{tenant.slug}' (id={tenant.id}) with {len(ATOMIC_PRODUCTS)} product specifications, "
             f"{len(COMPATIBILITY_RULES)} compatibility rules, {len(TERRITORY_RULES)} territory rules, "
-            f"{len(TECHNICIANS)} technicians, {len(DEFAULT_SEED_TEMPLATES)} approval chain templates, "
+            f"{len(DEFAULT_SEED_TEMPLATES)} approval chain templates, "
             f"{len(DEFAULT_IDENTITY_PROVIDERS)} identity verification providers."
         )
         print(

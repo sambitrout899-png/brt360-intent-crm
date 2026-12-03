@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { pageForm, type FormField, type PageForm } from "../../api/client";
+import { pageForm, relatedRows, type FormField, type PageForm, type RelatedRows } from "../../api/client";
+import type { PageProblems } from "../../api/types";
 import { useWorkspace } from "../../workspace";
 import { INPUT_CLS } from "../intent/intentUi";
 import { checkForm } from "./pageRules";
@@ -100,50 +101,226 @@ export function PageFormView({
   onChange,
   skip = [],
   record,
+  extra,
 }: {
   form: PageForm;
   values: Record<string, unknown>;
   onChange: (key: string, value: unknown) => void;
   skip?: string[];
   record?: { entityType: string; id: number } | null;
+  /** what the server found (the form's pre-check, a refused save) - placed under the field it is about */
+  extra?: PageProblems;
 }) {
-  const problems = useMemo(() => checkForm(form, values), [form, values]);
+  const problems = useMemo(() => placeProblems(form, checkForm(form, values), extra, skip), [form, values, extra, skip]);
   const general = problems[""] ?? [];
+  // sections given a tab are shown on that tab; the others always show, above the tabs
+  const tabs = useMemo(() => [...new Set(form.sections.map((s) => s.tab).filter(Boolean) as string[])], [form.sections]);
+  const [tab, setTab] = useState<string>("");
+  const current = tabs.includes(tab) ? tab : tabs[0] ?? "";
+  // a tab holding a field with a problem shows that it does
+  const tabWithProblem = (t: string) => form.sections.some((s) => s.tab === t && s.fields.some((f) => (problems[f.key]?.length ?? 0) > 0));
+  const section = (s: PageForm["sections"][number]) => {
+    const fields = s.fields.filter((f) => !skip.includes(f.key));
+    if (!fields.length) return null;
+    const buttons = fields.filter((f) => f.kind === "button");
+    const cols = s.columns === 1 ? "" : s.columns === 3 ? "sm:grid-cols-2 lg:grid-cols-3" : "sm:grid-cols-2";
+    const full = s.columns === 1 ? "" : s.columns === 3 ? "sm:col-span-2 lg:col-span-3" : "sm:col-span-2";
+    const body = (
+      <div className={`grid gap-3 ${cols}`}>
+        {fields.filter((f) => f.kind !== "button").map((f) =>
+          f.kind === "text" ? (
+            <p key={f.key} className={`whitespace-pre-line rounded-lg bg-slate-800/40 px-3 py-2 text-xs text-slate-300 ${full}`}>{f.text}</p>
+          ) : f.kind === "related" ? (
+            <div key={f.key} className={full}><RelatedList field={f} record={record ?? null} /></div>
+          ) : (
+            <div key={f.key} className={f.span === "full" ? full : ""} data-problem={problems[f.key]?.length ? "true" : undefined}>
+              <PageFieldControl field={f} value={values[f.key]} problems={problems[f.key]} onChange={(v) => onChange(f.key, v)} />
+            </div>
+          )
+        )}
+        {buttons.length > 0 && record !== undefined && (
+          <div className={`flex flex-wrap gap-2 ${full}`}>
+            {buttons.map((b) => <PageButton key={b.key} field={b} record={record} />)}
+          </div>
+        )}
+      </div>
+    );
+    if (s.collapsed) {
+      return (
+        <details key={s.title} className="rounded-xl border border-slate-800 bg-slate-950/40 p-3">
+          <summary className="cursor-pointer text-[11px] font-bold uppercase tracking-wide text-slate-400">{s.title}</summary>
+          <div className="mt-3">{body}</div>
+        </details>
+      );
+    }
+    return (
+      <fieldset key={s.title} className="rounded-xl border border-slate-800 bg-slate-950/40 p-3">
+        <legend className="px-1 text-[11px] font-bold uppercase tracking-wide text-slate-400">{s.title}</legend>
+        {body}
+      </fieldset>
+    );
+  };
   return (
     <div className="space-y-3">
-      {form.sections.map((s) => {
-        const fields = s.fields.filter((f) => !skip.includes(f.key));
-        if (!fields.length) return null;
-        const buttons = fields.filter((f) => f.kind === "button");
-        return (
-          <fieldset key={s.title} className="rounded-xl border border-slate-800 bg-slate-950/40 p-3">
-            <legend className="px-1 text-[11px] font-bold uppercase tracking-wide text-slate-400">{s.title}</legend>
-            <div className={`grid gap-3 ${s.columns === 1 ? "" : "sm:grid-cols-2"}`}>
-              {fields.filter((f) => f.kind !== "button").map((f) =>
-                f.kind === "text" ? (
-                  <p key={f.key} className="whitespace-pre-line rounded-lg bg-slate-800/40 px-3 py-2 text-xs text-slate-300 sm:col-span-2">{f.text}</p>
-                ) : (
-                  <div key={f.key} className={f.span === "full" ? "sm:col-span-2" : ""}>
-                    <PageFieldControl field={f} value={values[f.key]} problems={problems[f.key]} onChange={(v) => onChange(f.key, v)} />
-                  </div>
-                )
-              )}
-              {buttons.length > 0 && record !== undefined && (
-                <div className="flex flex-wrap gap-2 sm:col-span-2">
-                  {buttons.map((b) => <PageButton key={b.key} field={b} record={record} />)}
-                </div>
-              )}
-            </div>
-          </fieldset>
-        );
-      })}
-      {general.map((p) => (
-        <p key={p} className="text-xs text-red-400">
-          {p}
-        </p>
-      ))}
+      {general.length > 0 && (
+        <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300" role="alert" data-problem="true">
+          {general.map((p) => <p key={p}>⚠ {p}</p>)}
+        </div>
+      )}
+      {form.sections.filter((s) => !s.tab).map(section)}
+      {tabs.length > 0 && (
+        <div className="space-y-3">
+          <div className="thin-scroll flex gap-1 overflow-x-auto border-b border-slate-800" role="tablist">
+            {tabs.map((t) => (
+              <button key={t} type="button" role="tab" aria-selected={t === current} onClick={() => setTab(t)}
+                className={`-mb-px shrink-0 border-b-2 px-3 py-1.5 text-xs font-semibold ${t === current ? "border-sky-500 text-sky-200" : "border-transparent text-slate-400 hover:text-slate-200"}`}>
+                {t}{tabWithProblem(t) && <span className="ml-1 text-red-400">•</span>}
+              </button>
+            ))}
+          </div>
+          {form.sections.filter((s) => s.tab === current).map(section)}
+        </div>
+      )}
     </div>
   );
+}
+
+function shownValue(f: FormField): string {
+  const v = f.value;
+  if (v === null || v === undefined || v === "") return "—";
+  if (typeof v === "boolean" || v === "true" || v === "false") return String(v) === "true" ? "Yes" : "No";
+  if (Array.isArray(v)) return v.join(", ") || "—";
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
+
+/** A record shown as its published page - the sections, names, order, tabs and columns the Page Designer set, fields
+ * from related records (joined) with their live values, related-record lists and notes. Read-only. */
+export function PageReadView({ form, record }: { form: PageForm; record: { entityType: string; id: number } }) {
+  const tabs = useMemo(() => [...new Set(form.sections.map((s) => s.tab).filter(Boolean) as string[])], [form.sections]);
+  const [tab, setTab] = useState("");
+  const current = tabs.includes(tab) ? tab : tabs[0] ?? "";
+  const section = (s: PageForm["sections"][number]) => {
+    const fields = s.fields.filter((f) => f.kind !== "button");
+    if (!fields.length) return null;
+    const cols = s.columns === 1 ? "" : s.columns === 3 ? "sm:grid-cols-2 lg:grid-cols-3" : "sm:grid-cols-2";
+    const full = s.columns === 1 ? "" : s.columns === 3 ? "sm:col-span-2 lg:col-span-3" : "sm:col-span-2";
+    const body = (
+      <div className={`grid gap-x-4 gap-y-2 ${cols}`}>
+        {fields.map((f) =>
+          f.kind === "text" ? (
+            <p key={f.key} className={`whitespace-pre-line rounded-lg bg-slate-800/40 px-3 py-2 text-xs text-slate-300 ${full}`}>{f.text}</p>
+          ) : f.kind === "related" ? (
+            <div key={f.key} className={full}><RelatedList field={f} record={record} /></div>
+          ) : (
+            <div key={f.key} className={`min-w-0 ${f.span === "full" ? full : ""}`}>
+              <p className="text-[11px] text-slate-500" title={f.help || undefined}>{f.label}</p>
+              <p className={`break-words text-sm ${shownValue(f) === "—" ? "text-slate-600" : "text-slate-200"}`}>{shownValue(f)}</p>
+            </div>
+          ),
+        )}
+      </div>
+    );
+    return s.collapsed ? (
+      <details key={s.title} className="rounded-lg border border-slate-800 p-3">
+        <summary className="cursor-pointer text-[11px] font-bold uppercase tracking-wide text-slate-400">{s.title}</summary>
+        <div className="mt-2">{body}</div>
+      </details>
+    ) : (
+      <section key={s.title} className="rounded-lg border border-slate-800 p-3">
+        <h4 className="mb-2 text-[11px] font-bold uppercase tracking-wide text-slate-400">{s.title}</h4>
+        {body}
+      </section>
+    );
+  };
+  return (
+    <div className="space-y-2">
+      {form.sections.filter((s) => !s.tab).map(section)}
+      {tabs.length > 0 && (
+        <div className="space-y-2">
+          <div className="thin-scroll flex gap-1 overflow-x-auto border-b border-slate-800" role="tablist">
+            {tabs.map((t) => (
+              <button key={t} type="button" role="tab" aria-selected={t === current} onClick={() => setTab(t)}
+                className={`-mb-px shrink-0 border-b-2 px-3 py-1.5 text-xs font-semibold ${t === current ? "border-sky-500 text-sky-200" : "border-transparent text-slate-400 hover:text-slate-200"}`}>{t}</button>
+            ))}
+          </div>
+          {form.sections.filter((s) => s.tab === current).map(section)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A list of related records on a record's page (a customer's orders, a site's surveys) - read when the record is open. */
+export function RelatedList({ field, record }: { field: FormField; record: { entityType: string; id: number } | null }) {
+  const [data, setData] = useState<RelatedRows | null>(null);
+  const [problem, setProblem] = useState("");
+  useEffect(() => {
+    if (!record || !field.relation) return;
+    let live = true;
+    relatedRows(record.entityType, record.id, field.relation, field.columns ?? [], field.limit ?? 10)
+      .then((d) => live && setData(d))
+      .catch(() => live && setProblem("Could not read the related records"));
+    return () => {
+      live = false;
+    };
+  }, [record?.entityType, record?.id, field.relation, (field.columns ?? []).join(","), field.limit]); // eslint-disable-line react-hooks/exhaustive-deps
+  return (
+    <div className="rounded-lg border border-slate-800">
+      <div className="flex items-center gap-2 border-b border-slate-800 px-3 py-1.5">
+        <span className="text-xs font-semibold text-slate-200">{field.label || data?.label || "Related records"}</span>
+        {data && <span className="rounded-full bg-slate-800 px-1.5 text-[10px] text-slate-400">{data.total}</span>}
+      </div>
+      {!record ? (
+        <p className="px-3 py-2 text-[11px] text-slate-500">The related records show here when a record is open{field.columns?.length ? ` - columns: ${field.columns.join(", ")}` : ""}.</p>
+      ) : problem ? (
+        <p className="px-3 py-2 text-[11px] text-red-300">{problem}</p>
+      ) : !data ? (
+        <p className="px-3 py-2 text-[11px] text-slate-500">Loading…</p>
+      ) : data.rows.length === 0 ? (
+        <p className="px-3 py-2 text-[11px] text-slate-500">None yet.</p>
+      ) : (
+        <div className="thin-scroll overflow-x-auto">
+          <table className="w-full min-w-[420px] text-left text-xs">
+            <thead className="text-[10px] uppercase tracking-wider text-slate-500">
+              <tr><th className="px-3 py-1">{data.entity_label}</th>{data.columns.map((c) => <th key={c.key} className="px-2 py-1">{c.label}</th>)}</tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {data.rows.map((r) => (
+                <tr key={r.id}>
+                  <td className="px-3 py-1.5 text-slate-200">{r.title}</td>
+                  {data.columns.map((c) => <td key={c.key} className="px-2 py-1.5 text-slate-300">{r.values[c.key] === null || r.values[c.key] === undefined ? "—" : String(r.values[c.key])}</td>)}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {data.total > data.rows.length && <p className="px-3 py-1 text-[10px] text-slate-500">{data.rows.length} of {data.total} shown</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The page's own checks per field, plus what the server found: by field key, or - a message such as "ID proof
+ * number must be 12 digits" - under the field whose label it names. A field the page already flags keeps the page's
+ * words (the server's would say the same twice). What names no field shows at the top of the page, not the bottom. */
+function placeProblems(form: PageForm, own: Record<string, string[]>, extra: PageProblems | undefined, skip: string[]): Record<string, string[]> {
+  const out: Record<string, string[]> = { ...own };
+  const fields = form.sections.flatMap((s) => s.fields).filter((f) => f.kind !== "button" && f.kind !== "text" && f.kind !== "related" && !skip.includes(f.key));
+  const keys = new Set(fields.map((f) => f.key));
+  const add = (key: string, msg: string) => {
+    if (key && (own[key]?.length ?? 0) > 0) return;
+    if (!(out[key] ?? []).includes(msg)) out[key] = [...(out[key] ?? []), msg];
+  };
+  for (const [key, messages] of Object.entries(extra?.byKey ?? {})) for (const m of messages) add(keys.has(key) ? key : "", m);
+  // longest label first: "ID proof number" before "ID proof"
+  const byLabel = [...fields].sort((a, b) => b.label.length - a.label.length);
+  for (const m of extra?.loose ?? []) {
+    const lower = m.toLowerCase();
+    const hit = byLabel.find((f) => f.label && lower.includes(f.label.toLowerCase()));
+    add(hit ? hit.key : "", m);
+  }
+  return out;
 }
 
 /** The "details" field of an intent form: the page the Page Designer set up
@@ -155,6 +332,8 @@ export default function PageDetailsInput({
   value,
   outer,
   onChange,
+  problems,
+  hide = [],
 }: {
   entity: string;
   segment: string | null;
@@ -162,6 +341,10 @@ export default function PageDetailsInput({
   value: unknown;
   outer: Record<string, unknown>;
   onChange: (v: Record<string, unknown>) => void;
+  /** the server's problems with the page's fields - each shown under its field */
+  problems?: PageProblems;
+  /** fields of the page left off here - they don't apply (e.g. installation details for a mobile-only order) */
+  hide?: string[];
 }) {
   const [form, setForm] = useState<PageForm | null>(null);
   const [error, setError] = useState("");
@@ -198,7 +381,8 @@ export default function PageDetailsInput({
       <PageFormView
         form={form}
         values={merged}
-        skip={asked}
+        skip={[...asked, ...hide]}
+        extra={problems}
         onChange={(key, v) => {
           const next = { ...details };
           if (v === "" || v === null) delete next[key];

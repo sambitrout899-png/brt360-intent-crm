@@ -12,6 +12,13 @@ NOTICE_PERIOD_DAYS = 30
 EARLY_TERMINATION_FEE_RATE = 0.5  # fraction of remaining contract value
 
 
+def party_has_orders(db, tenant_id: int, party_id: int) -> bool:
+    """Whether a customer/prospect has any order (capability "orders.party_has_orders")."""
+    from app.models.orders import Order
+
+    return db.query(Order.id).filter(Order.tenant_id == tenant_id, Order.party_id == party_id).first() is not None
+
+
 def decompose_tasks(composition: str) -> list[str]:
     """Which provisioning tasks an order needs, based on its bundle composition."""
     tasks = ["billing"]

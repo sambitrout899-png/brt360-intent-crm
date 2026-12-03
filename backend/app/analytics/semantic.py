@@ -30,6 +30,7 @@ from app.models.catalog import ProductOffering
 from app.models.comms import CmCreditAlert, CmFraudAlert, CmInvoice, CmPayment, CmSurvey, CmUsage
 from app.models.crm import Lead, Opportunity, Party, PartyProfile, Quote
 from app.models.fulfillment import Asset, Proposal
+from app.models.lead_tracking import LeadGeo
 from app.models.orders import BillingAccount, Order, OrderItem, OrderProfile
 
 GRAINS = ("year", "quarter", "month", "week", "day", "weekday", "hour")
@@ -164,9 +165,14 @@ def _computed() -> dict[str, list[Computed]]:
             Computed("propensity_band", "Propensity band", "dimension", ("propensity_score",),
                      lambda r: _band(r["propensity_score"], (0.4, 0.7, 2), ("Low (<0.4)", "Medium (0.4-0.7)", "High (0.7+)"))),
             Computed("age_days", "Age (days)", "number", ("created_at",), lambda r: _days(r["created_at"], _now()), "days"),
+            # averaged, the share of leads qualified into a deal ("conversion rate by source")
+            Computed("conversion_pct", "Conversion rate %", "number", ("status",), lambda r: 100.0 if _status(r["status"]) == "qualified" else 0.0, "pct"),
         ],
         "opportunity": [
             Computed("is_won", "Won", "bool", ("stage",), lambda r: _status(r["stage"]) == "won"),
+            # averaged, the share of closed deals won ("win rate by owner") - open deals count for neither
+            Computed("win_pct", "Win rate %", "number", ("stage",),
+                     lambda r: 100.0 if _status(r["stage"]) == "won" else 0.0 if _status(r["stage"]) in LOST_STAGES else None, "pct"),
             Computed("is_closed", "Closed", "bool", ("stage",), lambda r: _status(r["stage"]) in ("won", "lost")),
             Computed("age_days", "Age (days)", "number", ("created_at",), lambda r: _days(r["created_at"], _now()), "days"),
             Computed("cycle_days", "Sales cycle (days)", "number", ("created_at", "updated_at", "stage"),
@@ -239,6 +245,9 @@ def _customer(on: Callable[[dict[str, Any]], Any]) -> list[Join]:
     ]
 
 
+_GEO = ("country", "state", "district", "city", "locality", "postal_code")  # where a lead is (crm_core/lead_tracking_service.py)
+
+
 def entities() -> dict[str, Entity]:
     c = _computed()
     out = [
@@ -246,11 +255,13 @@ def entities() -> dict[str, Entity]:
             Join("profile", "Profile", PartyProfile, lambda a: a["profile"].party_id == a[""].id, ("segment", "account_status", "industry")),
             Join("billing", "Billing account", BillingAccount, lambda a: a["billing"].party_id == a[""].id, ("status", "rate_plan", "balance")),
         ], c["party"], ("party", "id"), "party", {"": ("party",)}, "billing.balance", "Every customer and prospect, B2B and B2C"),
-        Entity("lead", "Leads", Lead, "created_at", _customer(lambda a: a["customer"].id == a[""].party_id),
+        Entity("lead", "Leads", Lead, "created_at", [*_customer(lambda a: a["customer"].id == a[""].party_id),
+                                                     Join("geo", "Location", LeadGeo, lambda a: a["geo"].lead_id == a[""].id, _GEO)],
                c["lead"], ("lead", "id"), "lead", {"": ("lead",), "customer": ("party",)}, None, "Leads with their source, owner and propensity"),
         Entity("opportunity", "Opportunities", Opportunity, "created_at", [
             Join("lead", "Lead", Lead, lambda a: a["lead"].id == a[""].lead_id, ("source", "region", "owner_name", "propensity_score")),
             *_customer(lambda a: a["customer"].id == a["lead"].party_id),
+            Join("geo", "Location", LeadGeo, lambda a: a["geo"].lead_id == a[""].lead_id, _GEO),
         ], c["opportunity"], ("opportunity", "id"), "opportunity", {"": ("opportunity",), "customer": ("party",)}, None,
             "The sales pipeline: stages, products, cycle time"),
         Entity("quote", "Quotes", Quote, "created_at", [

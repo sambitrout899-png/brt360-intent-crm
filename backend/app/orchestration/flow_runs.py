@@ -124,7 +124,7 @@ def resume(db: Session, run: FlowRun, branch: str) -> dict[str, Any]:
     savepoint = db.begin_nested()
     try:
         summary = flow_engine.run_flow(db, run.tenant_id, run.execution_id, flow, ctx, resume={
-            "graph": json.loads(run.graph_json), "node_id": run.node_id, "branch": branch,
+            "graph": json.loads(run.graph_json), "node_id": run.node_id, "branch": branch, "run_id": run.id,
             "trace": state.get("trace") or [], "caught": state.get("caught") or [], "touched": state.get("touched") or []})
         _follow_up(db, run, summary, ctx)
         savepoint.commit()

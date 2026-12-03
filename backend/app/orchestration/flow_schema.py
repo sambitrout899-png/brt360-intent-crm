@@ -65,7 +65,7 @@ _INTENT_INPUTS: dict[str, list[str]] = {
     "INT-111": ["order_id", "asset_id", "asset_operation", "quantity", "pricing_attributes", "technical_attributes", "target_site", "promotion", "due_date", "reason"],
     "INT-112": ["asset_ids", "party_id", "current_offering", "asset_operation", "quantity", "pricing_attributes", "promotion", "due_date"],
     "INT-113": ["asset_id", "as_of"],
-    "INT-114": ["asset_id", "order_id", "asset_operation", "quantity", "pricing_attributes", "technical_attributes", "target_site", "promotion", "due_date"],
+    "INT-114": ["asset_id", "asset_operation", "quantity", "pricing_attributes", "technical_attributes", "target_site", "promotion", "due_date"],
     "INT-115": ["quote_number"],
     "INT-116": ["quote_id", "override_price", "reason", "remove_override"],
     "INT-117": ["order_id", "fulfillment_pattern"],
@@ -84,7 +84,7 @@ _INTENT_INPUTS: dict[str, list[str]] = {
     "INT-09": ["order_id", "action", "decision"],
     "INT-10": ["description", "company_name", "sla_class"],
     "INT-11": ["ticket_id"],
-    "INT-12": ["ticket_id", "order_id", "required_skill", "region", "scheduled_window"],
+    "INT-12": ["ticket_id", "order_id", "technician", "start", "force", "required_skill", "region", "scheduled_window"],
     "INT-13": ["party_id", "id_number", "id_type", "provider"],
     "INT-14": ["order_id", "site_label"],
     "INT-15": ["name", "email", "phone"],
@@ -102,7 +102,8 @@ _INTENT_INPUTS: dict[str, list[str]] = {
     "INT-27": ["work_order_id", "signature"],
     "INT-28": ["work_order_id", "document_ref"],
     "INT-29": ["entity_type", "entity_id"],
-    "INT-30": ["quote_id", "requested_discount_pct", "quantity"],
+    "INT-30": ["quote_id", "offering_name", "quantity", "pricing_attributes", "technical_attributes", "requested_discount_pct",
+               "discount_justification", "service_term_months", "site_address", "reason"],
     "INT-31": ["entity_type", "entity_id", "action", "to_state", "reasoning"],
     "INT-32": ["entity_type", "entity_id", "to_user", "to_position", "to_department", "include_related", "reason"],
     "INT-33": ["instruction"],
@@ -139,6 +140,21 @@ _INTENT_INPUTS.update(_BK_FLOW_FIELDS)
 from app.intent_engine.record_intents import FLOW_FIELDS as _RC_FLOW_FIELDS, RESULTS as _RC_RESULTS  # noqa: E402
 
 _INTENT_INPUTS.update(_RC_FLOW_FIELDS)
+from app.intent_engine.catalog_intents import FLOW_FIELDS as _PM_FLOW_FIELDS, RESULTS as _PM_RESULTS  # noqa: E402
+
+_INTENT_INPUTS.update(_PM_FLOW_FIELDS)
+from app.intent_engine.svcops_intents import FLOW_FIELDS as _SO_FLOW_FIELDS, RESULTS as _SO_RESULTS  # noqa: E402
+
+_INTENT_INPUTS.update(_SO_FLOW_FIELDS)
+from app.intent_engine.revision_intents import FLOW_FIELDS as _RV_FLOW_FIELDS, RESULTS as _RV_RESULTS  # noqa: E402
+
+_INTENT_INPUTS.update(_RV_FLOW_FIELDS)
+from app.intent_engine.material_intents import FLOW_FIELDS as _MM_FLOW_FIELDS, RESULTS as _MM_RESULTS  # noqa: E402
+
+_INTENT_INPUTS.update(_MM_FLOW_FIELDS)
+from app.intent_engine.performance_intents import FLOW_FIELDS as _PI_FLOW_FIELDS, RESULTS as _PI_RESULTS  # noqa: E402
+
+_INTENT_INPUTS.update(_PI_FLOW_FIELDS)
 _INTENT_INPUTS.update({
     'TRN-01': ['name', 'description', 'curriculum', 'details'],
     'TRN-02': ['program_id', 'curriculum'],
@@ -147,6 +163,11 @@ _INTENT_INPUTS.update({
     'TRN-05': ['registration_id', 'attendance'],
     'TRN-06': [],
 })
+
+def intent_inputs(code: str) -> list[str]:
+    """The fields a built-in intent takes ([] when unknown)."""
+    return list(_INTENT_INPUTS.get(code) or [])
+
 
 _INPUT_VALUES: dict[str, list[str] | str] = {
     "decision": ["approve", "reject", "conditional"],
@@ -169,7 +190,9 @@ _INTENT_RESULTS: dict[str, dict[str, list[str]]] = {
     "INT-49": {"party_id": [], "eligible": [], "not_eligible": [], "needs_first": [], "owns": []},
     "INT-07": {"order_id": [], "party_id": [], "service_account_id": [], "monthly_price": [], "status": []},
     "INT-106": {"order_id": [], "order_item_id": [], "asset_id": [], "party_id": [], "product_offering_id": [], "offering_name": [], "status": [], "unit_price": [], "discount_pct": [], "net_unit_price": [], "configuration_request": []},
-    "INT-107": {"order_id": [], "order_item_id": [], "asset_id": [], "operation": [], "status": [], "orchestration_ref": []},
+    "INT-107": {"order_id": [], "order_item_id": [], "asset_id": [], "operation": [], "status": [], "orchestration_ref": [],
+                # a B2B change that alters the price goes to the quote process (crm_core/change_quote.py)
+                "route": ["order", "quote"], "quote_id": [], "opportunity_id": []},
     "INT-108": {"order_id": [], "status": [], "asset_ids": []},
     "INT-110": {"order_id": [], "asset_id": [], "operation": [], "status": ["cancelled"]},
     "INT-111": {"order_id": [], "asset_id": [], "operation": [], "status": [], "revision": [], "revision_of_order_id": []},
@@ -204,6 +227,11 @@ _INTENT_RESULTS: dict[str, dict[str, list[str]]] = {
 _INTENT_RESULTS.update(_MB_RESULTS)
 _INTENT_RESULTS.update(_BK_RESULTS)
 _INTENT_RESULTS.update(_RC_RESULTS)
+_INTENT_RESULTS.update(_PM_RESULTS)
+_INTENT_RESULTS.update(_SO_RESULTS)
+_INTENT_RESULTS.update(_RV_RESULTS)
+_INTENT_RESULTS.update(_MM_RESULTS)
+_INTENT_RESULTS.update(_PI_RESULTS)
 
 
 @dataclass
@@ -296,6 +324,16 @@ def _recent_values(db: Session, tenant_id: int) -> dict[str, list[str]]:
     return seen
 
 
+def _def_type(d) -> tuple[str, list[str]]:
+    """A field definition's type and choices for a flow - a joined field is typed like the field it shows."""
+    if not custom_field_service.is_stored(d):
+        from app.crm_core import joined_fields
+
+        return joined_fields.shown_type(d)
+    values = custom_field_service.allowed_values(d) if d.data_type == "picklist" else (["true", "false"] if d.data_type == "boolean" else [])
+    return d.data_type, values
+
+
 def _custom_record_fields(db: Session, tenant_id: int, entity_type: str, users, positions: list[str]) -> list[FieldDef]:
     """A tenant record type's fields for a flow on it: number, name, state, owner and its own fields,
     then the fields of the records above it (parent.<type>.<field>)."""
@@ -313,8 +351,9 @@ def _custom_record_fields(db: Session, tenant_id: int, entity_type: str, users, 
            FieldDef("record.owner_user", "owner_user", "Owner (user email)", "picklist", "lifecycle", [u.email for u in users]),
            FieldDef("record.owner_position", "owner_position", "Owner (position)", "picklist", "lifecycle", positions)]
     for d in custom_field_service.list_definitions(db, tenant_id, entity_type):
-        values = custom_field_service.allowed_values(d) if d.data_type == "picklist" else (["true", "false"] if d.data_type == "boolean" else [])
-        out.append(FieldDef(f"record.{d.key}", d.key, d.label, "number" if d.data_type == "lookup" else d.data_type, "custom", values, True))
+        data_type, values = _def_type(d)
+        out.append(FieldDef(f"record.{d.key}", d.key, d.label, "number" if data_type == "lookup" else data_type, "custom", values,
+                            custom_field_service.is_stored(d)))
     parent_type, seen = rt.parent_entity_type, 0
     while parent_type and seen < 5:
         seen += 1
@@ -329,8 +368,8 @@ def _custom_record_fields(db: Session, tenant_id: int, entity_type: str, users, 
                 data_type, values = _column_type(model, key)
                 out.append(FieldDef(f"parent.{parent_type}.{key}", key, f"{title}: {_label(key)}", data_type, "parent", values))
         for d in custom_field_service.list_definitions(db, tenant_id, parent_type):
-            values = custom_field_service.allowed_values(d) if d.data_type == "picklist" else (["true", "false"] if d.data_type == "boolean" else [])
-            out.append(FieldDef(f"parent.{parent_type}.{d.key}", d.key, f"{title}: {d.label}", d.data_type, "parent", values))
+            data_type, values = _def_type(d)
+            out.append(FieldDef(f"parent.{parent_type}.{d.key}", d.key, f"{title}: {d.label}", data_type, "parent", values))
         parent = custom_record_service.get_type(db, tenant_id, parent_type) if lifecycle_service.is_custom(parent_type) else None
         parent_type = parent.parent_entity_type if parent is not None else None
     return out
@@ -364,7 +403,8 @@ def field_catalog(
         for key in _SNAPSHOT_FIELDS[entity_type]:
             data_type, values = _column_type(model, key)
             fields.append(FieldDef(f"record.{key}", key, _label(key), data_type, "core", values, key in settable))
-        state_model = lifecycle_service.resolve_state_model(db, tenant_id, entity_type)
+        fields.append(FieldDef("record.brt_id", "brt_id", "BRT ID (record number)", "text", "core", [], False))
+        state_model =lifecycle_service.resolve_state_model(db, tenant_id, entity_type)
         states = [{"code": code, "label": s.label} for code, s in state_model.states.items()]
         fields += [
             FieldDef("record.state", "state", "State", "picklist", "lifecycle", [s["code"] for s in states]),
@@ -374,8 +414,9 @@ def field_catalog(
             FieldDef("record.owner_position", "owner_position", "Owner (position)", "picklist", "lifecycle", positions),
         ]
         for d in custom_field_service.list_definitions(db, tenant_id, entity_type):
-            values = custom_field_service.allowed_values(d) if d.data_type == "picklist" else (["true", "false"] if d.data_type == "boolean" else [])
-            fields.append(FieldDef(f"record.{d.key}", d.key, d.label, d.data_type, "custom", values, True))
+            data_type, values = _def_type(d)
+            # a joined field is read from a related record - a flow reads it, never sets it
+            fields.append(FieldDef(f"record.{d.key}", d.key, d.label, data_type, "custom", values, custom_field_service.is_stored(d)))
     elif lifecycle_service.is_custom(entity_type):
         fields += _custom_record_fields(db, tenant_id, entity_type, users, positions)
     if entity_type in ("lead", "opportunity", "quote", "order") or lifecycle_service.is_custom(entity_type):
@@ -385,8 +426,8 @@ def field_catalog(
             data_type, values = _column_type(party, key)
             fields.append(FieldDef(f"customer.{key}", key, f"Customer: {_label(key)}", data_type, "customer", values))
         for d in custom_field_service.list_definitions(db, tenant_id, "party"):
-            values = custom_field_service.allowed_values(d) if d.data_type == "picklist" else (["true", "false"] if d.data_type == "boolean" else [])
-            fields.append(FieldDef(f"customer.{d.key}", d.key, f"Customer: {d.label}", d.data_type, "customer", values))
+            data_type, values = _def_type(d)
+            fields.append(FieldDef(f"customer.{d.key}", d.key, f"Customer: {d.label}", data_type, "customer", values))
     from app.orchestration.flow_engine import PARENT_CHAIN
 
     for parent in PARENT_CHAIN.get(entity_type or "", ()):
@@ -396,8 +437,8 @@ def field_catalog(
             data_type, values = _column_type(model, key)
             fields.append(FieldDef(f"parent.{parent}.{key}", key, f"{title}: {_label(key)}", data_type, "parent", values))
         for d in custom_field_service.list_definitions(db, tenant_id, parent):
-            values = custom_field_service.allowed_values(d) if d.data_type == "picklist" else (["true", "false"] if d.data_type == "boolean" else [])
-            fields.append(FieldDef(f"parent.{parent}.{d.key}", d.key, f"{title}: {d.label}", d.data_type, "parent", values))
+            data_type, values = _def_type(d)
+            fields.append(FieldDef(f"parent.{parent}.{d.key}", d.key, f"{title}: {d.label}", data_type, "parent", values))
 
     inputs: list[str] = []
     if trigger_intent_type in _INTENT_INPUTS:

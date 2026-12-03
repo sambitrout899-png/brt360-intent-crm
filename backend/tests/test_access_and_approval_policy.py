@@ -6,7 +6,7 @@ every decision is in the approval log with who asked and who decided."""
 
 from test_communications import _live_customer
 from test_order_management import _order_from, _quote, _setup
-from test_sales_to_order import _feasible_opportunity, _launch, _staff, _user, run
+from test_sales_to_order import _feasible_opportunity, _give, _launch, _staff, _user, run
 
 from app.models.auth import UserRole
 
@@ -66,7 +66,7 @@ def test_the_record_goes_to_the_approver_and_every_decision_is_logged(client):
     _launch(client)
     rep, vp = _user(client, "rep@matrix.test"), _user(client, "vp@matrix.test")
     _staff(client, "VP Sales", vp)
-    opp = _feasible_opportunity(client, "Matrix Co")
+    opp = _give(client, _feasible_opportunity(client, "Matrix Co"), rep)
     quote = run(client, "INT-05", rep, opportunity_id=opp, offering_name="Fiber 900", requested_discount_pct=25,
                 discount_justification="strategic")["result"]["quote_id"]
     submitted = run(client, "INT-06", rep, quote_id=quote, decision="approve")
@@ -92,13 +92,13 @@ def test_strict_approvals_nobody_approves_their_own_request(client):
     _staff(client, "VP Sales", vp)
 
     # off: a tier nobody holds is open to anyone - even the requester
-    opp = _feasible_opportunity(client, "Loose Co")
+    opp = _give(client, _feasible_opportunity(client, "Loose Co"), rep)
     q = run(client, "INT-05", rep, opportunity_id=opp, offering_name="Fiber 900", requested_discount_pct=15,
             discount_justification="x")["result"]["quote_id"]
     assert run(client, "INT-06", rep, quote_id=q, decision="approve")["result"]["status"] == "approved"
 
     _policy(client, strict_approvals=True)
-    opp = _feasible_opportunity(client, "Strict Co")
+    opp = _give(client, _feasible_opportunity(client, "Strict Co"), rep)
     q = run(client, "INT-05", rep, opportunity_id=opp, offering_name="Fiber 900", requested_discount_pct=15,
             discount_justification="x")["result"]["quote_id"]
     submitted = run(client, "INT-06", rep, quote_id=q, decision="approve")
@@ -110,7 +110,7 @@ def test_strict_approvals_nobody_approves_their_own_request(client):
     assert run(client, "INT-06", None, quote_id=q, decision="approve")["result"]["status"] == "approved"  # an administrator
 
     # the approver's own request goes to someone else in the position
-    opp = _feasible_opportunity(client, "Self Co")
+    opp = _give(client, _feasible_opportunity(client, "Self Co"), vp)
     q = run(client, "INT-05", vp, opportunity_id=opp, offering_name="Fiber 900", requested_discount_pct=25,
             discount_justification="x")["result"]["quote_id"]
     run(client, "INT-06", vp, quote_id=q, decision="approve")

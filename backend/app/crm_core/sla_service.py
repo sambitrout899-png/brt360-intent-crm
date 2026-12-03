@@ -88,6 +88,12 @@ def start_clock(db: Session, tenant_id: int, clock_type: str, entity_type: str, 
     return clock
 
 
+def running_clock(db: Session, tenant_id: int, clock_type: str, entity_type: str, entity_id: int) -> SlaClock | None:
+    """The clock of this type still running on the entity, if any."""
+    return db.query(SlaClock).filter(SlaClock.tenant_id == tenant_id, SlaClock.clock_type == clock_type, SlaClock.entity_type == entity_type,
+                                     SlaClock.entity_id == entity_id, SlaClock.status == SlaClockStatus.running).first()
+
+
 def complete_clock(db: Session, tenant_id: int, clock_type: str, entity_type: str, entity_id: int) -> SlaClock | None:
     """Marks the running clock for this entity resolved in time. No-op if
     none is running (e.g. no policy was configured when it would have

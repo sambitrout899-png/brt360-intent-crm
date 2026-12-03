@@ -108,7 +108,7 @@ function NewRequest({ onCreated, onRequestIntent }: { onCreated: (id: number) =>
   const [form, setForm] = useState({ description: "", asset_id: "", severity: "" });
   const act = useAction();
   useEffect(() => {
-    const t = setTimeout(() => listParties(partyQ || undefined).then((p) => setParties(p.slice(0, 50))).catch(() => setParties([])), 200);
+    const t = setTimeout(() => listParties(partyQ || undefined, 50).then((p) => setParties(p.slice(0, 50))).catch(() => setParties([])), 200);
     return () => clearTimeout(t);
   }, [partyQ]);
   const pickParty = (id: number | "") => {
@@ -177,7 +177,7 @@ function NewRequest({ onCreated, onRequestIntent }: { onCreated: (id: number) =>
   );
 }
 
-function RequestDetail({ id, onChanged, onRequestIntent }: { id: number; onChanged: () => void; onRequestIntent: (t: string) => void }) {
+export function RequestDetail({ id, onChanged, onRequestIntent }: { id: number; onChanged: () => void; onRequestIntent: (t: string) => void }) {
   const [r, setR] = useState<FsRequest | null>(null);
   const [templates, setTemplates] = useState<Template[]>([]);
   const [activity, setActivity] = useState<number | null>(null);
@@ -296,9 +296,9 @@ function RequestDetail({ id, onChanged, onRequestIntent }: { id: number; onChang
               <StatusPill status={a.status} />
             </button>
           ))}
-          {(r.activities ?? []).length === 0 && <p className="text-sm text-slate-500">No activity yet. Add one from a template.</p>}
+          {(r.activities ?? []).length === 0 && <p className="text-sm text-slate-500">{r.mobile ? "Mobile service - fixed remotely, no site visit." : "No activity yet. Add one from a template."}</p>}
         </div>
-        {!closed && (
+        {!closed && !r.mobile && (
           <div className="mt-3 grid gap-2 border-t border-slate-800 pt-3 sm:grid-cols-[1fr_1fr_auto]">
             <select className={INPUT} value={newAct.template_id} onChange={(e) => setNewAct({ ...newAct, template_id: e.target.value })}>
               <option value="">From template…</option>

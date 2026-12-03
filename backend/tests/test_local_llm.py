@@ -99,6 +99,26 @@ def test_admin_test_button_reports_answer_and_speed(client, fake_model):
     assert client.put("/api/admin/ai-settings", json={"model": "x", "provider": "skynet"}).status_code == 400
 
 
+def test_local_status_puts_the_brt360_models_first_and_says_what_is_loaded_on_the_gpu(client, monkeypatch):
+    import httpx
+
+    class R:
+        def __init__(self, data):
+            self.status_code, self._data = 200, data
+
+        def json(self):
+            return self._data
+
+    tags = {"models": [{"name": "qwen2.5:32b", "size": 19.9e9, "details": {"parameter_size": "32.8B"}},
+                       {"name": "brt360-telecom:latest", "size": 9e9}, {"name": "brt360-telecom-previous:latest", "size": 2e9}]}
+    ps = {"models": [{"name": "qwen2.5:32b", "size": 22e9, "size_vram": 13.4e9}]}
+    monkeypatch.setattr(httpx, "get", lambda url, **k: R(ps if url.endswith("/api/ps") else tags))
+    models = client.get("/api/admin/ai-settings/local-status").json()["models"]
+    assert [m["name"] for m in models] == ["brt360-telecom:latest", "brt360-telecom-previous:latest", "qwen2.5:32b"]
+    assert models[0]["recommended"] and models[1]["recommended"] and not models[2]["recommended"]
+    assert models[2]["loaded"] and models[2]["gpu_percent"] == 61 and not models[0]["loaded"]
+
+
 def test_local_status_when_not_installed(client, monkeypatch):
     import httpx
 

@@ -240,7 +240,7 @@ function SettingsForm({ settings, onSaved, setError, setDone }: { settings: LicS
     setError(null);
     try {
       await platformLicApi("/settings", "PUT", { ...s, currencies: s.currencies.split(",").map((c) => c.trim().toUpperCase()).filter(Boolean),
-        tax_pct: Number(s.tax_pct), grace_days: Number(s.grace_days), payment_terms_days: Number(s.payment_terms_days), next_invoice_no: Number(s.next_invoice_no) });
+        tax_pct: Number(s.tax_pct), support_pct: Number(s.support_pct ?? 15), grace_days: Number(s.grace_days), payment_terms_days: Number(s.payment_terms_days), next_invoice_no: Number(s.next_invoice_no) });
       setDone("Licensing settings saved");
       onSaved();
     } catch (e) {
@@ -258,6 +258,9 @@ function SettingsForm({ settings, onSaved, setError, setDone }: { settings: LicS
         <Field label="Default currency"><input className={INPUT} value={s.default_currency} onChange={(e) => setS({ ...s, default_currency: e.target.value.toUpperCase() })} /></Field>
         <Field label="Tax name"><input className={INPUT} value={s.tax_name} onChange={(e) => setS({ ...s, tax_name: e.target.value })} /></Field>
         <Field label="Tax %"><input className={INPUT} type="number" min={0} max={100} value={s.tax_pct} onChange={(e) => setS({ ...s, tax_pct: Number(e.target.value) })} /></Field>
+        <Field label="Support %" hint="Of each contract's subscription charges (after its discount), billed with them">
+          <input className={INPUT} type="number" min={0} max={100} value={s.support_pct ?? 15} onChange={(e) => setS({ ...s, support_pct: Number(e.target.value) })} />
+        </Field>
         <Field label="Grace period (days)" hint="How long a lapsed or unpaid contract keeps working"><input className={INPUT} type="number" min={0} value={s.grace_days} onChange={(e) => setS({ ...s, grace_days: Number(e.target.value) })} /></Field>
         <Field label="Payment terms (days)"><input className={INPUT} type="number" min={0} value={s.payment_terms_days} onChange={(e) => setS({ ...s, payment_terms_days: Number(e.target.value) })} /></Field>
         <Field label="Invoice prefix"><input className={INPUT} value={s.invoice_prefix} onChange={(e) => setS({ ...s, invoice_prefix: e.target.value })} /></Field>

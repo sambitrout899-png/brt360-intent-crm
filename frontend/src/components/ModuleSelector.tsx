@@ -1,6 +1,8 @@
 export const MODULE_OPTIONS = [
   { key: 'telecom_crm', label: 'Telecom CRM', description: 'Customers, sales, orders, billing and field service' },
   { key: 'training_management', label: 'Training & Learning', description: 'Programs, sessions, assessments and feedback' },
+  { key: 'material_management', label: 'Material Management', description: 'Materials, warehouses, stock, purchasing and the materials of every order' },
+  { key: 'performance_incentives', label: 'Performance & Incentives', description: 'One index per seller, engineer, partner and vendor - incentive plans and payouts on it' },
   { key: 'flow_studio', label: 'Flow Studio', description: 'Workflow authoring' },
   { key: 'page_designer', label: 'Page Designer', description: 'Forms, layouts and validation' },
   { key: 'custom_development', label: 'Custom Development', description: 'Custom intents, fields and process building' },

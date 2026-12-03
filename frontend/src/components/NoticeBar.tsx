@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { myNotices } from "../api/client";
 import type { EntityType, Notices, TickerItem } from "../api/types";
 import { useIntentRefresh, useWorkspace } from "../workspace";
+import NavIcon from "./shell/NavIcon";
 
 const LEVEL: Record<string, { dot: string; text: string }> = {
   info: { dot: "bg-sky-400", text: "text-slate-200" },
@@ -140,11 +141,14 @@ export function ApprovalBell({ onOpenMyWork }: { onOpenMyWork: () => void }) {
     <button
       onClick={onOpenMyWork}
       title={count ? `${count} approval(s) waiting for you` : "No approvals waiting"}
-      className="relative rounded-lg border border-slate-700 px-2 py-1.5 text-xs text-slate-300 hover:border-amber-500"
+      aria-label={count ? `${count} approvals waiting` : "Approvals"}
+      className="shell-icon relative flex h-10 w-10 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-slate-100"
     >
-      🔔
+      <NavIcon name="bell" className="h-5 w-5" />
       {count > 0 && (
-        <span className="absolute -right-1.5 -top-1.5 min-w-[1.1rem] rounded-full bg-amber-500 px-1 text-center text-[10px] font-bold text-slate-950">{count}</span>
+        <span className="absolute -right-0.5 -top-0.5 flex h-5 min-w-[1.25rem] items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-bold text-white ring-2 ring-[var(--shell-head,transparent)]">
+          {count > 99 ? "99+" : count}
+        </span>
       )}
     </button>
   );

@@ -4,20 +4,25 @@ import {
   createFlow,
   deactivateFlow,
   deleteFlow,
+  explainFlow,
   flowCatalog,
   flowFieldCatalog,
+  flowRunStats,
   generateFlow,
   listFlows,
   reviewFlow,
   simulateFlow,
   updateFlow,
 } from "../api/client";
-import type { FlowTriggerInfo } from "../api/client";
+import type { FlowExplainLine, FlowRunStat, FlowTriggerInfo } from "../api/client";
+import FlowIntegrationAssistant, { type IntegrationPatch } from "../components/FlowIntegrationAssistant";
+import FlowRunHistory from "../components/FlowRunHistory";
 import { ENTITY_LABELS } from "../api/types";
 import type {
   Flow,
   FlowCatalog,
   FlowCorrection,
+  FlowEdge,
   FlowFieldCatalog,
   FlowGraph,
   FlowInput,
@@ -60,6 +65,18 @@ const NODE_COLORS: Record<string, string> = {
 // how a step ended on the last simulation - painted on the canvas
 const STATUS_STROKE: Record<string, string> = { failed: "#ef4444", caught: "#f59e0b", skipped: "#94a3b8", rejected: "#ef4444" };
 const OUTPUT_LABEL = (o: string) => (o === "" ? "next" : o === "error" ? "error (if it fails)" : o);
+
+// the palette, the way a business person thinks of it - what each step is for, in plain words
+const PALETTE: { group: string; hint: string; steps: [string, string][] }[] = [
+  { group: "Decide", hint: "choose a path", steps: [["condition", "Check a value - yes or no"], ["ai_decision", "Let the AI judge - yes or no"]] },
+  { group: "Update the record", hint: "change what's stored", steps: [["set_field", "Fill in or change a field"], ["transition", "Move it to another stage"],
+    ["assign", "Hand it to a person or team"], ["record", "Create, read or change any record"], ["map", "Prepare values for later steps"]] },
+  { group: "People", hint: "tell or ask someone", steps: [["notify", "Email, SMS, WhatsApp or on-screen message"], ["wait_approval", "Ask someone to approve, then go on"]] },
+  { group: "Other systems", hint: "billing, network, ERP …", steps: [["call_api", "Send to another system and carry on"], ["call_api_wait", "Send and wait for its answer"]] },
+  { group: "Run & wait", hint: "do more", steps: [["action", "Run one of the CRM's actions"], ["wait", "Wait a while, then go on"]] },
+  { group: "If things go wrong", hint: "errors", steps: [["catch", "Handle any failure"], ["throw", "Stop with an error of your own"], ["reject", "Turn the request down"]] },
+  { group: "Finish", hint: "", steps: [["end", "End of the flow"]] },
+];
 
 function blankFlow(): FlowInput {
   return {
@@ -160,12 +177,16 @@ function FlowCanvas({
           const x2 = t.x + NODE_W / 2;
           const y2 = t.y;
           const mid = (y1 + y2) / 2;
+          // several outputs into the same step (replied / failed / expired -> End) bow apart instead of lying on top of each other
+          const twins = graph.edges.filter((o) => o.source === e.source && o.target === e.target);
+          const off = twins.length > 1 ? (twins.indexOf(e) - (twins.length - 1) / 2) * 70 : 0;
           const hot = visited.has(e.source) && visited.has(e.target);
           const isError = e.label === "error";
+          const tone = ["true", "replied", "approved"].includes(e.label) ? "#34d399" : isError || e.label === "expired" ? "#fb923c" : "#f87171";
           return (
             <g key={e.id}>
               <path
-                d={`M${x1},${y1} C${x1},${mid} ${x2},${mid} ${x2},${y2}`}
+                d={`M${x1},${y1} C${x1 + off},${mid} ${x2 + off},${mid} ${x2},${y2}`}
                 fill="none"
                 stroke={hot ? (isError ? "#f59e0b" : "#38bdf8") : isError ? "#b91c1c" : "#475569"}
                 strokeWidth={hot ? 2.5 : 1.5}
@@ -173,7 +194,8 @@ function FlowCanvas({
                 markerEnd="url(#flow-arrow)"
               />
               {e.label && (
-                <text x={(x1 + x2) / 2} y={mid - 4} textAnchor="middle" fontSize="11" fill={e.label === "true" ? "#34d399" : isError ? "#fb923c" : "#f87171"}>
+                <text x={(x1 + x2) / 2 + off * 0.75} y={mid - 4} textAnchor="middle" fontSize="11" fill={tone}
+                  paintOrder="stroke" stroke="var(--app-bg, #fff)" strokeWidth={3}>
                   {isError ? "⚠ error" : e.label}
                 </text>
               )}
@@ -247,6 +269,7 @@ function NodeInspector({
   onChange,
   onDelete,
   simulation,
+  trigger,
 }: {
   node: FlowNode;
   graph: FlowGraph;
@@ -256,6 +279,7 @@ function NodeInspector({
   simulation?: FlowSimulateResult | null;
   onChange: (graph: FlowGraph) => void;
   onDelete: () => void;
+  trigger: FlowTriggerInfo | null;
 }) {
   const spec = catalog.node_types.find((t) => t.type === node.type);
   const outputs = spec?.outputs ?? [];
@@ -300,6 +324,28 @@ function NodeInspector({
 
   function patchNode(patch: Partial<FlowNode>) {
     onChange({ ...graph, nodes: graph.nodes.map((n) => (n.id === node.id ? { ...n, ...patch } : n)) });
+  }
+
+  /** The assistant's set-up: the step's type, name and settings - and its outputs re-labelled when it starts (or stops) waiting. */
+  function applyIntegration(p: IntegrationPatch) {
+    let edges = graph.edges;
+    if (p.type !== node.type) {
+      const end = graph.nodes.find((n) => n.type === "end");
+      const others = edges.filter((e) => e.source !== node.id);
+      let mine: FlowEdge[] = edges.filter((e) => e.source === node.id);
+      const ids = () => [...others, ...mine].map((e) => e.id);
+      if (p.type === "call_api_wait") {
+        mine = mine.map((e) => ({ ...e, label: e.label === "" ? "replied" : e.label === "error" ? "failed" : e.label }));
+        const fallback = end?.id ?? mine[0]?.target;
+        for (const label of ["replied", "failed", "expired"]) {
+          if (fallback && !mine.some((e) => e.label === label)) mine.push({ id: nextId("e", ids()), source: node.id, target: fallback, label });
+        }
+      } else {
+        mine = mine.filter((e) => e.label !== "expired").map((e) => ({ ...e, label: e.label === "replied" ? "" : e.label === "failed" ? "error" : e.label }));
+      }
+      edges = [...others, ...mine];
+    }
+    onChange({ ...graph, nodes: graph.nodes.map((n) => (n.id === node.id ? { ...n, type: p.type, label: p.label, config: p.config as Record<string, string> } : n)), edges });
   }
 
   function addEdge() {
@@ -350,6 +396,9 @@ function NodeInspector({
         <p className="my-2 text-slate-400">Passed automatically from the triggering intent. Select these under “Flow inputs” in the expression builder.</p>
         <div className="max-h-48 overflow-auto">{fieldCatalog.handoff.map((f) => <div key={f.path} className="border-t border-slate-800 py-1">{f.label} <span className="text-slate-500">· {f.data_type}</span></div>)}</div>
       </details>}
+      {(node.type === "call_api" || node.type === "call_api_wait") && (
+        <FlowIntegrationAssistant node={node} trigger={trigger} catalog={mappedCatalog} onApply={applyIntegration} />
+      )}
       <NodeConfigFields
         node={node}
         configKeys={spec?.config ?? []}
@@ -429,6 +478,9 @@ export default function FlowStudioSection() {
   const [fieldCatalog, setFieldCatalog] = useState<FlowFieldCatalog | null>(null);
   const [review, setReview] = useState<{ for: string; result: FlowReview } | null>(null);
   const [applied, setApplied] = useState<FlowCorrection[]>([]);
+  const [runStats, setRunStats] = useState<Record<string, FlowRunStat>>({});
+  const [plain, setPlain] = useState<{ for: string; lines: FlowExplainLine[] } | null>(null);
+  const [showPlain, setShowPlain] = useState(true);
 
   const trigger: FlowTriggerInfo | null = form
     ? {
@@ -464,6 +516,20 @@ export default function FlowStudioSection() {
 
   const liveReview = review && review.for === triggerKey + graphKey ? review.result : null;
 
+  // the flow in plain words, kept up to date as it is built
+  const plainKey = form ? JSON.stringify([trigger, form.timing, form.trigger_state, form.graph.nodes.map((n) => [n.id, n.type, n.config]), form.graph.edges]) : "";
+  useEffect(() => {
+    if (!form || !trigger) return;
+    const handle = setTimeout(() => {
+      explainFlow({ ...trigger, timing: form.timing, trigger_state: form.trigger_state }, form.graph)
+        .then((r) => setPlain({ for: plainKey, lines: r.lines }))
+        .catch(() => setPlain(null));
+    }, 500);
+    return () => clearTimeout(handle);
+    // plainKey captures everything the explanation depends on
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [plainKey]);
+
   function applyFixes() {
     if (!liveReview || !form) return;
     // keep canvas positions; take the corrected settings
@@ -482,6 +548,7 @@ export default function FlowStudioSection() {
 
   function load() {
     listFlows().then(setFlows);
+    flowRunStats().then(setRunStats).catch(() => setRunStats({}));
   }
 
   useEffect(() => {
@@ -516,6 +583,29 @@ export default function FlowStudioSection() {
     const label = catalog.node_types.find((t) => t.type === type)?.label ?? type;
     const bottom = Math.max(0, ...form.graph.nodes.map((n) => n.y));
     setGraph({ ...form.graph, nodes: [...form.graph.nodes, { id, type, label, x: 340, y: bottom + 40, config: {} }] });
+    setSelected(id);
+  }
+
+  /** "Connect another system": a Send-and-wait step put in just before the end, with its replied / failed / expired
+   * outputs wired - and the integration assistant opens on it. */
+  function insertIntegration() {
+    if (!form || !catalog) return;
+    const { nodes, edges } = form.graph;
+    const end = nodes.find((n) => n.type === "end");
+    const id = nextId("n", nodes.map((n) => n.id));
+    const into = end ? edges.find((e) => e.target === end.id && (e.label === "" || e.label === "true")) ?? edges.find((e) => e.target === end.id) : undefined;
+    const x = end?.x ?? 340;
+    const y = end ? end.y : Math.max(0, ...nodes.map((n) => n.y)) + 100;
+    const step: FlowNode = { id, type: "call_api_wait", label: "Call API and wait for reply", x, y, config: {} };
+    const moved = nodes.map((n) => (end && n.id === end.id ? { ...n, y: n.y + 110 } : n));
+    const taken = edges.map((e) => e.id);
+    const fresh = (label: string): FlowEdge => {
+      const eid = nextId("e", taken);
+      taken.push(eid);
+      return { id: eid, source: id, target: end?.id ?? id, label };
+    };
+    const rewired = edges.map((e) => (into && e.id === into.id ? { ...e, target: id } : e));
+    setGraph({ nodes: [...moved, step], edges: end ? [...rewired, fresh("replied"), fresh("failed"), fresh("expired")] : rewired });
     setSelected(id);
   }
 
@@ -664,12 +754,14 @@ export default function FlowStudioSection() {
           <FlowList
             flows={flows}
             intentLabels={intentLabels}
+            runStats={runStats}
             onOpen={(f) => open(f)}
             onToggle={toggleActive}
             changingId={changingId}
             onDelete={remove}
             onNew={() => open(null)}
           />
+          <FlowRunHistory onOpenFlow={(id) => { const f = flows.find((x) => x.id === id); if (f) open(f); }} />
         </>
       )}
 
@@ -810,20 +902,66 @@ export default function FlowStudioSection() {
             {aiNotes && <p className="mt-2 text-xs text-violet-300/80">{aiNotes}</p>}
           </div>
 
-          <div className="flex flex-wrap gap-1.5">
-            {catalog.node_types
-              .filter((t) => t.type !== "start")
-              .map((t) => (
-                <button
-                  key={t.type}
-                  onClick={() => addNode(t.type)}
-                  className="rounded-md border px-2.5 py-1 text-xs font-bold hover:bg-slate-800"
-                  style={{ borderColor: NODE_COLORS[t.type], color: NODE_COLORS[t.type] }}
-                >
+          <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-900/40 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs font-bold text-slate-300">Add a step</p>
+              <button type="button" onClick={insertIntegration} title="Puts a 'send and wait for the answer' step just before the end, wired up - then the AI sets it up from your words"
+                className="ml-auto rounded-lg border border-cyan-500/50 bg-cyan-500/10 px-3 py-1 text-xs font-bold text-cyan-300 hover:bg-cyan-500/20">
+                🔌 Connect another system (AI sets it up)
+              </button>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+              {PALETTE.map((g) => {
+                const steps = g.steps.filter(([type]) => catalog.node_types.some((t) => t.type === type));
+                if (!steps.length) return null;
+                return (
+                  <div key={g.group}>
+                    <p className="mb-1 text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                      {g.group} {g.hint && <span className="font-normal normal-case text-slate-600">· {g.hint}</span>}
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {steps.map(([type, what]) => (
+                        <button key={type} type="button" onClick={() => addNode(type)} title={what}
+                          className="rounded-md border px-2 py-0.5 text-[11px] font-semibold hover:bg-slate-800"
+                          style={{ borderColor: NODE_COLORS[type], color: NODE_COLORS[type] }}>
+                          + {catalog.node_types.find((t) => t.type === type)?.label ?? type}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+              {catalog.node_types.filter((t) => t.type !== "start" && !PALETTE.some((g) => g.steps.some(([type]) => type === t.type))).map((t) => (
+                <button key={t.type} type="button" onClick={() => addNode(t.type)} className="rounded-md border px-2 py-0.5 text-[11px] font-semibold hover:bg-slate-800"
+                  style={{ borderColor: NODE_COLORS[t.type], color: NODE_COLORS[t.type] }}>
                   + {t.label}
                 </button>
               ))}
+            </div>
           </div>
+
+          {plain && plain.lines.length > 0 && (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4">
+              <button type="button" onClick={() => setShowPlain(!showPlain)} className="flex w-full items-center gap-2 text-left">
+                <span className="text-xs font-bold text-emerald-300">📖 In plain words - what this flow does</span>
+                <span className="text-[11px] text-slate-500">read it back before you switch it on; click a line to open that step</span>
+                <span className="ml-auto text-xs text-slate-500">{showPlain ? "▾" : "▸"}</span>
+              </button>
+              {showPlain && (
+                <ol className="mt-2 space-y-0.5">
+                  {plain.lines.map((line, i) => (
+                    <li key={i} style={{ paddingLeft: line.depth * 16 }}>
+                      <button type="button" onClick={() => line.node_id && setSelected(line.node_id)}
+                        className={`text-left text-xs hover:underline ${line.kind === "branch" ? "font-semibold text-emerald-200" : line.kind === "note" ? "italic text-amber-300" : "text-slate-200"} ${
+                          selected === line.node_id && line.kind === "step" ? "text-sky-300" : ""}`}>
+                        {line.kind === "step" ? "• " : ""}{line.text}
+                      </button>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </div>
+          )}
 
           <div className="grid gap-4 lg:grid-cols-[1fr_280px]">
             <FlowCanvas
@@ -844,6 +982,7 @@ export default function FlowStudioSection() {
                 fieldCatalog={fieldCatalog}
                 simulation={simResult}
                 issues={issues.filter((i) => i.node_id === selectedNode.id)}
+                trigger={trigger}
                 onChange={setGraph}
                 onDelete={() => deleteNode(selectedNode.id)}
               />
@@ -992,6 +1131,8 @@ export default function FlowStudioSection() {
               </div>
             )}
           </div>
+
+          {editingId !== null && editingId > 0 && <FlowRunHistory key={editingId} flowId={editingId} flowName={form.name} compact />}
         </div>
       )}
     </div>

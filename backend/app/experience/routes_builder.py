@@ -93,8 +93,12 @@ def build_process(payload: BuildIn, db: Session = Depends(get_db), tenant_id: in
     if payload.mode not in ("rehearse", "simulate", "execute"):
         raise HTTPException(422, "mode must be rehearse, simulate or execute")
     if payload.mode == "execute":  # it activates a map version - the root administrator's call; others save it as a draft version
+        from app import governance
         from app.orchestration import change_control
 
+        refused = governance.refusal(user.role.value)
+        if refused:
+            raise HTTPException(403, refused)
         if not change_control.is_root(db, user):
             raise HTTPException(403, "Only the organization's root administrator activates a process - save it as a draft map version instead")
         if ws is not None:
@@ -187,6 +191,19 @@ def architect_document(payload: ArchitectImplementIn) -> Response:
 
     return Response(process_architect.document(payload.analysis), media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     headers={"Content-Disposition": 'attachment; filename="solution-design.docx"'})
+
+
+@router.post("/architect/traceability.{fmt}")
+def architect_traceability(fmt: str, payload: ArchitectImplementIn, db: Session = Depends(get_db),
+                           tenant_id: int = Depends(get_current_tenant_id)) -> Response:
+    """The BRD's traceability matrix - every requirement, what implements it, its test case - as a PDF or Excel."""
+    from app.documents import MEDIA
+    from app.orchestration import traceability
+
+    if fmt not in ("pdf", "xlsx"):
+        raise HTTPException(404, "traceability.pdf or traceability.xlsx")
+    body = traceability.design_pdf(db, tenant_id, payload.analysis) if fmt == "pdf" else traceability.design_xlsx(payload.analysis)
+    return Response(body, media_type=MEDIA[fmt], headers={"Content-Disposition": f'attachment; filename="traceability.{fmt}"'})
 
 
 @router.get("/placements")
@@ -362,6 +379,82 @@ def commit_use_cases(set_id: int, payload: UseCaseCommitIn, db: Session = Depend
     return {**done, "set": use_cases.out(s)}
 
 
+class UseCaseSwitchIn(BaseModel):
+    mode: str = "switch_off"  # switch_off: off until switched on again | rollback: taken out of the set's design (restorable)
+    resolutions: dict[str, str] = {}  # {conflict id: chosen option} - the defaults are taken for the rest
+    activate: bool = False  # the root administrator, outside a workspace: activate the new map version at once
+
+
+def _switch_errors(fn):
+    from app.orchestration import function_map, use_case_rollback
+
+    try:
+        return fn()
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except (use_case_rollback.RollbackError, function_map.VersionError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+def _may_activate(db: Session, user: User, ws: Workspace | None, activate: bool) -> None:
+    from app.orchestration import change_control
+
+    if activate:
+        if not change_control.is_root(db, user):
+            raise HTTPException(403, "Only the organization's root administrator activates a map version - leave it as a draft instead")
+        if ws is not None:
+            raise HTTPException(409, f"You are working in the workspace “{ws.name}” - it goes live with the workspace's release")
+
+
+@router.post("/use-cases/{set_id}/cases/{case_id}/rollback-plan")
+def plan_use_case_switch(set_id: int, case_id: str, payload: UseCaseSwitchIn, db: Session = Depends(get_db),
+                         tenant_id: int = Depends(get_current_tenant_id)) -> dict:
+    """What switching off / rolling back one use case does: what goes, what is kept because others share it,
+    the conflicts with their fixes, and the regression check on every other use case - nothing is changed."""
+    from app.orchestration import use_case_rollback
+
+    s = _use_case_set(db, tenant_id, set_id)
+    with llm.budget(AI_SECONDS):
+        return _switch_errors(lambda: use_case_rollback.plan(db, tenant_id, s, case_id, payload.mode, payload.resolutions))
+
+
+@router.post("/use-cases/{set_id}/cases/{case_id}/rollback")
+def switch_off_use_case(set_id: int, case_id: str, payload: UseCaseSwitchIn, db: Session = Depends(get_db),
+                        tenant_id: int = Depends(get_current_tenant_id), user: User = Depends(get_current_user),
+                        ws: Workspace | None = Depends(current_workspace)) -> dict:
+    """Switch off / roll back one use case: a new draft map version without it (activated at once when asked),
+    or the set's own draft changed in place."""
+    from app.orchestration import use_cases, use_case_rollback
+
+    _may_activate(db, user, ws, payload.activate)
+    s = _use_case_set(db, tenant_id, set_id)
+    with llm.budget(AI_SECONDS):
+        done = _switch_errors(lambda: use_case_rollback.execute(db, tenant_id, user, s, case_id, payload.mode, payload.resolutions,
+                                                                payload.activate, ws))
+    return {**done, "set": use_cases.out(s)}
+
+
+@router.post("/use-cases/{set_id}/cases/{case_id}/restore-plan")
+def plan_use_case_restore(set_id: int, case_id: str, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict:
+    from app.orchestration import use_case_rollback
+
+    s = _use_case_set(db, tenant_id, set_id)
+    return _switch_errors(lambda: use_case_rollback.restore_plan(db, tenant_id, s, case_id))
+
+
+@router.post("/use-cases/{set_id}/cases/{case_id}/restore")
+def restore_use_case(set_id: int, case_id: str, payload: UseCaseSwitchIn, db: Session = Depends(get_db),
+                     tenant_id: int = Depends(get_current_tenant_id), user: User = Depends(get_current_user),
+                     ws: Workspace | None = Depends(current_workspace)) -> dict:
+    """Switch a use case back on - exactly what was taken away is put back."""
+    from app.orchestration import use_cases, use_case_rollback
+
+    _may_activate(db, user, ws, payload.activate)
+    s = _use_case_set(db, tenant_id, set_id)
+    done = _switch_errors(lambda: use_case_rollback.restore(db, tenant_id, user, s, case_id, payload.activate, ws))
+    return {**done, "set": use_cases.out(s)}
+
+
 @router.post("/use-cases/{set_id}/tests")
 def generate_use_case_tests(set_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict:
     """Manual and automation test cases - after the use cases are committed."""
@@ -409,6 +502,35 @@ def download_use_case_tests(set_id: int, kind: str, db: Session = Depends(get_db
         return Response(tests["automation"], media_type="text/x-python; charset=utf-8",
                         headers={"Content-Disposition": f'attachment; filename="test_{stem.replace("-", "_")}.py"'})
     raise HTTPException(404, "manual.docx, manual.xlsx, manual.csv or automation.py")
+
+
+@router.get("/use-cases/{set_id}/traceability")
+def use_case_traceability(set_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
+    """Every requirement traced to what implements it and the test cases that prove it."""
+    from app.orchestration import traceability
+
+    s = _use_case_set(db, tenant_id, set_id)
+    matrix = traceability.rows(s)
+    return {"rows": matrix, "coverage": traceability.coverage(matrix)}
+
+
+@router.get("/use-cases/{set_id}/traceability.{fmt}")
+def download_traceability(set_id: int, fmt: str, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> Response:
+    """The traceability matrix as a PDF or an Excel workbook."""
+    import re
+
+    from app.documents import MEDIA
+    from app.orchestration import traceability
+
+    s = _use_case_set(db, tenant_id, set_id)
+    stem = re.sub(r"[^\w-]+", "-", s.name).strip("-").lower() or "use-cases"
+    if fmt == "pdf":
+        body = traceability.pdf(db, tenant_id, s)
+    elif fmt == "xlsx":
+        body = traceability.xlsx(s)
+    else:
+        raise HTTPException(404, "traceability.pdf or traceability.xlsx")
+    return Response(body, media_type=MEDIA[fmt], headers={"Content-Disposition": f'attachment; filename="traceability-{stem}.{fmt}"'})
 
 
 @router.get("/brd-template")

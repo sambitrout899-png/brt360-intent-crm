@@ -201,6 +201,33 @@ class FlowReviewIn(BaseModel):
     graph: dict[str, Any]
 
 
+class FlowExplainIn(FlowReviewIn):
+    timing: str = "after"
+    trigger_state: str | None = None
+
+
+class FlowIntegrationAssistIn(BaseModel):
+    """Flow Studio's integration assistant: what the step should do, in plain words."""
+    text: str = Field(min_length=3, max_length=2000)
+    entity_type: str | None = None
+    trigger_type: str = "intent"
+    trigger_intent_type: str | None = None
+    required_fields: str | None = None
+    waits: bool | None = None  # None: worked out from the words
+    operation: str | None = None  # the one chosen now, if any
+
+
+class FlowIntegrationCreateIn(BaseModel):
+    code: str = Field(min_length=2, max_length=60)
+    name: str = Field(min_length=2, max_length=150)
+    description: str = ""
+    connection_id: int | None = None
+    connection_code: str | None = None
+    method: str = "POST"
+    path: str = "/"
+    pattern: str = "request_reply"
+
+
 class FlowReviewOut(BaseModel):
     graph: dict[str, Any]
     corrections: list[dict[str, Any]]

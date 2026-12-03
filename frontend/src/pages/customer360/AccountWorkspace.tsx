@@ -15,6 +15,7 @@ import RecordsWidget from "./RecordsWidget";
 import { WorkspaceHealth, WorkspaceMetrics } from "./WorkspaceHeader";
 import { componentVisible, PAGE_TABS, panesForTab, sectionState, visibleTabs, workspaceCoverage, type PageTabId } from "./workspacePresentation";
 import "./accountSummary.css";
+import PortalAccess from "./PortalAccess";
 
 /** One customer's account workspace - identity header, tabs and each tab's
  * content. The Customer 360 page renders it with the published layout; the
@@ -198,7 +199,7 @@ export default function AccountWorkspace({
               {facts.brt_id && <span className="account-brt-id">{facts.brt_id}</span>}
               {facts.industry && <span>{facts.industry}</span>}
               {facts.since && <span>Customer since {date(facts.since)}</span>}
-              <span>Owner: {facts.owner || "Unassigned"}</span>
+              <span>Owner: {[facts.owner, facts.owner_position && `[${facts.owner_position}]`].filter(Boolean).join(" ") || "Unassigned"}</span>
               {facts.price_list && <span>Price list: {facts.price_list}</span>}
               {detail.billing_account && componentVisible(view, "billing") && (
                 <span><button type="button" className="account-meta-link" onClick={() => onTabChange("billing")}>Billing account #{detail.billing_account.id}</button></span>
@@ -271,6 +272,7 @@ export default function AccountWorkspace({
         {tab === "details" && state("profile") === "shown" && <>
           <Details form={form} partyId={partyId} onEdit={ws.canRun("INT-29") ? () => ws.runIntent("INT-29", { entity_type: "party", entity_id: partyId }) : undefined} />
           <Secondary title="Identity verification history"><RecordsWidget detail={detail} sections={["identity"]} onRequestIntent={onRequestIntent} /></Secondary>
+          {facts.segment !== "B2C" && <Secondary title="Customer portal sign-ins"><PortalAccess partyId={partyId} /></Secondary>}
           <Secondary title="Customer journey">
             <ol className="account-journey">
               {overview.journey.steps.map(step => <li key={step.label}><StatusChip value={step.reached ? "completed" : "pending"} /><span>{step.label}</span><small>{step.at ? date(step.at) : ""}</small></li>)}

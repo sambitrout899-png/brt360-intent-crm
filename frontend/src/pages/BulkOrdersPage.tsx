@@ -21,6 +21,7 @@ type Detail = Summary & { row_items: Row[] };
 
 const STAGE: Record<string, { label: string; tone: "slate" | "sky" | "emerald" | "amber" | "red" | "violet" }> = {
   invalid: { label: "invalid", tone: "red" }, queued: { label: "queued", tone: "slate" }, ordering: { label: "ordering", tone: "sky" },
+  awaiting_presales: { label: "Presales check", tone: "amber" },
   awaiting_discount_approval: { label: "discount approval", tone: "amber" }, awaiting_order_approval: { label: "order approval", tone: "amber" },
   ready_for_approval: { label: "ready for approval", tone: "amber" }, ready_for_fulfillment: { label: "ready for fulfilment", tone: "sky" },
   in_fulfillment: { label: "in fulfilment", tone: "sky" }, fallout: { label: "fallout", tone: "red" }, completed: { label: "completed", tone: "emerald" },

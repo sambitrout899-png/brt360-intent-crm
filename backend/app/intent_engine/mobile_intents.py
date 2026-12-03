@@ -54,7 +54,8 @@ SPECS: dict[str, tuple[str, str, str, str, str | None, list[str], list[str]]] = 
                 "installed as an asset - with numbers (a golden number if asked), SIMs or eSIMs, the first recharge or the deposit and limit.",
                 "mobile", "📱", "party",
                 ["party_id", "offering_name", "pricing_attributes", "quantity", "msisdn", "iccid", "sim_type", "user_name", "wholesale_partner",
-                 "initial_recharge", "payment_method", "deposit", "credit_limit"],
+                 "initial_recharge", "payment_method", "deposit", "credit_limit", "service_account_party_id", "billing_account_party_id",
+                 "billing_profile_id"],
                 ["Activate 5 postpaid lines on BIZ_599 for customer 7 as eSIMs", "Activate a prepaid line on PRE_SMART for customer 7 with a recharge of 299"]),
     "INT-137": ("Swap a SIM", "A new SIM (or an eSIM) for a lost, stolen, damaged or upgraded one - identity checked first; "
                 "international, premium and roaming wait out a cool-down against SIM-swap fraud.", "mobile", "🔁", None,
@@ -240,8 +241,12 @@ RULES: list[tuple[str, re.Pattern]] = [
                            rf"|{_HAS_N}.*?\b(?:transfer|send|gift)\w*\s+\d+(?:\.\d+)?\s+(?:from|to)\s+\+?\d{{8,}}", _RULE_FLAGS)),
     ("INT-130", re.compile(rf"{_HAS_N}.*?\b(?:buy|add|activate|subscribe|give|get|remove|cancel|unsubscribe|stop|deactivate)\w*\b[^.]{{0,40}}"
                            r"\b(?:pack|bundle|bolt-?\s?on|add-?\s?on|booster|caller\s*tune|voicemail|vas)\b", _RULE_FLAGS)),
-    ("INT-129", re.compile(rf"(?:{_HAS_N}|(?=.*\bvoucher\b)).*?(?<!auto )(?<!auto-)\b(?:recharge|top\s*-?\s*up|reload)\w*\b", _RULE_FLAGS)),
-    ("INT-131", re.compile(rf"{_HAS_N}.*?\b(?:balance|data\s+left|minutes\s+left|validity|how\s+much\s+(?:data|balance|credit))\b", _RULE_FLAGS)),
+    # with a number, a voucher - or said of a line ("recharge the prepaid line for Mu Mobile": the agent finds the number)
+    ("INT-129", re.compile(rf"(?:{_HAS_N}|(?=.*\bvoucher\b)|(?=.*\b(?:prepaid|line|sim|mobile)\b)).*?(?<!auto )(?<!auto-)"
+                           r"\b(?:recharge|top\s*-?\s*up|reload)\w*\b(?![^.]{0,20}\bvouchers?\b)", _RULE_FLAGS)),
+    ("INT-131", re.compile(rf"{_HAS_N}.*?\b(?:balance|data\s+left|minutes\s+left|validity|how\s+much\s+(?:data|balance|credit))\b"
+                           r"|(?=.*\b(?:prepaid|line|sim|mobile|data)\b).*?\b(?:check|show|what(?:'s|\s+is))\s+(?:the\s+|my\s+)?(?:prepaid\s+)?"
+                           r"(?:balance|data\s+left|validity)\b(?![^.]{0,25}\b(?:bill|invoice|account|outstanding|due)\b)", _RULE_FLAGS)),
     ("INT-139", re.compile(rf"{_HAS_N}.*?(?:\b(?:bar|unbar|block|unblock|barring)\w*\b|\breport\w*\b[^.]{{0,20}}\b(?:lost|stolen)\b|\b(?:lost|stolen)\b)", _RULE_FLAGS)),
     ("INT-136", re.compile(r"\b(?:activate|provision|open|issue|add|create|order|sell)\w*\s+(?:an?\s+|the\s+)?(?:\d+\s+)?(?:new\s+)?"
                            r"(?:(?:pre-?\s?paid|post-?\s?paid|mobile|business|corporate|employee)\s+)+(?:lines?|connections?|sims?|numbers?|subscriptions?)\b(?!\s+items?)"

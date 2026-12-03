@@ -401,7 +401,24 @@ export function OrgStructureSection() {
 // ---------------------------------------------------------------- roles & access
 
 function emptyRoleForm() {
-  return { name: "", description: "", pages: [] as string[] };
+  return { name: "", description: "", pages: [] as string[], dashboard: "" };
+}
+
+/** Which dashboard the role's users land on - blank: worked out from the role, position and department names. */
+function DashboardPicker({ options, value, onChange }: { options: { key: string; label: string }[]; value: string; onChange: (v: string) => void }) {
+  return (
+    <label className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+      Home dashboard
+      <select value={value} onChange={(e) => onChange(e.target.value)} className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200">
+        <option value="">Work it out from the names</option>
+        {options.map((o) => (
+          <option key={o.key} value={o.key}>
+            {o.label}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
 }
 
 function PageChecklist({ pages, value, onChange }: { pages: { key: string; label: string }[]; value: string[]; onChange: (pages: string[]) => void }) {
@@ -455,6 +472,7 @@ export function RolesAccessSection({ onAccessChanged }: { onAccessChanged?: () =
     onAccessChanged?.();
   });
   const pages = catalog?.pages ?? [];
+  const dashboards = catalog?.dashboards ?? [];
   const pageLabel = new Map(pages.map((p) => [p.key, p.label]));
   const deptNames = new Map(departments.map((d) => [d.id, d.name]));
   const activePositions = positions.filter((p) => p.is_active);
@@ -466,7 +484,7 @@ export function RolesAccessSection({ onAccessChanged }: { onAccessChanged?: () =
 
   async function saveRole() {
     if (!editingRole) return;
-    if (await run(() => updateRole(editingRole.id, { name: editingRole.name.trim(), description: editingRole.description, pages: editingRole.pages }), "Failed to update role."))
+    if (await run(() => updateRole(editingRole.id, { name: editingRole.name.trim(), description: editingRole.description, pages: editingRole.pages, dashboard: editingRole.dashboard }), "Failed to update role."))
       setEditingRole(null);
   }
 
@@ -575,6 +593,7 @@ export function RolesAccessSection({ onAccessChanged }: { onAccessChanged?: () =
                   <input value={editingRole.description} onChange={(e) => setEditingRole({ ...editingRole, description: e.target.value })} placeholder="Description" className={CELL} />
                 </div>
                 <PageChecklist pages={pages} value={editingRole.pages} onChange={(p) => setEditingRole({ ...editingRole, pages: p })} />
+                <DashboardPicker options={dashboards} value={editingRole.dashboard} onChange={(v) => setEditingRole({ ...editingRole, dashboard: v })} />
                 <div className="flex gap-2">
                   <button onClick={saveRole} className={`${SMALL_BTN} hover:border-sky-500 hover:text-sky-400`}>
                     Save
@@ -588,6 +607,11 @@ export function RolesAccessSection({ onAccessChanged }: { onAccessChanged?: () =
               <div key={r.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-slate-950 px-4 py-3 text-sm">
                 <span className="font-semibold text-slate-200">{r.name}</span>
                 <span className="text-xs text-slate-500">{r.user_count} user(s)</span>
+                {r.dashboard && (
+                  <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-xs text-sky-300" title="The dashboard its users land on">
+                    🏠 {dashboards.find((d) => d.key === r.dashboard)?.label ?? r.dashboard}
+                  </span>
+                )}
                 <div className="flex flex-wrap gap-1">
                   {r.pages.map((p) => (
                     <span key={p} className="rounded bg-slate-800 px-1.5 py-0.5 text-xs text-slate-300">
@@ -598,7 +622,7 @@ export function RolesAccessSection({ onAccessChanged }: { onAccessChanged?: () =
                 </div>
                 <div className="ml-auto flex gap-2">
                   <button
-                    onClick={() => setEditingRole({ id: r.id, name: r.name, description: r.description, pages: r.pages })}
+                    onClick={() => setEditingRole({ id: r.id, name: r.name, description: r.description, pages: r.pages, dashboard: r.dashboard ?? "" })}
                     className={`${SMALL_BTN} hover:border-sky-500 hover:text-sky-400`}
                   >
                     Edit
@@ -624,6 +648,7 @@ export function RolesAccessSection({ onAccessChanged }: { onAccessChanged?: () =
             </label>
           </div>
           <PageChecklist pages={pages} value={roleForm.pages} onChange={(p) => setRoleForm((f) => ({ ...f, pages: p }))} />
+          <DashboardPicker options={dashboards} value={roleForm.dashboard} onChange={(v) => setRoleForm((f) => ({ ...f, dashboard: v }))} />
           <button onClick={addRole} className={PRIMARY_BTN}>
             Create Role
           </button>

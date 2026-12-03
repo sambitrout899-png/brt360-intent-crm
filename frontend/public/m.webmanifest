@@ -1,0 +1,16 @@
+{
+  "name": "BRT 360 Field",
+  "short_name": "BRT Field",
+  "description": "Leads, visits and field jobs on the phone - BRT 360",
+  "id": "/m",
+  "start_url": "/m",
+  "scope": "/m",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#ffffff",
+  "theme_color": "#0284c7",
+  "icons": [
+    { "src": "/brt-icon-180.png", "sizes": "180x180", "type": "image/png", "purpose": "any" },
+    { "src": "/brt-icon-64.png", "sizes": "64x64", "type": "image/png", "purpose": "any" }
+  ]
+}

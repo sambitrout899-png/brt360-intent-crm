@@ -37,6 +37,8 @@ class PatternIn(BaseModel):
     products: str = ""
     segment: str = ""
     order_type: str = "new"
+    service_type: str = ""  # fixed / fixed_voip / mobile - blank = any
+    payment_type: str = ""  # prepaid / postpaid - blank = any
     priority: int = 100
     mode: str = "deterministic"
     trigger_intents: str = ""  # vanilla / custom intent codes, comma-separated - blank = Order Control approval
@@ -61,7 +63,8 @@ def _do(db: Session, fn: Callable[[], Any]) -> Any:
 def _pattern_out(p: FulfillmentPattern) -> dict[str, Any]:
     graph = fulfillment_engine.load_graph(p)
     return {"id": p.id, "name": p.name, "description": p.description, "products": p.products, "segment": p.segment,
-            "order_type": p.order_type, "priority": p.priority, "mode": p.mode, "trigger_intents": p.trigger_intents or "",
+            "order_type": p.order_type, "service_type": p.service_type or "", "payment_type": p.payment_type or "",
+            "standard_key": p.standard_key or "", "priority": p.priority, "mode": p.mode, "trigger_intents": p.trigger_intents or "",
             "started_by": fulfillment_engine.triggers(p), "graph": graph, "version": p.version,
             "is_active": p.is_active, "validation_errors": fulfillment_engine.validate_graph(graph, fulfillment_engine.known_resources(object_session(p), p.tenant_id)),
             "updated_at": p.updated_at}
@@ -79,6 +82,11 @@ def _apply(db: Session, tenant_id: int, p: FulfillmentPattern, payload: PatternI
         raise HTTPException(400, f"mode must be one of: {', '.join(PLAN_MODES)}")
     if payload.order_type not in ("", "new", "change", "cancel", "suspend"):
         raise HTTPException(400, "order_type must be new, change, cancel, suspend - or blank for any")
+    if payload.service_type not in ("", *fulfillment_engine.SERVICE_TYPES):
+        raise HTTPException(400, f"service_type must be {', '.join(fulfillment_engine.SERVICE_TYPES)} - or blank for any")
+    if payload.payment_type not in ("", *fulfillment_engine.PAYMENT_TYPES):
+        raise HTTPException(400, "payment_type must be prepaid or postpaid - or blank for any")
+    p.service_type, p.payment_type = payload.service_type, payload.payment_type
     codes = list(dict.fromkeys(c.strip().upper() for c in payload.trigger_intents.split(",") if c.strip()))
     if codes:
         known = {i["code"] for i in fulfillment_ai.trigger_intents(db, tenant_id)} | {fulfillment_engine.APPROVAL_INTENT}
@@ -188,6 +196,23 @@ def create_from_template(payload: dict[str, Any] = Body(default={}), db: Session
     return _pattern_out(p)
 
 
+@admin_router.post("/patterns/standard")
+def add_standard_patterns(db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
+    """The out-of-the-box plans the tenant doesn't have (B2B / B2C fixed line, with VoIP, mobile - prepaid and
+    postpaid) - created active; the ones it has, changed or not, are left as they are."""
+    made = fulfillment_engine.ensure_standard(db, tenant_id)
+    db.commit()
+    return {"created": made, "patterns": [_pattern_out(p) for p in db.query(FulfillmentPattern).filter(
+        FulfillmentPattern.tenant_id == tenant_id, FulfillmentPattern.standard_key != "").order_by(FulfillmentPattern.name)]}
+
+
+@admin_router.post("/patterns/{pattern_id}/restore")
+def restore_pattern(pattern_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
+    """An out-of-the-box plan back to how it came (a new version - orders already running keep theirs)."""
+    p = _owned(db, tenant_id, pattern_id)
+    return _do(db, lambda: _pattern_out(fulfillment_engine.restore_standard(db, p)))
+
+
 @admin_router.get("/patterns/{pattern_id}")
 def get_pattern(pattern_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
     return _pattern_out(_owned(db, tenant_id, pattern_id))
@@ -232,6 +257,8 @@ def deactivate_pattern(pattern_id: int, db: Session = Depends(get_db), tenant_id
 @admin_router.delete("/patterns/{pattern_id}", status_code=204)
 def delete_pattern(pattern_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> None:
     p = _owned(db, tenant_id, pattern_id)
+    if p.standard_key:
+        raise HTTPException(400, "This is one of the out-of-the-box plans - deactivate it instead of deleting it (it can be restored)")
     if db.query(FulfillmentOrder.id).filter(FulfillmentOrder.pattern_id == p.id).first() is not None:
         raise HTTPException(400, "Orders have run on this pattern - deactivate it instead of deleting it")
     db.delete(p)

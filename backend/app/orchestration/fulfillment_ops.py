@@ -30,7 +30,8 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.crm_core import account_service, approval_service
+from app import capabilities
+from app.crm_core import approval_service
 from app.crm_core import product_config_service as product_config
 from app.integration import (
     billing_initiation_adapter,
@@ -76,8 +77,12 @@ def op_record_customer_decision(db: Session, tenant_id: int, proposal_id: int, d
     proposal.status = ProposalStatus.customer_approved if decision == "approve" else ProposalStatus.customer_rejected
     proposal.decided_at = utcnow()
     db.flush()
+    from app.crm_core import deal_revision
+
+    # a revised proposal: accepted, the change goes onto the order it revises (or the deal moves on)
+    revised = deal_revision.on_customer_decided(db, tenant_id, proposal.quote_id, decision == "approve") or {}
     # the quote too - a flow that runs after the customer's answer acts on it ("then create the order")
-    return {"proposal_id": proposal.id, "quote_id": proposal.quote_id, "status": proposal.status.value}
+    return {"proposal_id": proposal.id, "quote_id": proposal.quote_id, "status": proposal.status.value, **revised}
 
 
 def op_generate_order_from_quote(db: Session, tenant_id: int, quote_id: int) -> dict[str, Any]:
@@ -100,12 +105,20 @@ def op_generate_order_from_quote(db: Session, tenant_id: int, quote_id: int) -> 
             "(or attach the customer's PO and have Sales Ops match it)"
         )
 
+    # a quote that prices a change of an installed B2B service: its order is that service's change order
+    from app.crm_core import change_quote
+
+    change = change_quote.for_quote(db, quote)
+    if change is not None:
+        return change_quote.order_from_quote(db, tenant_id, quote, change)
+
     opportunity = db.get(Opportunity, quote.opportunity_id)
     party_id = opportunity.lead.party_id
-    billing_account = order_adapter.get_or_create_billing_account(db, tenant_id, party_id)
-    first_item = quote.items[0] if quote.items else None
-    service_account_name = f"Order for Quote {quote_id}"
-    service_account = account_service.get_or_create_service_account(db, tenant_id, billing_account.id, service_account_name)
+    from app.crm_core import account_hierarchy
+
+    # the customer's default service account, billing account and billing profile in its hierarchy
+    accounts = account_hierarchy.resolve(db, tenant_id, opportunity.lead.party, {}, f"Order for Quote {quote_id}")
+    service_account = accounts.service_account
 
     order = order_adapter.create_order(
         db,
@@ -115,13 +128,18 @@ def op_generate_order_from_quote(db: Session, tenant_id: int, quote_id: int) -> 
         quote_id=quote_id,
         order_type=OrderType.new,
         monthly_price=quote.total_price,
+        contract_months=capabilities.service("sales.service_term")(db, quote) or 12,  # the duration the customer asked for
     )
+    account_hierarchy.stamp(order, accounts)
     order_item_ids = []
     for item in quote.items:
         order_item = order_adapter.add_order_item(db, order.id, item.product_offering_id, item.quantity)
         order_item_ids.append(order_item.id)
         # The product's configuration (pricing + technical attributes) rides along.
         product_config.carry_to_order(db, tenant_id, item, order_item, opportunity)
+    from app.crm_core import deal_revision
+
+    deal_revision.on_ordered(db, tenant_id, quote, order.id)  # a revised version ordered: its revision is done
     return {
         "order_id": order.id,
         "order_status": order.status.value,
@@ -163,7 +181,7 @@ def op_approve_order(
     instance = approval_service.get_chain_instance(db, "order", order.id)
     new = False
     if instance is None:
-        template = approval_service.resolve_order_control_template(db, tenant_id)
+        template = approval_service.resolve_order_control_template(db, tenant_id, approval_service.record_segment(db, "order", order))
         if template is None:
             return {"order_id": order.id, "chain_status": "approved", "auto_approved": True}
         # The request is the order's creator's - whoever opens the approval here is often the approver.
@@ -234,6 +252,9 @@ def op_close_work_order(db: Session, tenant_id: int, work_order_id: int) -> dict
         raise ValueError(f"Work order {work_order_id} not found")
     if work_order.kind == "tom":
         raise ValueError(f"Work order {work_order_id} belongs to a technical order (Fulfillment) - the engineer closes it in Field Service")
+    from app.crm_core import deal_revision
+
+    deal_revision.guard_close(db, work_order)  # a price change found on site is being requoted
     if work_order.kind == "installation":
         from app.crm_core import network_guidance
 
@@ -253,7 +274,7 @@ def op_close_work_order(db: Session, tenant_id: int, work_order_id: int) -> dict
 
 
 def op_activate_network(db: Session, tenant_id: int, order_item_id: int) -> dict[str, Any]:
-    ref = network_activation_adapter.activate_connection(order_item_id)
+    ref = network_activation_adapter.activate_connection(order_item_id, db=db, tenant_id=tenant_id, source=f"Order item {order_item_id} · activation")
     out: dict[str, Any] = {"order_item_id": order_item_id, "network_activation_ref": ref}
     attrs = product_config.order_item_attributes(db, order_item_id)
     if attrs is not None and attrs[1]:
@@ -288,7 +309,7 @@ def op_attach_acceptance_letter(db: Session, tenant_id: int, work_order_id: int,
 
 
 def op_initiate_billing(db: Session, tenant_id: int, service_account_id: int) -> dict[str, Any]:
-    ref = billing_initiation_adapter.initiate_billing(service_account_id)
+    ref = billing_initiation_adapter.initiate_billing(service_account_id, db=db, tenant_id=tenant_id, source=f"Service account {service_account_id} · billing")
     return {"service_account_id": service_account_id, "billing_initiation_ref": ref}
 
 
@@ -357,10 +378,11 @@ def op_activate_order(db: Session, tenant_id: int, order_id: int) -> dict[str, A
         WorkOrder.kind != "field_dispatch", WorkOrder.status.notin_(("complete", "cancelled"))).first()
     if pending:
         return {"order_id": order.id, "order_status": order.status.value, "waiting_for": "remaining fulfillment work orders"}
-    from app.crm_core import abo_service
+    from app.crm_core import abo_service, deal_revision
     abo_service.complete(db, order)
     db.flush()
-    return {"order_id": order.id, "order_status": order.status.value}
+    changes = deal_revision.on_order_live(db, tenant_id, order)  # changes accepted to be made once live
+    return {"order_id": order.id, "order_status": order.status.value, **({"revisions_placed": changes} if changes else {})}
 
 
 def op_convert_prospect_to_customer(db: Session, tenant_id: int, party_id: int) -> dict[str, Any]:

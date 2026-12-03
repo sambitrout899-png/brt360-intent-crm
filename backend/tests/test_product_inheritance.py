@@ -36,7 +36,7 @@ def test_class_narrows_library_and_product_narrows_class(client):
     design = client.get("/api/catalog/configuration/Office Fiber").json()
     speed = next(a for a in design["attributes"] if a["name"] == "Speed")
     assert speed["values"] == ["100 Mbps", "500 Mbps"] and speed["required"] and speed["overrides"] == "Business Broadband"
-    assert {"value": "500 Mbps", "type": "flat", "amount": 600.0} in speed["price_impacts"]
+    assert {"value": "500 Mbps", "type": "flat", "amount": 600.0, "charge": "recurring"} in speed["price_impacts"]
     assert not any(i["value"] == "1 Gbps" for i in speed["price_impacts"])
 
     # ...but never widen it, or make a required attribute optional

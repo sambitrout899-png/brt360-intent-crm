@@ -62,6 +62,12 @@ class FulfillmentPattern(Base):
     products: Mapped[str] = mapped_column(Text, default="")
     segment: Mapped[str] = mapped_column(String(20), default="")
     order_type: Mapped[str] = mapped_column(String(20), default="new")
+    # What kind of service it fulfils - fixed / fixed_voip / mobile (read from the products' product lines) -
+    # and how it is paid - prepaid / postpaid. Blank = any.
+    service_type: Mapped[str] = mapped_column(String(20), default="")
+    payment_type: Mapped[str] = mapped_column(String(20), default="")
+    # One of the out-of-the-box plans (fulfillment_engine.STANDARD_PATTERNS) - kept by key so it can be restored
+    standard_key: Mapped[str] = mapped_column(String(40), default="")
     # The highest-priority active pattern that matches an order is the one used.
     priority: Mapped[int] = mapped_column(Integer, default=100)
     # The intents whose completion starts it on their order - vanilla (INT-25, INT-107 ...) or the

@@ -125,6 +125,7 @@ def build_int50_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         an asset, and the change is a change order from that asset."""
         if not order.items:
             raise ValueError(f"Order {order.id} has no product to reconfigure")
+        abo_service.order_based_refusal(db, tenant_id, order)  # an installed service is changed from its asset (INT-107)
         offering = db.get(ProductOffering, order.items[0].product_offering_id)
         changes = pc.selection(db, tenant_id, offering.name, entities.get("pricing_attributes"))
         asset = abo_service.asset_of_order(db, tenant_id, order.id)
@@ -162,7 +163,7 @@ def build_int50_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         inventory_adapter.sync_asset_to_inventory(asset.asset_type, asset.identifier, technical)
         price_change = change["monthly_change"]
         if price_change:
-            account = order_adapter.get_or_create_billing_account(db, tenant_id, order.party_id)
+            account = order_adapter.billing_account_of(db, order)
             order_adapter.apply_billing_adjustment(db, account.id, change["order_id"], price_change, "Configuration change proration")
         event_bus.publish(db, execution_id, "order.reconfigured", {"order_id": order.id, "asset_id": asset.id, "change_order_id": change["order_id"],
                                                                    "delta": change.get("delta"), "provisioning_delta": provisioning})
@@ -227,7 +228,7 @@ def build_int50_steps(db: Session, tenant_id: int, execution_id: int, entities: 
             asset.attributes = json.dumps(technical)
             inventory_adapter.sync_asset_to_inventory(asset.asset_type, asset.identifier, technical)
         if delta_amount:
-            account = order_adapter.get_or_create_billing_account(db, tenant_id, order.party_id)
+            account = order_adapter.billing_account_of(db, order)
             order_adapter.apply_billing_adjustment(db, account.id, order.id, delta_amount, "Configuration change proration")
         event_bus.publish(db, execution_id, "order.reconfigured", {"order_id": order.id, "delta": state["lines"], "provisioning_delta": provisioning})
         return {"order_id": order.id, "new_monthly_price": new_monthly, "price_change": delta_amount, "status": order.status.value,

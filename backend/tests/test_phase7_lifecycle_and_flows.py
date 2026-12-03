@@ -106,7 +106,9 @@ def test_locked_quote_is_revised_not_edited(client):
 
     assert client.get(f"/api/quotes/{quote_id}").json()["status"] == "superseded"
     new_view = client.get(f"/api/records/quote/{new_id}").json()
-    assert new_view["state"] == "draft" and new_view["editable"] is True
+    # the new version goes for approval by itself (deal_revision) - here within the seller's authority, so approved at once
+    assert body["result"]["revision"].startswith("REV-") and body["result"]["revision_status"] in ("approval", "customer")
+    assert new_view["state"] in ("approved", "pending_approval")
     assert next(f for f in new_view["custom_fields"] if f["key"] == "po_number")["value"] == "PO-77"
     assert [r["revision_number"] for r in new_view["revisions"]] == [1, 2]
 

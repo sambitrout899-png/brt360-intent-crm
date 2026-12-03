@@ -124,6 +124,50 @@ def my_work(
     return sorted(items, key=lambda i: i.updated_at, reverse=True)
 
 
+def _warm(db: Session, tenant_id: int, refs: list[str]) -> list:
+    """Everything the buttons of many records look up, read in one query per kind (not one per record): the records,
+    their customers, the users, and each record's lifecycle meta. Returned to be held for the request."""
+    from collections import defaultdict
+
+    from sqlalchemy.orm import selectinload
+
+    from app.crm_core import batch
+    from app.db import prime
+    from app.models.approval import ApprovalChainInstance, ApprovalStepInstance
+    from app.models.lifecycle import EntityRecordMeta
+
+    by_type: dict[str, list[int]] = defaultdict(list)
+    for ref in refs:
+        entity_type, _, raw_id = ref.partition(":")
+        normalized = lifecycle_service.normalize_entity_type(entity_type)
+        if normalized in lifecycle_service.ENTITY_MODELS and raw_id.isdigit():
+            by_type[normalized].append(int(raw_id))
+    held: list = list(db.query(User).filter(User.tenant_id == tenant_id))
+    party_ids: set[int] = set()
+    for entity_type, ids in by_type.items():
+        model = lifecycle_service.ENTITY_MODELS[entity_type]
+        rows = batch.rows(db.query(model).filter(model.tenant_id == tenant_id), model.id, ids)
+        held += rows
+        party_ids |= {r.party_id for r in rows if getattr(r, "party_id", None)}
+        metas = {m.entity_id: m for m in batch.rows(db.query(EntityRecordMeta).filter(EntityRecordMeta.tenant_id == tenant_id,
+                                                                                    EntityRecordMeta.entity_type == entity_type),
+                                                     EntityRecordMeta.entity_id, ids)}
+        for i in ids:  # a record without meta is known to have none - not asked again
+            prime(db, ("record_meta", tenant_id, entity_type, i), EntityRecordMeta, metas.get(i))
+        held += list(metas.values())
+        approvals: dict[int, list] = defaultdict(list)
+        for a in batch.rows(db.query(ApprovalChainInstance).options(selectinload(ApprovalChainInstance.steps), selectinload(ApprovalChainInstance.template))
+                            .filter(ApprovalChainInstance.entity_type == entity_type).order_by(ApprovalChainInstance.id.desc()),
+                            ApprovalChainInstance.entity_id, ids):
+            approvals[a.entity_id].append(a)
+        for i in ids:  # newest first, as approval_service.latest_for reads them
+            prime(db, ("approvals", entity_type, i), (ApprovalChainInstance, ApprovalStepInstance), approvals.get(i, []))
+        held += [a for rows in approvals.values() for a in rows]
+    if party_ids:
+        held += batch.rows(db.query(Party).options(selectinload(Party.profile)), Party.id, party_ids)
+    return held
+
+
 class _Refs(BaseModel):
     refs: list[str] = Field(default_factory=list, max_length=500)  # "quote:12", "lead:3", ...
 
@@ -137,6 +181,7 @@ def record_buttons(
     access: Access = Depends(get_access),
 ) -> dict[str, list[dict]]:
     """The buttons of the given records (any page listing several), keyed "type:id"."""
+    held = _warm(db, tenant_id, payload.refs)  # noqa: F841 - kept alive: the session holds rows only while someone does
     out: dict[str, list[dict]] = {}
     for ref in dict.fromkeys(payload.refs):
         entity_type, _, raw_id = ref.partition(":")

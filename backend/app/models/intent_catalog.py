@@ -37,6 +37,9 @@ class IntentSetting(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     # comma-separated AppRole ids; empty = every role
     role_ids: Mapped[str] = mapped_column(Text, default="")
+    # comma-separated Position ids - who holds one (or a position above it) may run it too. Roles and positions
+    # both empty = everyone. Departments never grant an intent: access is by role or position only.
+    position_ids: Mapped[str] = mapped_column(Text, default="", server_default="")
     # comma-separated extra phrases the classifier recognises
     phrases: Mapped[str] = mapped_column(Text, default="")
     # JSON {field_key: default value}

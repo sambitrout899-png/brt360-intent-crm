@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, require_roles
@@ -18,7 +18,7 @@ from app.intent_engine.classifier import INTENT_LABELS as TELECOM_INTENT_LABELS
 from app.crm_core.training_service import INTENTS as TRAINING_INTENTS
 INTENT_LABELS = {**TELECOM_INTENT_LABELS, **{i["code"]: i["label"] for i in TRAINING_INTENTS}}
 from app.models.auth import User, UserRole
-from app.models.custom_fields import CUSTOM_FIELD_DATA_TYPES, CustomFieldDefinition, CustomFieldValue
+from app.models.custom_fields import CUSTOM_FIELD_DATA_TYPES, JOINED, CustomFieldDefinition, CustomFieldValue
 from app.models.flows import FLOW_ERROR_POLICIES, FLOW_TIMINGS, FLOW_TRIGGER_TYPES, FlowDefinition
 from app.models.lifecycle import (
     AssignmentRule,
@@ -37,7 +37,10 @@ from app.schemas.studio import (
     CustomFieldIn,
     CustomFieldOut,
     FlowDecisionIn,
+    FlowExplainIn,
     FlowGenerateIn,
+    FlowIntegrationAssistIn,
+    FlowIntegrationCreateIn,
     FlowGenerateOut,
     FlowIn,
     FlowOut,
@@ -428,7 +431,18 @@ def create_custom_field(
     from app.crm_core import custom_record_service
 
     entity_type = _field_entity_type(db, tenant_id, payload.entity_type)
-    if payload.data_type not in CUSTOM_FIELD_DATA_TYPES:
+    joined_spec = None
+    if payload.data_type == JOINED:
+        # a field shown from the parent / grandparent: allowed_values is the path, "quote_id > opportunity_id > name"
+        import json
+
+        from app.crm_core import joined_fields
+
+        try:
+            joined_spec = json.dumps(joined_fields.make_spec(db, tenant_id, entity_type, *joined_fields.parse_path(payload.allowed_values or "")))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    elif payload.data_type not in CUSTOM_FIELD_DATA_TYPES:
         raise HTTPException(400, f"data_type must be one of: {', '.join(CUSTOM_FIELD_DATA_TYPES)}")
     if custom_record_service.is_custom(entity_type) and payload.key in custom_record_service.RESERVED_FIELD_KEYS:
         raise HTTPException(400, f"'{payload.key}' is a field every record has - choose another key")
@@ -436,7 +450,7 @@ def create_custom_field(
         raise HTTPException(400, f"'{payload.key}' is a built-in {entity_type} field name - choose another key")
     if payload.data_type == "picklist" and not (payload.allowed_values or "").strip():
         raise HTTPException(400, "A picklist field needs allowed_values (comma-separated)")
-    allowed = payload.allowed_values if payload.data_type == "picklist" else None
+    allowed = payload.allowed_values if payload.data_type == "picklist" else joined_spec
     if payload.data_type == "lookup":
         # a lookup points to one record of a type - allowed_values names it ("party", "x_site", or its label)
         try:
@@ -456,12 +470,12 @@ def create_custom_field(
         label=payload.label,
         data_type=payload.data_type,
         allowed_values=allowed,
-        required=payload.required,
+        required=payload.required and joined_spec is None,
         default_value=None,
         section=getattr(payload, "section", None) or None,
         help_text=getattr(payload, "help_text", None) or None,
     )
-    if payload.default_value not in (None, "") and payload.data_type != "lookup":
+    if payload.default_value not in (None, "") and payload.data_type not in ("lookup", JOINED):
         from app.crm_core import custom_field_service
 
         try:
@@ -493,8 +507,18 @@ def deactivate_custom_field(field_id: int, db: Session = Depends(get_db), tenant
 @router.delete("/custom-fields/{field_id}", status_code=204)
 def delete_custom_field(field_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> None:
     defn = _owned_field(db, tenant_id, field_id)
-    db.query(CustomFieldValue).filter(CustomFieldValue.field_id == defn.id).delete()
-    db.delete(defn)
+    from app.crm_core import joined_fields
+
+    using = [d for d in joined_fields.dependents(db, tenant_id, defn.entity_type, defn.key) if d.id != defn.id]
+    if using:
+        raise HTTPException(400, f"Joined fields use it: {', '.join(f'{d.label} ({d.entity_type})' for d in using)} - remove them first")
+    from app.crm_core import field_removal
+
+    try:  # takes it off every page, list and rule too (the Page Designer's delete shows all that first)
+        field_removal.remove(db, tenant_id, defn)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(400, str(exc))
     db.commit()
 
 
@@ -842,6 +866,83 @@ def simulate_flow(
         return FlowSimulateOut(ok=False, error=str(err), run=err.run, error_detail=err.as_dict())
     finally:
         db.rollback()
+
+
+def _catalog_for(db: Session, tenant_id: int, entity_type: str | None, trigger_type: str, trigger_intent_type: str | None,
+                 required_fields: str | None) -> dict:
+    return flow_schema.field_catalog(db, tenant_id, _entity_or_none(entity_type), trigger_intent_type if trigger_type == "intent" else None,
+                                     required_fields if trigger_type == "custom_intent" else None)
+
+
+@router.post("/flows/explain")
+def explain_flow(payload: FlowExplainIn, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict:
+    """The flow on the canvas in plain words - for the people who own the process, not only the ones who built it."""
+    from app.orchestration import flow_logs
+
+    catalog = _catalog_for(db, tenant_id, payload.entity_type, payload.trigger_type, payload.trigger_intent_type, payload.required_fields)
+    code = {"intent": f"intent:{payload.trigger_intent_type or ''}:{payload.timing}",
+            "state_enter": f"state:{payload.entity_type or ''}:{payload.trigger_state or ''}"}.get(payload.trigger_type, payload.trigger_type)
+    trigger = flow_logs.trigger_text(db, tenant_id, code, INTENT_LABELS) if (payload.trigger_intent_type or payload.trigger_type != "intent") else ""
+    return {"trigger": trigger, "lines": flow_ai.explain(payload.graph, trigger, catalog.get("fields", []), flow_ai._operations(db, tenant_id))}
+
+
+@router.post("/flows/integration-assist")
+def integration_assist(payload: FlowIntegrationAssistIn, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict:
+    """Say what the step should send where: the operation, whether to wait for the reply, what to send (mapped to this
+    flow's fields) and what comes back - or a ready-to-create operation when none does it yet."""
+    from app import capabilities
+
+    catalog = _catalog_for(db, tenant_id, payload.entity_type, payload.trigger_type, payload.trigger_intent_type, payload.required_fields)
+    try:
+        return capabilities.service("hub.flow_assist")(db, tenant_id, payload.text, catalog.get("fields", []), payload.waits, payload.operation)
+    except ImportError as exc:
+        raise HTTPException(400, "The Integration Hub is not available in this workspace") from exc
+
+
+@router.post("/flows/integration-assist/create")
+def integration_assist_create(payload: FlowIntegrationCreateIn, db: Session = Depends(get_db),
+                              tenant_id: int = Depends(get_current_tenant_id)) -> dict:
+    """Adds the outbound operation the assistant proposed, ready to pick in the step."""
+    from app import capabilities
+
+    try:
+        op = capabilities.service("hub.flow_assist_create")(db, tenant_id, payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    db.commit()
+    return op
+
+
+# ---------- the flow run log (orchestration/flow_logs.py) ----------
+
+
+@router.get("/flow-run-log")
+def flow_run_log(flow_id: int | None = None, status: str | None = None, days: int | None = 30, q: str | None = None, record: str | None = None,
+                 active_only: bool = False, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0), db: Session = Depends(get_db),
+                 tenant_id: int = Depends(get_current_tenant_id)) -> dict:
+    """Every run of the flows - however it ended - newest first, with counts. Runs from before the log are read back once."""
+    from app.orchestration import flow_logs
+
+    return flow_logs.listing(db, tenant_id, flow_id=flow_id, status=status, days=days if days and days > 0 else None, q=q, record=record,
+                             active_only=active_only, limit=max(1, min(limit, 200)), offset=max(0, offset))
+
+
+@router.get("/flow-run-log/{log_id}")
+def flow_run_log_entry(log_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict:
+    from app.orchestration import flow_logs
+
+    story = flow_logs.run_story(db, tenant_id, log_id)
+    if story is None:
+        raise HTTPException(404, "Flow run not found")
+    return story
+
+
+@router.get("/flow-run-stats")
+def flow_run_stats(days: int | None = 30, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict:
+    """Each flow's runs over the period and its last run - the flow list's run column."""
+    from app.orchestration import flow_logs
+
+    return {str(k): v for k, v in flow_logs.per_flow(db, tenant_id, days if days and days > 0 else None).items()}
 
 
 # ---------- waiting flow runs (orchestration/flow_runs.py) ----------

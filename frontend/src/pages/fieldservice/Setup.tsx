@@ -72,17 +72,74 @@ function Card({ title, sub, chips, onClick }: { title: string; sub?: string; chi
 
 // ------------------------------------------------------------------ engineers
 
+type Roster = {
+  policy: { positions: string[]; roles: string[]; match: "either" | "both" };
+  engineers: { technician_id: number; name: string; email: string; positions: string[]; roles: string[] }[];
+  retired: { technician_id: number; name: string; had_user: boolean }[];
+};
+
+/** Field engineers are people: users holding the engineer position(s) and/or role(s) (backend crm_core/fs_roster.py). */
+function RosterCard({ onChanged }: { onChanged: () => void }) {
+  const [r, setR] = useState<Roster | null>(null);
+  const [edit, setEdit] = useState<{ positions: string; roles: string; match: "either" | "both" } | null>(null);
+  const act = useAction();
+  const load = useCallback(() => {
+    fsApi<Roster>("/roster").then(setR).catch(() => setR(null));
+  }, []);
+  useEffect(load, [load]);
+  if (!r) return null;
+  const save = async () => {
+    if (!edit) return;
+    const body = { positions: edit.positions.split(",").map((s) => s.trim()).filter(Boolean), roles: edit.roles.split(",").map((s) => s.trim()).filter(Boolean), match: edit.match };
+    if (await act.run(() => fsApi<Roster>("/roster", "PUT", body).then((x) => { setR(x); return x; }))) {
+      setEdit(null);
+      onChanged();
+    }
+  };
+  const who = [r.policy.positions.length ? `the ${r.policy.positions.join(" / ")} position` : "", r.policy.roles.length ? `the ${r.policy.roles.join(" / ")} role` : ""]
+    .filter(Boolean).join(r.policy.match === "both" ? " and " : " or ");
+  return (
+    <div className={`${CARD} space-y-2 p-4 text-xs text-slate-400`}>
+      <Notice text={act.error} onClose={() => act.setError(null)} />
+      <div className="flex flex-wrap items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <p className="text-sm font-semibold text-slate-100">Who the field engineers are</p>
+          <p>Users holding {who || "nothing yet"} - for installations of orders and for ticket visits alike. Give someone the position or role in Admin → Users and they appear here; take it away and they are no longer sent.</p>
+        </div>
+        {!edit && <button type="button" className={BTN} onClick={() => setEdit({ positions: r.policy.positions.join(", "), roles: r.policy.roles.join(", "), match: r.policy.match })}>Change</button>}
+      </div>
+      {edit && (
+        <div className="grid gap-2 md:grid-cols-[1fr_1fr_12rem_auto]">
+          <Field label="Positions (comma-separated)"><input className={INPUT} value={edit.positions} onChange={(x) => setEdit({ ...edit, positions: x.target.value })} /></Field>
+          <Field label="Roles (comma-separated)"><input className={INPUT} value={edit.roles} onChange={(x) => setEdit({ ...edit, roles: x.target.value })} /></Field>
+          <Field label="Who counts">
+            <select className={INPUT} value={edit.match} onChange={(x) => setEdit({ ...edit, match: x.target.value as "either" | "both" })}>
+              <option value="either">A position or a role</option><option value="both">Both a position and a role</option>
+            </select>
+          </Field>
+          <div className="flex items-end gap-2"><button type="button" className={BTN_PRIMARY} disabled={act.busy} onClick={save}>Save</button>
+            <button type="button" className={BTN} onClick={() => setEdit(null)}>Cancel</button></div>
+        </div>
+      )}
+      <p>{r.engineers.length} engineer(s) on the roster{r.engineers.length === 0 ? " - nobody can be sent until someone holds the position or role" : ""}.
+        {r.retired.length > 0 && ` No longer sent: ${r.retired.map((x) => x.name + (x.had_user ? "" : " (sample)")).join(", ")}.`}</p>
+    </div>
+  );
+}
+
 function Engineers() {
   const [rows, load] = useList<Engineer>("/engineers");
   const [regions] = useList<Region>("/regions");
-  const [open, setOpen] = useState<Engineer | "new" | null>(null);
+  const [roster, setRoster] = useState<Record<number, { positions: string[]; roles: string[] }>>({});
+  const [open, setOpen] = useState<Engineer | null>(null);
+  const loadRoster = useCallback(() => {
+    fsApi<Roster>("/roster").then((x) => setRoster(Object.fromEntries(x.engineers.map((e) => [e.technician_id, e])))).catch(() => setRoster({}));
+  }, []);
+  useEffect(loadRoster, [loadRoster]);
   return (
     <div className="space-y-3">
-      <div className="flex justify-end">
-        <button type="button" className={BTN} onClick={() => setOpen("new")}>
-          + Engineer
-        </button>
-      </div>
+      <RosterCard onChanged={() => { load(); loadRoster(); }} />
+      {rows.length === 0 && <Empty>No field engineers yet - give users the engineer position or role (Admin → Users).</Empty>}
       <Grid>
         {rows.map((e) => (
           <Card
@@ -97,14 +154,16 @@ function Engineers() {
                     {s.skill} {"●".repeat(s.level)}
                   </Chip>
                 ))}
+                {e.skills.length === 0 && <Chip tone="amber">skills not recorded</Chip>}
+                {[...(roster[e.technician_id]?.positions ?? []), ...(roster[e.technician_id]?.roles ?? [])].map((x) => <Chip key={x} tone="emerald">{x}</Chip>)}
                 {e.trunk_name ? <Chip tone="sky">trunk</Chip> : <Chip tone="amber">no trunk</Chip>}
               </>
             }
           />
         ))}
       </Grid>
-      <Drawer open={open !== null} onClose={() => setOpen(null)} title={open === "new" ? "New engineer" : open?.name ?? ""}>
-        {open && <EngineerEditor e={open === "new" ? null : open} regions={regions} onDone={() => { setOpen(null); load(); }} />}
+      <Drawer open={open !== null} onClose={() => setOpen(null)} title={open?.name ?? ""}>
+        {open && <EngineerEditor e={open} regions={regions} onDone={() => { setOpen(null); load(); }} />}
       </Drawer>
     </div>
   );
@@ -154,8 +213,8 @@ function EngineerEditor({ e, regions, onDone }: { e: Engineer | null; regions: R
     <div className="space-y-3">
       <Notice text={act.error} onClose={() => act.setError(null)} />
       <div className="grid grid-cols-2 gap-2">
-        <Field label="Name">
-          <input className={INPUT} value={f.name} onChange={(x) => setF({ ...f, name: x.target.value })} />
+        <Field label="Name" hint="The user's own name - change it in Admin → Users">
+          <input className={INPUT} value={f.name} readOnly disabled />
         </Field>
         <Field label="Service region">
           <select className={INPUT} value={f.region_id} onChange={(x) => setF({ ...f, region_id: x.target.value })}>
@@ -599,7 +658,7 @@ function EntitlementEditor({ e, onDone }: { e: Entitlement | null; onDone: () =>
   const act = useAction();
   useEffect(() => {
     if (e) return;
-    const t = setTimeout(() => listParties(q || undefined).then((p) => setParties(p.slice(0, 50))).catch(() => setParties([])), 200);
+    const t = setTimeout(() => listParties(q || undefined, 50).then((p) => setParties(p.slice(0, 50))).catch(() => setParties([])), 200);
     return () => clearTimeout(t);
   }, [q, e]);
   return (

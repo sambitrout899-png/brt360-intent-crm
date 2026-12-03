@@ -56,7 +56,35 @@ export interface MapProcess {
   key: string;
   label: string;
   steps: string[];
+  /** the tenant's own sub-process (not one of BRT's) */
+  tenant?: boolean;
+  /** why a process of the tenant's own has no steps on the map */
+  empty_reason?: string;
+  /** the process's switches (B2C New Connect: the sales path) - set in a version, live when it is activated */
+  option_specs?: Record<string, { label: string; default: string; values: Record<string, string> }>;
+  options?: Record<string, string>;
+  /** who receives the process's hand-overs (Presales, Sales Ops, CPMO ...): role -> position name, as it runs with this map */
+  handoff_specs?: Record<string, { label: string; words: string; step: string }>;
+  handoffs?: Record<string, string>;
+  /** set in the editor: the hand-overs were changed in this draft (they go into the version) */
+  handoffs_set?: boolean;
+  /** the TM Forum eTOM process element each step stands for (the B2C processes) */
+  etom?: Record<string, string>;
+  /** what a step is called in this process when narrower than its intent's name (B2C mobile: Number feasibility) */
+  step_labels?: Record<string, string>;
 }
+
+/** A version's change to a sub-process: BRT's (its key - steps, a new name, its switches) or the tenant's own. */
+export interface MapProcessOverride {
+  key: string;
+  label?: string;
+  steps: string[];
+  options?: Record<string, string>;
+  handoffs?: Record<string, string>;
+}
+
+/** Where the boxes sit: on the process map (key "__processes__") and on each sub-process map (its key). */
+export type MapLayouts = Record<string, Record<string, { x: number; y: number }>>;
 
 export interface MapDifference {
   kind: string;
@@ -69,6 +97,10 @@ export interface FunctionMap {
   nodes: MapNode[];
   edges: MapEdge[];
   processes: MapProcess[];
+  process_overrides?: MapProcessOverride[];
+  /** the organization's active positions - who a process's hand-overs can go to */
+  org_positions?: string[];
+  layouts?: MapLayouts;
   vanilla: boolean;
   saved_at?: string | null;
   saved_by?: string | null;
@@ -87,7 +119,7 @@ export interface MapBuild {
   name: string;
   request: string;
   status: "pending" | "built";
-  placement: { mode: "new" | "append"; label?: string; process_key?: string } | null;
+  placement: { mode: "new" | "append" | "config"; label?: string; process_key?: string } | null;
   pieces: { engine: string; title: string }[];
   made: { kind: string; id: number | string; name: string; where: string }[];
 }
@@ -154,4 +186,6 @@ export interface MapPlan {
 export interface MapDraft {
   nodes: Pick<MapNode, "code" | "label" | "lane" | "active" | "x" | "dy">[];
   edges: Pick<MapEdge, "source" | "target" | "kind" | "why" | "when">[];
+  processes?: MapProcessOverride[];
+  layouts?: MapLayouts;
 }

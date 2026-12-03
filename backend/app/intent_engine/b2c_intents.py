@@ -5,6 +5,9 @@
           Module checks feasibility (service at the installation address,
           eligibility, availability, credit), then submits and books it.
           Any channel: IVR, retail point, store, WhatsApp, SMS, USSD, web, app.
+  INT-159 Presales check on an order - a fixed-line B2C order (or a change to
+          how a fixed-line service is built) waits for Presales' feasibility
+          check, as B2B fixed line does; feasible sends it on.
   INT-105 Log an order interaction - the same order touched on another
           channel (a WhatsApp follow-up, a store visit, an IVR status call);
           its status comes back, and the order's channel timeline grows.
@@ -20,7 +23,7 @@ from typing import Any
 
 from app.crm_core.b2c_order_service import ALIASES, CHANNELS
 
-CODES = ("INT-104", "INT-105", "INT-106", "INT-107", "INT-108")
+CODES = ("INT-104", "INT-105", "INT-106", "INT-107", "INT-108", "INT-159", "INT-160", "INT-161", "INT-162", "INT-163", "INT-164", "INT-165")
 
 # code -> (label, description, category, icon, target, fields, examples)
 SPECS: dict[str, tuple[str, str, str, str, str | None, list[str], list[str]]] = {
@@ -28,24 +31,51 @@ SPECS: dict[str, tuple[str, str, str, str, str | None, list[str], list[str]]] = 
                 "suspend, resume, terminate, relocation, account transfer, MNP port-in / port-out. The asset updates only after fulfillment.",
                 "orders", "🔧", "order",
                 ["asset_id", "asset_operation", "offering_name", "quantity", "pricing_attributes", "technical_attributes", "requested_discount_pct",
-                 "target_service_account_id", "target_site", "port_number", "donor_operator", "order_id", "target_party_id", "promotion",
+                 "target_service_account_id", "target_site", "port_number", "donor_operator", "target_party_id", "promotion",
                  "recipient_operator", "waive_penalty", "due_date"], ["Modify an installed asset", "Upgrade asset 4 to 500 Mbps", "Port out number 9876543210 to Airtel"]),
     "INT-108": ("Confirm order fulfillment", "Record fulfillment completion and assetize the order lines. Only confirm after orchestration has completed.", "orders", "✅", "order", ["order_id"], ["Confirm fulfillment of order 12"]),
     "INT-106": ("Order an offering", "Create an order and its line without a quote. Silent uses product defaults and no discount; interactive opens configuration before explicit provisioning submission.",
                 "orders", "🛒", "order",
-                ["party_id", "offering_name", "service_account_id", "order_mode", "quantity", "pricing_attributes", "technical_attributes", "requested_discount_pct", "submit_for_provisioning"],
+                ["party_id", "offering_name", "service_account_id", "order_mode", "quantity", "pricing_attributes", "technical_attributes", "requested_discount_pct", "submit_for_provisioning",
+                 "service_account_party_id", "billing_account_party_id", "billing_profile_id"],
                 ["Order an offering for customer 12", "Order an offering in silent mode"]),
     "INT-104": ("Place a B2C order", "A consumer's order straight from the prospect - no lead, opportunity or quote. The Order Module checks "
                 "feasibility (service at the address, eligibility, stock, credit) and books it. From any channel: IVR, retail point, store, "
                 "WhatsApp, SMS, USSD, web, app.",
                 "orders", "🛒", "order",
-                ["party_id", "products", "order_channel", "channel_reference", "installation_address", "payment_method", "card_last4"],
+                ["party_id", "products", "order_channel", "channel_reference", "installation_address", "payment_method", "card_last4",
+                 "service_account_party_id", "billing_account_party_id", "billing_profile_id"],
                 ["Place a B2C order for customer 12: Home Fiber 100 at 4 Park Street, Kolkata via WhatsApp",
                  "Book a home broadband order for prospect 9 at the store - Home Fiber 100 and Router CPE"]),
     "INT-105": ("Log an order interaction", "The customer came back about an order on another channel - a WhatsApp message, a store visit, an "
                 "IVR call - it is added to the order's channel timeline and the order's status comes back.",
                 "orders", "💬", "order", ["order_id", "party_id", "order_channel", "interaction", "channel_reference", "notes"],
                 ["Customer asked about order 7 on WhatsApp", "Log a store visit for order 7 - came to pick up the router"]),
+    # the consumer order journey (crm_core/b2c_journey.py, eTOM - app/etom.py)
+    "INT-160": ("Configure the consumer order", "Configure the product on a consumer order - its attributes, the discount, the SIM type "
+                "(mobile) or prepaid / postpaid (fixed line). A discount the approval setup covers waits for its approver.",
+                "orders", "🧩", "order", ["order_id", "offering_name", "pricing_attributes", "technical_attributes", "requested_discount_pct",
+                                         "sim_type", "payment_type"], ["Configure order 12: speed 300 Mbps", "Configure order 12 with an eSIM"]),
+    "INT-161": ("Check order feasibility", "Is the consumer order feasible? Fixed line: the site and the network serving it; "
+                "mobile (number feasibility): eligibility, the free numbers to choose from - vanity (platinum / gold / silver, "
+                "with a one-time charge) and standard - and SIM stock.", "orders", "📡", "order", ["order_id", "installation_address", "number_search"],
+                ["Check feasibility for order 12", "Check order 12 at 4 Park Street, Kolkata", "Number feasibility for order 12 with 786"]),
+    "INT-162": ("Reserve resources", "Reserve what the consumer order needs from the network inventory - a fixed line: the network "
+                "resources at its site (port, ONT, IP ...); a mobile line (number reservation): the number (MSISDN) picked - a vanity "
+                "number adds its one-time charge - and the SIM (ICCID / IMSI).", "orders", "📌", "order",
+                ["order_id", "msisdn", "iccid"], ["Reserve number 9100000005 for order 12", "Reserve the resources for order 12"]),
+    "INT-163": ("Take the advance payment", "A prepaid consumer order is paid before activation - the first period and the one-time "
+                "charges; a postpaid one has its credit authorised.", "orders", "💳", "order",
+                ["order_id", "payment_method", "amount", "card_last4", "reference"], ["Take the advance payment for order 12 by UPI"]),
+    "INT-164": ("Activate the consumer order", "Submit the consumer order to the fulfilment pattern for its kind of service and payment - "
+                "mobile: number, SIM and network activation; fixed line: installation and test.", "orders", "⚡", "order", ["order_id"],
+                ["Activate order 12"]),
+    "INT-165": ("Ship the SIM", "Send the physical SIM of a consumer order sold on a remote channel (in a store it is handed over).",
+                "orders", "📦", "order", ["order_id", "carrier", "tracking_number", "address"], ["Ship the SIM for order 12 by BlueDart"]),
+    "INT-159": ("Presales check on an order", "Presales' feasibility check on a B2C order that installs or changes a fixed-line service, "
+                "as for B2B fixed line: feasible sends it on (submitted / to fulfilment), not feasible stops it.",
+                "orders", "📡", "order", ["order_id", "decision", "inventory_override", "override_reason", "notes", "technical_attributes"],
+                ["Presales: order 12 is feasible", "Order 12 is not feasible - no fibre in the building"]),
 }
 LABELS: dict[str, str] = {code: spec[0] for code, spec in SPECS.items()}
 
@@ -74,6 +104,16 @@ LIB: dict[str, dict[str, Any]] = {
                           "help": "Links this order to the conversation or transaction on that channel"},
     "installation_address": {"label": "Installation address", "placeholder": "e.g. 4 Park Street, Kolkata",
                              "help": "The Order Module checks service feasibility here"},
+    "msisdn": {"label": "Mobile number (MSISDN)", "type": "picklist", "source": "@journey_msisdns",
+               "help": "Free numbers - standard (free) and vanity (one-time charge by tier); blank = the first free standard number"},
+    "number_search": {"label": "Number search (digits)", "placeholder": "e.g. 786 or 9999",
+                      "help": "Mobile only - list free numbers containing these digits"},
+    "iccid": {"label": "SIM (ICCID / IMSI)", "type": "picklist", "source": "@journey_sims",
+              "help": "Free SIMs in stock - blank = the first free one (an eSIM needs none)"},
+    "sim_type": {"label": "SIM type", "type": "picklist", "values": ["physical", "esim"], "default": None},
+    "payment_type": {"label": "Prepaid or postpaid", "type": "picklist", "values": ["prepaid", "postpaid"], "default": None},
+    "carrier": {"label": "Carrier", "placeholder": "e.g. BlueDart"},
+    "tracking_number": {"label": "Tracking number"},
     "interaction": {"label": "What happened", "type": "picklist",
                     "values": ["enquiry", "status_check", "update", "payment", "appointment", "complaint", "cancellation_request"],
                     "default": "enquiry"},
@@ -81,8 +121,19 @@ LIB: dict[str, dict[str, Any]] = {
 OVERRIDES: dict[tuple[str, str], dict[str, Any]] = {
     ("INT-106", "requested_discount_pct"): {"label": "Order line discount (%)", "default": 0},
     ("INT-104", "party_id"): {"label": "B2C customer", "help": "A B2C prospect or consumer - no lead, opportunity or quote is needed"},
-    ("INT-104", "products"): {"label": "Products", "help": "Services sold to B2C customers, and equipment such as a router"},
+    ("INT-104", "products"): {"label": "Products", "help": "Services sold to B2C customers, and equipment such as a router",
+                              "source": "@segment_offerings:B2C"},
     ("INT-105", "notes"): {"label": "What the customer said or asked"},
+    # Presales on a B2C order - the same decision as INT-18 on a B2B opportunity
+    ("INT-159", "order_id"): {"label": "Order", "help": "A B2C order waiting for Presales' feasibility check"},
+    ("INT-159", "decision"): {"label": "Presales decision", "type": "picklist", "values": ["feasible", "not_feasible"], "default": None,
+                              "help": "Leave blank to go by the automatic checks at the installation address"},
+    ("INT-159", "inventory_override"): {"label": "Override the inventory check", "type": "boolean", "default": False,
+                                        "show_when": {"field": "decision", "in": ["feasible"]},
+                                        "help": "When Inventory is down or wrong: pass it - the resources are assigned at fulfilment"},
+    ("INT-159", "override_reason"): {"label": "Why override?", "type": "textarea", "show_when": {"field": "decision", "in": ["feasible"]}},
+    ("INT-159", "notes"): {"label": "Presales notes", "type": "textarea"},
+    ("INT-159", "technical_attributes"): {"help": "What provisioning needs - added to the order's services"},
 }
 # Change an asset: each operation shows only the details it uses
 _WHEN_OP = {
@@ -96,11 +147,28 @@ _WHEN_OP = {
 for _key, _ops in _WHEN_OP.items():
     OVERRIDES[("INT-107", _key)] = {**OVERRIDES.get(("INT-107", _key), {}), "show_when": {"field": "asset_operation", "in": _ops}}
 
-REQUIRED: dict[str, list[str]] = {"INT-104": ["party_id", "products", "order_channel"], "INT-105": ["order_channel"]}
+# INT-104's channel isn't asked for: when the request doesn't say, the order is taken in store (its default)
+REQUIRED: dict[str, list[str]] = {"INT-104": ["party_id", "products"], "INT-105": ["order_channel"]}
 REQUIRED["INT-106"] = ["party_id", "offering_name"]
-REQUIRED["INT-107"] = ["asset_operation"]
+REQUIRED["INT-107"] = ["asset_id", "asset_operation"]  # always from the asset, never from an order
 REQUIRED["INT-108"] = ["order_id"]
-EITHER: dict[str, list[tuple[str, ...]]] = {"INT-105": [("order_id", "party_id")], "INT-107": [("asset_id", "order_id")]}
+REQUIRED["INT-159"] = ["order_id"]
+for _code in ("INT-160", "INT-161", "INT-162", "INT-163", "INT-164", "INT-165"):
+    REQUIRED[_code] = ["order_id"]
+OVERRIDES.update({
+    ("INT-160", "offering_name"): {"label": "Service to configure", "help": "Blank = the order's (first) service"},
+    ("INT-160", "requested_discount_pct"): {"label": "Discount (%)", "help": "Above the automatic band it waits for the approver (Admin -> Approvals)"},
+    ("INT-160", "payment_type"): {"help": "Fixed line only - a mobile plan says prepaid or postpaid itself"},
+    ("INT-162", "msisdn"): {**LIB["msisdn"], "help": "Mobile only - standard numbers are free; a vanity number (platinum / gold / silver) "
+                                                     "adds its one-time charge; blank = the first free standard number"},
+    ("INT-162", "iccid"): {**LIB["iccid"], "help": "Mobile only - free SIMs in stock; blank = the first free one (an eSIM needs none)"},
+    ("INT-160", "sim_type"): LIB["sim_type"],
+    ("INT-160", "payment_type"): {**LIB["payment_type"], "help": "Fixed line only - a mobile plan says prepaid or postpaid itself"},
+    ("INT-161", "installation_address"): {"label": "Installation address", "help": "Fixed line - blank = the order's"},
+    ("INT-163", "amount"): {"label": "Amount", "help": "Blank = the whole advance"},
+    ("INT-165", "address"): {"label": "Deliver to", "help": "Blank = the order's ship-to address"},
+})
+EITHER: dict[str, list[tuple[str, ...]]] = {"INT-105": [("order_id", "party_id")]}
 
 
 def missing(code: str, entities: dict[str, Any]) -> list[str]:
@@ -123,7 +191,17 @@ _ASSET_CHANGE = re.compile(
     rf"|\b(?:change|switch|migrate)\s+(?:the\s+)?(?:product|plan|tariff)\b[^.]{{0,40}}\b(?:of|on|for)\s+(?:the\s+|this\s+)?{_SERVICE}",
     re.I)
 
+_ORDER_N = r"\border\s*#?\s*\d+"
 RULES: list[tuple[str, re.Pattern]] = [
+    ("INT-165", re.compile(rf"\bship\b[^.]{{0,20}}\bsim\b[^.]{{0,30}}{_ORDER_N}|{_ORDER_N}[^.]{{0,30}}\bship\b[^.]{{0,20}}\bsim\b", re.I)),
+    ("INT-162", re.compile(rf"\breserve\b[^.]{{0,40}}(?:number|msisdn|sim|iccid|resources?)\b[^.]{{0,40}}{_ORDER_N}", re.I)),
+    ("INT-163", re.compile(rf"\b(?:advance|up-?front)\s+payment\b[^.]{{0,40}}{_ORDER_N}|{_ORDER_N}[^.]{{0,40}}\b(?:advance|up-?front)\s+payment\b", re.I)),
+    ("INT-164", re.compile(rf"\bactivate\b[^.]{{0,10}}{_ORDER_N}", re.I)),
+    ("INT-161", re.compile(rf"\b(?:check|run)\b[^.]{{0,15}}\bfeasibility\b[^.]{{0,20}}{_ORDER_N}", re.I)),
+    ("INT-160", re.compile(rf"\bconfigure\b[^.]{{0,10}}{_ORDER_N}", re.I)),
+    # Presales on an order: "Presales: order 12 is feasible", "order 12 not feasible - no fibre", "feasibility check for order 12"
+    ("INT-159", re.compile(r"\border\s*#?\s*\d+\b[^.]{0,30}\b(?:is\s+)?(?:not\s+)?feasible\b|\bpresales\b[^.]{0,40}\border\s*#?\s*\d+"
+                           r"|\bfeasib\w*\s+(?:check\s+)?(?:for|on|of)\s+(?:the\s+)?order\s*#?\s*\d+", re.I)),
     ("INT-107", _ASSET_CHANGE),
     ("INT-106", re.compile(r"\border\s+an?\s+offering\b", re.I)),
     # an interaction on an existing order: "asked about order 7 on WhatsApp", "log a store visit for order 7"
@@ -247,6 +325,27 @@ def extract(code: str, text: str, fields: dict[str, Any], loose: dict[str, Any])
             e["payment_method"] = fields["payment_method"]
     if code == "INT-107":
         e.update({k: v for k, v in _asset_change(text).items() if k not in e})
+    if code == "INT-162":
+        if "msisdn" not in e and (m := re.search(r"\bnumber\s+(\+?\d{6,15})\b", text, re.I)):
+            e["msisdn"] = m.group(1)
+        if "iccid" not in e and (m := re.search(r"\b(\d{18,22}F?)\b", text)):
+            e["iccid"] = m.group(1)
+    if code == "INT-160" and "sim_type" not in e and re.search(r"\be-?sim\b", text, re.I):
+        e["sim_type"] = "esim"
+    if code == "INT-163" and "payment_method" not in e:
+        for word, method in (("upi", "upi"), ("cash", "cash"), ("card", "credit_card"), ("wallet", "wallet")):
+            if re.search(rf"\b{word}\b", text, re.I):
+                e["payment_method"] = method
+                break
+    if code == "INT-165" and "carrier" not in e and (m := re.search(r"\b(?:by|via|with)\s+([A-Z][\w-]+(?:\s+[A-Z][\w-]+)?)", text)):
+        e["carrier"] = m.group(1)
+    if code == "INT-159" and "decision" not in e:
+        if re.search(r"\b(?:not|in)\s*feasible\b|\binfeasible\b", text, re.I):
+            e["decision"] = "not_feasible"
+        elif re.search(r"\bfeasible\b", text, re.I):
+            e["decision"] = "feasible"
+        if "notes" not in e and (m := re.search(r"feasible\s*[-:–,]\s*(.+)$", text.strip(" ."), re.I)):
+            e["notes"] = m.group(1)[:300]
     if code == "INT-105":
         lowered = text.lower()
         e.setdefault("interaction", "status_check" if "status" in lowered or "where is" in lowered
@@ -259,6 +358,7 @@ def extract(code: str, text: str, fields: dict[str, Any], loose: dict[str, Any])
 
 
 NEXT: dict[str, list[tuple[str, str]]] = {
+    "INT-159": [("INT-25", "Feasible - start fulfilment"), ("INT-105", "Tell the customer - log the interaction")],
     "INT-104": [("INT-25", "Start fulfilment - installation, activation, billing"), ("INT-57", "Take a payment"),
                 ("INT-105", "Log the customer's next contact, on any channel")],
     "INT-105": [("INT-71", "Track the order"), ("INT-105", "Log another interaction")],
@@ -276,6 +376,18 @@ TRAINING: list[tuple[str, list[tuple[str, dict[str, Any]]]]] = [
         ("Customer asked about order {id} on WhatsApp", {"order_id": "{id}", "order_channel": "whatsapp", "interaction": "enquiry"}),
         ("Log a store visit for order {id} - came to pick up the router", {"order_id": "{id}", "order_channel": "store", "interaction": "enquiry"}),
         ("order {id} via USSD - customer checked the status", {"order_id": "{id}", "order_channel": "ussd", "interaction": "status_check"}),
+    ]),
+    ("INT-160", [("Configure order {id} with an eSIM", {"order_id": "{id}", "sim_type": "esim"})]),
+    ("INT-161", [("Check feasibility for order {id}", {"order_id": "{id}"})]),
+    ("INT-162", [("Reserve number 9100000005 for order {id}", {"order_id": "{id}", "msisdn": "9100000005"})]),
+    ("INT-163", [("Take the advance payment for order {id} by UPI", {"order_id": "{id}", "payment_method": "upi"})]),
+    ("INT-164", [("Activate order {id}", {"order_id": "{id}"})]),
+    ("INT-165", [("Ship the SIM for order {id} by BlueDart", {"order_id": "{id}", "carrier": "BlueDart"})]),
+    ("INT-159", [
+        ("Presales: order {id} is feasible", {"order_id": "{id}", "decision": "feasible"}),
+        ("Order {id} is not feasible - no fibre in the building", {"order_id": "{id}", "decision": "not_feasible",
+                                                                    "notes": "no fibre in the building"}),
+        ("Record the feasibility check for order {id}", {"order_id": "{id}"}),
     ]),
     ("INT-107", [
         ("Upgrade asset {id} to 500 Mbps", {"asset_id": "{id}", "asset_operation": "modify", "pricing_attributes": {"Bandwidth": "500 Mbps"}}),

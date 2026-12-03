@@ -6,11 +6,13 @@ import InsightAnswer from "./InsightAnswer";
 import BuildFromScratch from "./BuildFromScratch";
 import ProcessBuilder from "./ProcessBuilder";
 import ProcessFitReport from "./ProcessFitReport";
+import TaskPanel, { AUTONOMOUS_KEY, savedAutonomous } from "./TaskPanel";
 
 const EXAMPLES: [string, string][] = [
   ["Ask the data", "How many prospects were created this month?"],
   ["A KPI", "What is our ARPU?"],
   ["A prediction", "Which customers are at risk of churning?"],
+  ["Act on the answer", "Customers at high risk of churning: log a complaint for each so the retention team calls them"],
   ["Do one thing", "Add prospect Globex Ltd"],
   ["A chain", 'Create a new Prospect "Globex" with address "5 MG Road" - add a lead for a product "Fiber 500 Bundle" - auto qualify the lead - auto configure with default settings - send it for presales check - auto feasibility pass - generate a quote'],
   ["Set up a process", "Orders need CPMO approval before they become activating. When an order becomes active, show a message box saying the service is live"],
@@ -21,6 +23,7 @@ const EXAMPLES: [string, string][] = [
 
 const ROUTE_TONE: Record<AssistantUnderstanding["route"], { chip: string; icon: string }> = {
   answer: { chip: "bg-teal-500/15 text-teal-300", icon: "💬" },
+  task: { chip: "bg-violet-500/15 text-violet-300", icon: "🎯" },
   action: { chip: "bg-sky-500/15 text-sky-300", icon: "✨" },
   chain: { chip: "bg-violet-500/15 text-violet-300", icon: "🤖" },
   process: { chip: "bg-emerald-500/15 text-emerald-300", icon: "🏗️" },
@@ -53,7 +56,15 @@ export default function AssistantPanel({
   const [journal, setJournal] = useState<AssistantJournalEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [autonomous, setAutonomous] = useState(false);
+  const [autonomous, setAutonomousState] = useState(savedAutonomous);
+  const setAutonomous = (on: boolean) => {
+    setAutonomousState(on);
+    try {
+      localStorage.setItem(AUTONOMOUS_KEY, on ? "on" : "off");
+    } catch {
+      /* remembered for this visit only */
+    }
+  };
 
   const loadJournal = useCallback(() => {
     assistantJournal().then(setJournal).catch(() => setJournal([]));
@@ -61,7 +72,7 @@ export default function AssistantPanel({
   useEffect(loadJournal, [loadJournal]);
 
   // after an answer the next question can be asked straight away (an action or process in progress keeps the box until it's done)
-  const canAsk = !understood || understood.route === "answer";
+  const canAsk = !understood || understood.route === "answer" || understood.route === "task";
 
   async function ask(request = text) {
     if (request.trim().length < 2 || busy || !canAsk) return;
@@ -107,7 +118,7 @@ export default function AssistantPanel({
           <input type="checkbox" checked={autonomous} disabled={busy || !canAsk}
             onChange={(event) => setAutonomous(event.target.checked)} className="mt-1 accent-violet-500" />
           <span>Autonomous mode
-            <span className="block text-xs text-slate-400">Run validated actions and build ready processes automatically. Ask for missing information; keep role permissions and approvals.</span>
+            <span className="block text-xs text-slate-400">Safe steps run by themselves: reading, checking, recording, drafting. Anything that costs money, ends a service, makes a decision, reaches the customer or changes more than 25 records waits for your OK, after a rehearsal. Roles, approvals and checks still apply.</span>
           </span>
         </label>
         <textarea
@@ -171,6 +182,10 @@ export default function AssistantPanel({
             </div>
           </div>}
 
+          {understood.route === "task" && understood.task && (
+            <TaskPanel key={understood.journal_id} task={understood.task} journalId={understood.journal_id} autonomous={autonomous}
+              onRun={() => loadJournal()} />
+          )}
           {understood.route === "chain" && understood.plan && (
             <AgentPanel
               key={understood.journal_id}
@@ -185,9 +200,9 @@ export default function AssistantPanel({
             />
           )}
           {understood.fit && (
-            <ProcessFitReport fit={understood.fit} intents={intents} canBuild={!understood.needs_admin} onBuilt={(summary) => record("built", summary)} />
+            <ProcessFitReport fit={understood.fit} intents={intents} canBuild={!understood.needs_admin && !understood.refused} onBuilt={(summary) => record("built", summary)} />
           )}
-          {understood.route === "process" && !understood.needs_admin && (!understood.fit || understood.fit.journey || understood.fit.build_steps.length > 0) && (
+          {understood.route === "process" && !understood.needs_admin && !understood.refused && (!understood.fit || understood.fit.journey || understood.fit.build_steps.length > 0) && (
             <ProcessBuilder key={understood.journal_id} intents={intents} initialText={understood.request} autoDesign autonomous={autonomous} onFinished={record}
               initialSteps={understood.fit && !understood.fit.journey ? understood.fit.build_steps : undefined} />
           )}
@@ -243,8 +258,7 @@ export default function AssistantPanel({
           <ul className="divide-y divide-slate-800 overflow-hidden rounded-xl border border-slate-800 bg-slate-900/30">
             {journal.slice(0, 8).map((j) => {
               const t = ROUTE_TONE[(j.route ?? "unknown") as AssistantUnderstanding["route"]] ?? ROUTE_TONE.unknown;
-              const ok = j.outcome && ["done", "built", "executed"].includes(j.outcome.status);
-              return (
+              const ok = j.outcome && ["done", "built", "executed"].includes(j.outcome.status);              return (
                 <li key={j.id} className="flex flex-wrap items-center gap-3 px-4 py-3">
                   <span className="text-base leading-none">{t.icon}</span>
                   <span className="min-w-0 flex-1">

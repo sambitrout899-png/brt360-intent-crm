@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class StructuredIntent(BaseModel):
@@ -26,6 +26,13 @@ class IntentSuggestion(BaseModel):
     required_fields: list[str]
 
 
+class JourneyOverride(BaseModel):
+    """A business administrator's consent to run one action outside its end-to-end journey (journey_check.py)."""
+
+    consent: bool = False
+    reason: str = Field(min_length=3, max_length=500)
+
+
 class IntentRequest(BaseModel):
     text: str
     # digital (self-service) | agent (assisted) | partner - see models/intent_log.py
@@ -37,6 +44,8 @@ class IntentRequest(BaseModel):
     # recorded in the audit log as the human-readable statement.
     structured: StructuredIntent | None = None
     context: IntentContext | None = None
+    # set on a resubmit after a "journey_check" response, by a business administrator who consents
+    journey_override: JourneyOverride | None = None
 
 
 class PlanStep(BaseModel):
@@ -80,6 +89,10 @@ class IntentResponse(BaseModel):
     # category, message, the flow/step/intent it came from (orchestration/
     # flow_errors.py) - and in flows_run the intent's "on error" flows.
     error: dict[str, Any] | None = None
+    # The end-to-end check of an action run on its own (orchestration/journey_check.py): where the record stands,
+    # what the journey runs before and after it, what it does - on status "journey_check" also why it didn't run,
+    # the journey's steps to run instead, and whether this user may override.
+    journey: dict[str, Any] | None = None
 
 
 class IntentAssistRequest(BaseModel):

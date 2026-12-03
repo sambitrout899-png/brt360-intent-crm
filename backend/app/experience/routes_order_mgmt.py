@@ -78,6 +78,40 @@ def order_view(order_id: int, db: Session = Depends(get_db), tenant_id: int = De
     return _read(db, run)
 
 
+@router.get("/orders/{order_id}/numbers")
+def order_numbers(order_id: int, search: str = "", db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id),
+                  access: Access = Depends(_PAGES)):
+    """A B2C mobile order's number feasibility: free vanity numbers (platinum / gold / silver, with the one-time charge)
+    and standard ones, to pick for the number reservation. search: digits the number must contain."""
+    from app.crm_core import b2c_journey
+
+    def run():
+        order = om.order_of(db, tenant_id, order_id)
+        _visible(db, access, "order", order.id, "Order")
+        return b2c_journey.number_choices(db, tenant_id, order, search[:15])
+
+    return _read(db, run)
+
+
+@router.get("/orders/{order_id}/network")
+def order_network(order_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(_PAGES)):
+    """A B2C fixed-line order's network check, as Presales sees a B2B deal's: the site, the location serving it, each
+    resource the product needs and whether it is free (what the reservation takes), and what is held for the order."""
+    from app.crm_core import b2c_journey
+
+    def run():
+        order = om.order_of(db, tenant_id, order_id)
+        _visible(db, access, "order", order.id, "Order")
+        view = b2c_journey.network_view(db, tenant_id, order)
+        if isinstance(view, dict) and view.get("address"):
+            from app.crm_core import gis_service
+
+            view["geo"] = gis_service.site_geo(db, tenant_id, view["address"])  # the site on the map
+        return view
+
+    return _read(db, run)
+
+
 @router.get("/orders/{order_id}/channels")
 def order_channels(order_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(_PAGES)):
     """A B2C order's omnichannel timeline - every touch, on every channel."""
@@ -93,10 +127,19 @@ def order_channels(order_id: int, db: Session = Depends(get_db), tenant_id: int 
 
 @admin_router.get("/b2c-journey")
 def b2c_journey(db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)):
-    """The B2C order journey switch (vanilla: B2C goes straight from prospect to order) and its channels."""
+    """The B2C order journey switch (vanilla: B2C goes straight from prospect to order), its channels and the
+    fulfillment plans a B2C order is fulfilled with."""
     from app.crm_core import b2c_order_service as b2c
 
-    return {"settings": b2c.settings(db, tenant_id), "channels": [{"key": k, "label": v} for k, v in b2c.CHANNELS.items()]}
+    return _journey(db, tenant_id, b2c.settings(db, tenant_id))
+
+
+def _journey(db: Session, tenant_id: int, settings: dict[str, Any]) -> dict[str, Any]:
+    from app.crm_core import b2c_order_service as b2c
+    from app.orchestration import fulfillment_engine
+
+    return {"settings": settings, "channels": [{"key": k, "label": v} for k, v in b2c.CHANNELS.items()],
+            "fulfilment": fulfillment_engine.plans_for_segment(db, tenant_id, "B2C")}
 
 
 @admin_router.put("/b2c-journey")
@@ -104,7 +147,7 @@ def save_b2c_journey(payload: Payload = Body(...), db: Session = Depends(get_db)
     from app.crm_core import b2c_order_service as b2c
 
     out = _do(db, lambda: b2c.save(db, tenant_id, payload))
-    return {"settings": out, "channels": [{"key": k, "label": v} for k, v in b2c.CHANNELS.items()]}
+    return _journey(db, tenant_id, out)
 
 
 @router.get("/quotes/{quote_id}")
@@ -121,11 +164,28 @@ def quote_view(quote_id: int, db: Session = Depends(get_db), tenant_id: int = De
 def order_summaries(db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(_PAGES)):
     """Order number, sales-order status and money for every order (the Orders page adds these to its cards)."""
     def run():
+        from collections import defaultdict
+
+        from sqlalchemy.orm import selectinload
+
+        from app.crm_core import batch
+        from app.models.catalog import ProductOffering
+        from app.models.order_mgmt import OmLine, OmOrderDetail
+
         out = {}
         q = access_service.apply(db.query(Order).filter(Order.tenant_id == tenant_id), Order, db, access, "order")
-        for order in q.order_by(Order.id.desc()).limit(500).all():
-            d = om.order_detail(db, tenant_id, order)
-            t = om.totals(db, tenant_id, "order", order)
+        orders = q.options(selectinload(Order.items)).order_by(Order.id.desc()).limit(500).all()
+        ids = [o.id for o in orders]
+        # read for all of them at once - not four queries per order
+        details = batch.first(db.query(OmOrderDetail), OmOrderDetail.order_id, ids, lambda d: d.order_id)
+        order_lines: dict[int, list] = defaultdict(list)
+        for line in batch.rows(db.query(OmLine).filter(OmLine.tenant_id == tenant_id, OmLine.context_type == "order")
+                               .order_by(OmLine.line_number, OmLine.id), OmLine.context_id, ids):
+            order_lines[line.context_id].append(line)
+        held = list(db.query(ProductOffering).filter(ProductOffering.tenant_id == tenant_id))  # noqa: F841 - names come from the session
+        for order in orders:
+            d = om.order_detail(db, tenant_id, order, details.get(order.id))
+            t = om.totals(db, tenant_id, "order", order, order_lines.get(order.id, []), d)
             out[order.id] = {"order_number": d.order_number, "revision": d.revision, "om_status": d.om_status, "hold": d.hold,
                              "lines": t["lines"], "due_now": t["due_now"], "recurring": t["recurring"], "requested_date": d.requested_date,
                              "follow_on_of": d.source_order_id}

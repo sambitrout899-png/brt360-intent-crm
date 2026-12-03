@@ -2,7 +2,7 @@
 from __future__ import annotations
 import calendar
 import json
-from sqlalchemy import update, or_
+from sqlalchemy import func, update, or_
 from app.models.abo import AssetChange, AssetRevision
 from app.models.fulfillment import Asset, AssetStatus
 from app.models.orders import Order, OrderItem, OrderStatus, OrderType, BillingAccount
@@ -66,10 +66,45 @@ def live_assets_of_order(db, tenant_id, order_id):
 
 
 def customer_assets(db, tenant_id, party_id):
+    """The customer's installed services - its own and, in an account hierarchy, those on the accounts under it
+    (crm_core/account_hierarchy.py: services sit on service accounts below the customer)."""
+    from app.crm_core import account_hierarchy
+
+    ids = account_hierarchy.descendants(db, tenant_id, party_id)
     return db.query(Asset).join(ServiceAccount, Asset.service_account_id == ServiceAccount.id).join(
         BillingAccount, ServiceAccount.billing_account_id == BillingAccount.id).filter(
         Asset.tenant_id == tenant_id, Asset.superseded_by_asset_id.is_(None),
-        or_(ServiceAccount.party_id == party_id, (ServiceAccount.party_id.is_(None) & (BillingAccount.party_id == party_id)))).all()
+        or_(ServiceAccount.party_id.in_(ids), (ServiceAccount.party_id.is_(None) & (BillingAccount.party_id.in_(ids))))).all()
+
+
+def customers_assets(db, tenant_id, party_ids=None):
+    """customer_assets for many customers in one query: {party id: [asset]} (party_ids None = every customer).
+    An asset on an account inside a hierarchy is listed under that account and every account above it."""
+    from collections import defaultdict
+
+    from app.crm_core import account_hierarchy
+
+    owner = func.coalesce(ServiceAccount.party_id, BillingAccount.party_id)
+    query = db.query(Asset, owner).join(ServiceAccount, Asset.service_account_id == ServiceAccount.id).join(
+        BillingAccount, ServiceAccount.billing_account_id == BillingAccount.id).filter(
+        Asset.tenant_id == tenant_id, Asset.superseded_by_asset_id.is_(None))
+    wanted = None
+    if party_ids is not None:
+        wanted = set(party_ids)
+        if not wanted:
+            return {}
+        under = set(wanted)
+        for pid in wanted:
+            under.update(account_hierarchy.descendants(db, tenant_id, pid))
+        query = query.filter(owner.in_(list(under)))
+    has_tree = bool(account_hierarchy.links(db, tenant_id))
+    out = defaultdict(list)
+    for asset, party_id in query.all():
+        holders = account_hierarchy.ancestors(db, tenant_id, party_id) if has_tree else [party_id]
+        for holder in holders:
+            if wanted is None or holder in wanted:
+                out[holder].append(asset)
+    return out
 
 
 def recurring_price(asset):
@@ -81,9 +116,14 @@ def account(db, tenant_id, account_id, party_id=None):
     row = db.get(ServiceAccount, account_id)
     billing = db.get(BillingAccount, row.billing_account_id) if row else None
     owner_id = (row.party_id or billing.party_id) if row and billing else None
-    if not row or row.tenant_id != tenant_id or not billing or billing.tenant_id != tenant_id or (party_id and owner_id != party_id):
+    if not row or row.tenant_id != tenant_id or not billing or billing.tenant_id != tenant_id:
         raise ValueError("Service account does not belong to the selected customer/workspace")
-    return row, owner_id
+    from app.crm_core import account_hierarchy
+
+    if party_id and owner_id != party_id and not account_hierarchy.in_family(db, tenant_id, party_id, owner_id):
+        raise ValueError("Service account does not belong to the selected customer/workspace")
+    # the customer it belongs to: the service account itself when flat, else its customer in the account hierarchy
+    return row, account_hierarchy.customer_of(db, tenant_id, owner_id)
 
 
 def snapshot(db, order, item):
@@ -142,6 +182,8 @@ def assetize(db, order, item):
         db.flush()
     asset.instance_json = json.dumps(data)
     asset.attributes = json.dumps(data["configuration"].get("technical", {}))
+    if getattr(order, "billing_profile_id", None):  # billed on the profile the order picked (account hierarchy)
+        asset.billing_profile_id = order.billing_profile_id
     db.add(AssetRevision(tenant_id=order.tenant_id, asset_id=asset.id, order_item_id=item.id,
                          version=asset.version, snapshot_json=asset.instance_json))
     item.status = "completed"
@@ -157,13 +199,26 @@ def _technical_picks(design, technical):
     order copied in beside them (product_config_service.carry_to_order) -
     those are bundle components, chosen with the pricing picks, not
     technical attributes."""
+    own, provisioning, _ = _technical_split(design, technical)
+    return own, provisioning
+
+
+def _technical_split(design, technical):
+    """As _technical_picks, plus what fulfilment recorded on the service that is neither an attribute nor a
+    component of the product (the SIM, router, IMEI, IP block, radio capacity the network assigned) - kept on
+    the service exactly as it is, never re-checked as a product attribute."""
     components = {pc._key(c["name"]) for c in (design or {}).get("components", [])}
     attributes = {pc._key(a["name"]) for a in (design or {}).get("attributes", [])}
-    own, provisioning = {}, {}
+    own, provisioning, recorded = {}, {}, {}
     for name, value in (technical or {}).items():
         key = pc._key(name)
-        (provisioning if key in components and key not in attributes else own)[name] = value
-    return own, provisioning
+        if key in attributes:
+            own[name] = value
+        elif key in components:
+            provisioning[name] = value
+        else:
+            recorded[name] = value
+    return own, provisioning, recorded
 
 
 def _sorted_for(design, picks, carried=False):
@@ -263,6 +318,39 @@ def _site(db, d):
     return row.name if row is not None else "the current site"
 
 
+def orders_of_asset(db, asset) -> list[int]:
+    """The orders that installed and changed an installed service - newest first."""
+    item_ids = [r.order_item_id for r in db.query(AssetRevision.order_item_id).filter(AssetRevision.asset_id == asset.id)
+                .order_by(AssetRevision.version.desc())]
+    if asset.order_item_id:
+        item_ids.append(asset.order_item_id)
+    rows = {i.id: i.order_id for i in db.query(OrderItem).filter(OrderItem.id.in_([i for i in item_ids if i] or [-1]))}
+    return list(dict.fromkeys(rows[i] for i in item_ids if i in rows))
+
+
+def service_site(db, tenant_id, data, asset=None) -> str:
+    """The address an installed service is at: its own site, else the site of the orders that installed and changed it
+    (the consumer order's installation address, the B2B opportunity's site) - '' when none of them says."""
+    from app.models.crm import Quote
+    from app.models.order_mgmt import OmOrderDetail
+    if str(data.get("site") or "").strip():
+        return str(data["site"]).strip()
+    for order_id in [data.get("order_id"), *(orders_of_asset(db, asset) if asset is not None else [])]:
+        if not order_id:
+            continue
+        order = db.get(Order, int(order_id))
+        if order is None or order.tenant_id != tenant_id:
+            continue
+        detail = db.query(OmOrderDetail).filter(OmOrderDetail.order_id == order.id).first()
+        if detail is not None and str(detail.installation_address or "").strip():
+            return str(detail.installation_address).strip()
+        quote = db.get(Quote, order.quote_id) if order.quote_id else None
+        config = quote.opportunity.config if quote is not None and quote.opportunity is not None else None
+        if config is not None and str(config.site_address or "").strip():
+            return str(config.site_address).strip()
+    return ""
+
+
 def _delta_lines(db, tenant_id, order, item, asset, before, data, operation="product_change"):
     """The change order's lines, as Siebel shows them: the old line deleted
     (its charge stops) and the new one added - a product change replaces the
@@ -341,7 +429,7 @@ def delta(before, after, operation):
     return out
 
 
-def _change_note(operation, change, data):
+def _change_note(operation, change, data, label=None):
     said = [f"{a['name']}: {a['old'] if a['old'] not in (None, '') else '-'} -> {a['new'] if a['new'] not in (None, '') else '-'}"
             for a in change["attributes"]]
     if change.get("quantity"):
@@ -354,27 +442,69 @@ def _change_note(operation, change, data):
         said.append(f"promotion {(data.get('promotion') or {}).get('name') or 'removed'}")
     if operation in ("number_portability", "port_out") and data.get("portability"):
         said.append(f"number {data['portability'].get('port_number')}")
-    return f"{LABELS[operation]}" + (": " + "; ".join(said) if said else "")
+    return f"{label or LABELS[operation]}" + (": " + "; ".join(said) if said else "")
 
 
-def _change_lines(db, tenant_id, order, item, asset, data, operation, change):
+def _in_hierarchy(design, parts):
+    """The changed components in the product's hierarchy (depth first, as the Product Modeller shows it), each with
+    the component it sits under - None when it is directly under the product (or its parent isn't on the order)."""
+    comps = (design or {}).get("components", [])
+    by_key = {pc._key(c["name"]): c for c in comps}
+    by_id = {c.get("id"): c for c in comps if c.get("id") is not None}
+    on_order = {pc._key(p["name"]) for p in parts}
+
+    def parent_of(c):
+        seen = 0
+        p = by_id.get(c.get("parent_id")) if c.get("parent_id") is not None else by_key.get(pc._key(c.get("parent") or ""))
+        while p is not None and pc._key(p["name"]) not in on_order and seen < 50:  # skip a level that isn't on the order
+            p = by_id.get(p.get("parent_id")) if p.get("parent_id") is not None else by_key.get(pc._key(p.get("parent") or ""))
+            seen += 1
+        return p["name"] if p is not None else None
+
+    under: dict[str | None, list[dict]] = {}
+    for part in parts:  # parts already come in the design's order (delta)
+        c = by_key.get(pc._key(part["name"]))
+        under.setdefault(parent_of(c) if c is not None else None, []).append(part)
+    out, seen_names = [], set()
+
+    def walk(parent, depth):
+        for part in under.get(parent, []):
+            if part["name"] in seen_names:
+                continue
+            seen_names.add(part["name"])
+            out.append((part, parent, depth))
+            walk(part["name"], depth + 1)
+
+    walk(None, 1)
+    out += [(p, None, 1) for p in parts if p["name"] not in seen_names]  # a loop in the design - never lose a line
+    return out
+
+
+def _change_lines(db, tenant_id, order, item, asset, data, operation, change, label=None):
     """The change order's lines for a change made on the service itself: its
     line with the action code, and a line per bundle component (its price is
-    in the service's line)."""
+    in the service's line) - each under its parent as the product hierarchy has it."""
     from app.models.order_mgmt import OmLine
     ending = operation in ENDING
-    db.add(OmLine(tenant_id=tenant_id, context_type="order", context_id=order.id, line_number=1, core_item_id=item.id,
-                  product_name=data["offering_name"], product_offering_id=data["product_offering_id"], quantity=data["quantity"],
-                  list_price=float(data.get("unit_price") or data.get("net_unit_price") or 0), discount_pct=float(data.get("discount_pct") or 0),
-                  net_price=float(data.get("net_unit_price") or 0), action_code=change["action"], status="open", asset_id=asset.id,
-                  integration_id=f"SVC-{order.id}-{item.id}", note=_change_note(operation, change, data)[:300]))
-    for n, part in enumerate(change["components"], start=2):
-        db.add(OmLine(tenant_id=tenant_id, context_type="order", context_id=order.id, line_number=n, product_name=part["name"],
-                      kind="component", price_type="recurring", quantity=part["old_quantity"] if ending or part["action"] == "Delete"
-                      else part["new_quantity"], list_price=0, net_price=0, action_code=part["action"], status="open", asset_id=asset.id,
-                      integration_id=f"CMP-{order.id}-{asset.id}-{n}",
-                      note=(f"Part of {data['offering_name']} (priced in its line)" + (
-                          f": {part['old_quantity']} -> {part['new_quantity']}" if part["action"] == "Update" else ""))[:300]))
+    top = OmLine(tenant_id=tenant_id, context_type="order", context_id=order.id, line_number=1, core_item_id=item.id,
+                 product_name=data["offering_name"], product_offering_id=data["product_offering_id"], quantity=data["quantity"],
+                 list_price=float(data.get("unit_price") or data.get("net_unit_price") or 0), discount_pct=float(data.get("discount_pct") or 0),
+                 net_price=float(data.get("net_unit_price") or 0), action_code=change["action"], status="open", asset_id=asset.id,
+                 integration_id=f"SVC-{order.id}-{item.id}", note=_change_note(operation, change, data, label)[:300])
+    db.add(top)
+    db.flush()
+    line_of = {None: top.id}
+    for n, (part, parent, _) in enumerate(_in_hierarchy(data.get("definition") or {}, change["components"]), start=2):
+        row = OmLine(tenant_id=tenant_id, context_type="order", context_id=order.id, line_number=n, product_name=part["name"],
+                     parent_id=line_of.get(parent, top.id),
+                     kind="component", price_type="recurring", quantity=part["old_quantity"] if ending or part["action"] == "Delete"
+                     else part["new_quantity"], list_price=0, net_price=0, action_code=part["action"], status="open", asset_id=asset.id,
+                     integration_id=f"CMP-{order.id}-{asset.id}-{n}",
+                     note=(f"Part of {parent or data['offering_name']} (priced in {data['offering_name']}'s line)" + (
+                         f": {part['old_quantity']} -> {part['new_quantity']}" if part["action"] == "Update" else ""))[:300])
+        db.add(row)
+        db.flush()
+        line_of[part["name"]] = row.id
     db.flush()
 
 
@@ -422,17 +552,184 @@ def open_change(db, asset_id):
         .order_by(AssetChange.id.desc()).first()
 
 
-def _check_queue(prior, due):
-    import datetime as dt
+# the order the operations are offered in (Change this asset)
+OFFERED = ("modify", "product_change", "promotion_change", "suspend", "resume", "relocate", "customer_transfer",
+           "number_portability", "port_out", "disconnect", "terminate")
+
+
+def service_kind(db, tenant_id, data) -> str:
+    """mobile / fixed_wireless / fixed_voip / fixed - what kind of service an installed asset is."""
+    from app.orchestration import fulfillment_engine
+    if (data.get("mobile_line") or {}):
+        return "mobile"
+    return fulfillment_engine.service_type_for(db, tenant_id, [str(data.get("offering_name") or "")]) or "fixed"
+
+
+def _other_products(db, tenant_id, current, kind) -> bool:
+    """Is there another sellable product of the same kind to move this service to?"""
+    from app.models.catalog import OfferingStatus
+    from app.orchestration import fulfillment_engine
+    names = {n for (n,) in db.query(ProductOffering.name).filter(ProductOffering.tenant_id == tenant_id,
+                                                                  ProductOffering.status == OfferingStatus.active)}
+    names.discard(current)
+    return any(fulfillment_engine.service_type_for(db, tenant_id, [n]) == kind for n in sorted(names))
+
+
+def _promotions_for(db, tenant_id, product) -> bool:
+    from app.models.order_mgmt import OmPromotion
     from app.timeutils import utcnow
-    when = f", due {prior.due_date}" if prior.due_date else ""
-    if prior.operation in ENDING + REPLACING:
-        raise ValueError(f"This asset already has an unfulfilled change order (order {prior.order_id}{when}) that "
-                         + ("disconnects" if prior.operation in ENDING else "replaces") + " it - nothing can be queued after it")
-    floor = prior.due_date or utcnow().date()
-    if due is None or due <= floor:
-        raise ValueError(f"This asset already has an unfulfilled change order (order {prior.order_id}{when}) - fulfil or cancel it, "
-                         f"or give this change a due date from {floor + dt.timedelta(days=1)} to queue it behind")
+    today = utcnow().date()
+    for promo in db.query(OmPromotion).filter(OmPromotion.tenant_id == tenant_id, OmPromotion.active.is_(True)):
+        if (promo.valid_from and today < promo.valid_from) or (promo.valid_to and today > promo.valid_to):
+            continue
+        needed = [p.strip() for p in (promo.products or "").split(",") if p.strip()]
+        if not needed or any(pc._key(p) == pc._key(product) for p in needed):
+            return True
+    return False
+
+
+def operations(db, tenant_id, asset) -> list[dict]:
+    """Every asset-based change, and whether it applies to this installed service now - with why not when it doesn't:
+    its state (a suspended service is only resumed or ended), its kind (a mobile line has no site to move; only a
+    service with a phone number - mobile or VoIP - ports a number in or out), and what the catalog offers (another
+    product of the same kind, a promotion for it)."""
+    data = json.loads(asset.instance_json or "{}")
+    product = str(data.get("offering_name") or asset.asset_type)
+    kind = service_kind(db, tenant_id, data)
+    number = kind in ("mobile", "fixed_voip") or bool(data.get("portability"))
+    status = asset.status
+    busy = in_flight(db, tenant_id, asset) if status != AssetStatus.decommissioned else None
+
+    def why_not(op):
+        if status == AssetStatus.decommissioned:
+            return "The service is decommissioned"
+        if busy is not None:
+            return f"Order {busy['order_id']} ({busy['action']}) is still in progress on this service"
+        if status == AssetStatus.suspended:
+            return None if op in ("resume", "disconnect", "terminate") or (op == "port_out" and number) else \
+                "The service is suspended - resume it first"
+        if op == "resume":
+            return "Only a suspended service is resumed"
+        if op == "relocate" and kind == "mobile":
+            return "A mobile line has no site to move"
+        if op in ("number_portability", "port_out") and not number:
+            return f"{product} has no phone number to port - only mobile and VoIP services do"
+        if op == "product_change" and not _other_products(db, tenant_id, product, kind):
+            return f"No other {kind.replace('_', ' ')} product in the catalog to move to"
+        if op == "promotion_change" and not data.get("promotion") and not _promotions_for(db, tenant_id, product):
+            return f"No promotion applies to {product}"
+        return None
+
+    out = []
+    for op in OFFERED:
+        reason = why_not(op)
+        out.append({"operation": op, "label": change_label(op, "", kind) if op in PORTS else LABELS[op],
+                    "applicable": reason is None, "reason": reason or ""})
+    return out
+
+
+# What an asset-based order does, as its order type reads (the order's own type stays "change" for fulfilment plans).
+ORDER_ACTIONS = {"modify": "Modify", "product_change": "Modify", "promotion_change": "Modify", "number_portability": "Modify",
+                 "suspend": "Suspend", "resume": "Resume", "disconnect": "Disconnect", "terminate": "Terminate", "port_out": "Disconnect",
+                 "relocate": "Move", "customer_transfer": "Transfer"}
+
+
+# changes whose price decides what they are called: up = an Upgrade order, down = a Downgrade order
+PRICED = ("modify", "product_change")
+
+
+def direction_of(operation, old_monthly, new_monthly) -> str:
+    """'upgrade' when a modify / product change raises the monthly price, 'downgrade' when it lowers it, else ''."""
+    if operation not in PRICED:
+        return ""
+    old, new = round(float(old_monthly or 0), 2), round(float(new_monthly or 0), 2)
+    return "upgrade" if new > old else "downgrade" if new < old else ""
+
+
+PORTS = ("number_portability", "port_out")
+
+
+def port_label(operation, kind) -> str:
+    """Number portability as the kind of number calls it: MNP for a mobile number, FNP for a fixed-line (VoIP) number."""
+    scheme = "MNP" if kind == "mobile" else "FNP"
+    return f"{scheme} Port-In" if operation == "number_portability" else f"{scheme} Port-Out"
+
+
+def change_label(operation, direction="", kind="") -> str:
+    """What the change is called: Upgrade / Downgrade by its price impact, MNP / FNP Port-In / Port-Out by the kind of
+    number, else the operation's own label."""
+    if operation in PORTS and kind:
+        return port_label(operation, kind)
+    if direction and operation in PRICED:
+        word = direction.capitalize()
+        return word if operation == "modify" else f"{word} (product change)"
+    return "Modify" if operation == "modify" else LABELS[operation]
+
+
+def order_action(operation, direction="") -> str:
+    """The change order's type as it reads: Upgrade / Downgrade when the price goes up / down."""
+    if direction and operation in PRICED:
+        return direction.capitalize()
+    return ORDER_ACTIONS.get(operation, LABELS.get(operation, operation))
+
+
+def order_actions(db, tenant_id, order_ids):
+    """{order id: (action, asset id)} for the asset-based (change) orders among them - the O -> A link."""
+    ids = [int(i) for i in order_ids if i]
+    if not ids:
+        return {}
+    rows = db.query(AssetChange.order_id, AssetChange.operation, AssetChange.asset_id, AssetChange.direction).filter(
+        AssetChange.tenant_id == tenant_id, AssetChange.order_id.in_(ids)).all()
+    return {o: (order_action(op, d or ""), a) for o, op, a, d in rows}
+
+
+def in_flight(db, tenant_id, asset):
+    """The asset-based order still being worked on the asset (None = the asset is free to change): its open change
+    order, or a follow-on order of the order that installed it. One at a time - the ABO cycle A -> O -> A completes first."""
+    prior = open_change(db, asset.id)
+    if prior is not None:
+        order = db.get(Order, prior.order_id)
+        return {"order_id": prior.order_id, "action": order_action(prior.operation, prior.direction or ""),
+                "status": order.status.value if order else prior.status}
+    source = db.get(OrderItem, asset.order_item_id) if asset.order_item_id else None
+    if source is not None:
+        from app.models.order_mgmt import OmOrderDetail
+        for detail in db.query(OmOrderDetail).filter(OmOrderDetail.tenant_id == tenant_id, OmOrderDetail.source_order_id == source.order_id):
+            follow = db.get(Order, detail.order_id)
+            if follow is not None and follow.status not in (OrderStatus.completed, OrderStatus.cancelled):
+                return {"order_id": follow.id, "action": "Follow-on", "status": follow.status.value}
+    return None
+
+
+def check_changeable(db, tenant_id, asset_id):
+    """Raises unless the asset can take a new asset-based order now (it exists, is live, nothing in progress on it)."""
+    asset = db.query(Asset).filter_by(tenant_id=tenant_id, id=int(asset_id)).first()
+    if asset is None:
+        raise ValueError("Asset not found")
+    if asset.status == AssetStatus.decommissioned:
+        raise ValueError("This asset is decommissioned")
+    busy = in_flight(db, tenant_id, asset)
+    if busy is not None:
+        _refuse_second(busy)
+    return asset
+
+
+def _refuse_second(busy):
+    raise ValueError(f"This asset already has an asset-based order in progress (order {busy['order_id']}, {busy['action']}, "
+                     f"{str(busy['status']).replace('_', ' ')}) - another change can start once it is completed or cancelled. "
+                     f"To alter that order, revise it (or raise a follow-on) from Track the order.")
+
+
+def order_based_refusal(db, tenant_id, order):
+    """A change to an installed service starts from its asset, never from an order (only Revise and Follow-on
+    work on an order). Raises with the asset(s) to use."""
+    try:
+        ids = [a.id for a in live_assets_of_order(db, tenant_id, order.id)]
+    except ValueError:
+        ids = []
+    where = f"asset #{ids[0]}" if len(ids) == 1 else f"assets {', '.join('#' + str(i) for i in ids)}" if ids else "its asset"
+    raise ValueError(f"Order {order.id} is installed - its service is {where}. Changes are ordered from the asset: "
+                     f"Change a service (INT-107) on {where}. On an order, only Revise or a Follow-on order apply (from Track the order).")
 
 
 def _status_after(operation, status):
@@ -538,10 +835,8 @@ def penalty(promotion, today=None):
 def submit(db, tenant_id, asset_id, operation, values):
     from app.integration import order_adapter, orchestration_adapter
     values = dict(values or {})
-    if not asset_id and values.get("order_id"):
-        asset_id = asset_of_order(db, tenant_id, values["order_id"]).id  # the service a (completed) order installed
-    if not asset_id:
-        raise ValueError("Pick the installed service (asset) or the order that installed it")
+    if not asset_id:  # always from the asset (A -> O), never from an existing order
+        raise ValueError("Pick the installed service (asset) - a change is always ordered from the asset")
     peek = db.query(Asset).filter_by(tenant_id=tenant_id, id=int(asset_id)).first()
     if peek is not None and peek.instance_json:
         values["_current_offering"] = json.loads(peek.instance_json).get("offering_name")
@@ -556,11 +851,11 @@ def submit(db, tenant_id, asset_id, operation, values):
     if asset.status == AssetStatus.decommissioned:
         raise ValueError("This asset is decommissioned")
     due = _date(values.get("due_date"))
-    prior = open_change(db, asset.id)  # an open order on the asset: a later-dated change queues behind it
+    busy = in_flight(db, tenant_id, asset)  # one asset-based order at a time on an asset
+    if busy is not None:
+        _refuse_second(busy)
+    prior = None
     status = asset.status
-    if prior is not None:
-        _check_queue(prior, due)
-        status = _status_after(prior.operation, status)  # the service as it will be once that order is fulfilled
     if operation == "resume" and status != AssetStatus.suspended:
         raise ValueError("Only a suspended asset can be resumed")
     if operation == "suspend" and status == AssetStatus.suspended:
@@ -575,6 +870,13 @@ def submit(db, tenant_id, asset_id, operation, values):
                          f"The service will be {status.value} after order {prior.order_id} - queue a resume before changing it")
     # Siebel's requested asset: a change queued behind an open order starts from what that order makes
     data = json.loads(prior.requested_json if prior is not None else asset.instance_json)
+    kind = ""
+    if operation in ("relocate", "number_portability", "port_out"):  # what the kind of service allows
+        kind = service_kind(db, tenant_id, data)
+        if operation == "relocate" and kind == "mobile":
+            raise ValueError("A mobile line has no site to move - relocation is for fixed services")
+        if operation != "relocate" and kind not in ("mobile", "fixed_voip") and not data.get("portability"):
+            raise ValueError(f"{data.get('offering_name')} has no phone number to port - number portability is for mobile and VoIP services")
     before = dict(data)  # the service as installed - the delta order's deleted line
     old_monthly = round(float(data.get("net_unit_price") or 0) * float(data.get("quantity") or 1), 2)
     service_account_id = asset.service_account_id
@@ -655,20 +957,27 @@ def submit(db, tenant_id, asset_id, operation, values):
         if quantity < 1:
             raise ValueError("Quantity must be positive")
         picks = data["configuration"]
-        carried_t, provisioning = _technical_picks(data["definition"], picks.get("technical", {}))
+        carried_t, provisioning, recorded = _technical_split(data["definition"], picks.get("technical", {}))
+        # what the form sends back of the network's recorded data (SIM, router, IMEI ...) is not a product attribute
+        given_t = dict(values.get("technical_attributes") or {})
+        recorded_keys = {pc._key(k) for k in recorded}
+        for name in [n for n in given_t if pc._key(n) in recorded_keys]:
+            given_t.pop(name)
         price_list = pc.price_list_for(db, tenant_id, party)
         base, _ = pc.base_price(db, tenant_id, price_list, offering, quantity)
         configured = pc.configure(db, tenant_id, offering.name, {**picks.get("pricing", {}), **(values.get("pricing_attributes") or {})},
-                                  {**carried_t, **(values.get("technical_attributes") or {})}, base,
+                                  {**carried_t, **given_t}, base,
                                   require_technical=True, party=party, price_list=price_list, design=data["definition"])
-        configured["technical"] = _with_provisioning(data["definition"], configured, provisioning)
+        configured["technical"] = {**recorded, **_with_provisioning(data["definition"], configured, provisioning)}
         discount = float(values.get("requested_discount_pct", data.get("discount_pct") or 0))
         if not 0 <= discount <= 100:
             raise ValueError("Invalid discount")
         ceiling = offering.price_plan.discount_ceiling_pct if offering.price_plan else 100
         net = catalog_service.compute_price(configured["configured"], discount, ceiling, offering.price_floor)
         from app.crm_core import approval_service
-        if discount and approval_service.resolve_monetary(db, tenant_id, "order", discount, getattr(party.profile, "segment", None), net * quantity):
+        # a B2B change priced on a quote (crm_core/change_quote.py) has its discount approved on the quote
+        if discount and not values.get("_priced_on_quote") and approval_service.needs_approval(approval_service.resolve_monetary(
+                db, tenant_id, "order", discount, getattr(party.profile, "segment", None), net * quantity)):
             raise ValueError("This change requires discount approval; submit an approved discount before fulfillment")
         data.update(configuration={"pricing": configured["pricing"], "technical": configured["technical"], "quantity": quantity},
                     price=configured, quantity=quantity, unit_price=configured["configured"], discount_pct=discount, net_unit_price=net)
@@ -682,15 +991,26 @@ def submit(db, tenant_id, asset_id, operation, values):
         offering_name=data["offering_name"], offering_id=data["product_offering_id"], model_version=data.get("model_version"),
         definition_json=json.dumps(data["definition"]), configuration_json=json.dumps(data["configuration"]),
         price_json=json.dumps(data["price"]), source_instance_id=data.get("source_instance_id")))
+    # where the service is: the change order carries it (fulfilment's field work, Presales' check) - it is never asked again
+    site = service_site(db, tenant_id, before, asset)
+    if operation != "relocate" and site:
+        data.setdefault("site", site)
     data.update(order_id=order.id, order_item_id=item.id)
     if operation == "relocate":
         data.update(previous_site=_site(db, before), previous_service_account_id=before.get("service_account_id"))
+    where = data.get("site") if operation == "relocate" else site
+    if where:
+        from app.crm_core import comm_mobile, om_service
+        if not comm_mobile.site_free(db, tenant_id, [data["offering_name"]]):  # a mobile line has no site
+            om_service.order_detail(db, tenant_id, order).installation_address = str(where)[:400]
+    direction = direction_of(operation, old_monthly, 0.0 if operation in ENDING else monthly)
+    label = change_label(operation, direction, kind)
     change_delta = None
     if operation in REPLACING:
         _delta_lines(db, tenant_id, order, item, asset, before, data, operation)
     else:  # every other change is a delta too: the service's line Updated / Suspended / Resumed / Deleted, and its components
         change_delta = delta(before, data, operation)
-        _change_lines(db, tenant_id, order, item, asset, data, operation, change_delta)
+        _change_lines(db, tenant_id, order, item, asset, data, operation, change_delta, label)
     # breaking a promotion's commitment (disconnecting, or dropping the promotion) costs its penalty
     breaks = operation in ENDING or (operation == "promotion_change" and before.get("promotion") and not data.get("promotion"))
     charge = penalty(before.get("promotion")) if breaks else 0.0
@@ -710,11 +1030,12 @@ def submit(db, tenant_id, asset_id, operation, values):
     db.add(AssetChange(tenant_id=tenant_id, asset_id=asset.id, order_id=order.id, operation=operation,
                        base_version=prior.base_version + 1 if prior is not None else asset.version,
                        requested_json=json.dumps(data), orchestration_ref=ref, status="queued" if prior is not None else "submitted",
-                       due_date=due, after_change_id=prior.id if prior is not None else None, values_json=_entered(values)))
+                       due_date=due, after_change_id=prior.id if prior is not None else None, values_json=_entered(values),
+                       direction=direction or None))
     db.flush()
     new_monthly = 0.0 if operation in ENDING else round(monthly, 2)
     out = {"order_id": order.id, "order_item_id": item.id, "asset_id": asset.id, "operation": operation,
-           "operation_label": LABELS[operation], "status": order.status.value, "orchestration_ref": ref,
+           "operation_label": label, "order_type": order_action(operation, direction), "status": order.status.value, "orchestration_ref": ref,
            "offering_name": data["offering_name"], "current_monthly": old_monthly, "new_monthly": new_monthly,
            "monthly_change": round(new_monthly - old_monthly, 2)}
     if change_delta is not None:
@@ -748,24 +1069,15 @@ def installed(order) -> bool:
 
 
 def live_change(db, tenant_id, order, operation, values=None):
-    """A live-service intent on a completed order (Change a live service,
-    Suspend / cancel / terminate, Resume, Apply a promotion): a change order
-    from the service it installed, fulfilled in the same step - as those
-    intents always acted at once."""
-    return submit(db, tenant_id, None, operation, {**(values or {}), "order_id": order.id, "fulfil_now": True})
+    """The older live-service intents on a completed order (Change a live service, Suspend / cancel / terminate,
+    Resume, Apply a promotion, Change configured options): an installed service is changed from its asset only -
+    refused with the asset to use."""
+    order_based_refusal(db, tenant_id, order)
 
 
 def live_change_all(db, tenant_id, order, operation, values=None):
-    """Suspend / resume / cancel / terminate act on the whole subscription: every live service the order installed
-    (fibre and its add-on together). One service: as live_change. Returns the changes made."""
-    assets = live_assets_of_order(db, tenant_id, order.id)
-    if len(assets) == 1:
-        return [live_change(db, tenant_id, order, operation, values)]
-    if operation == "resume":
-        assets = [a for a in assets if a.status == AssetStatus.suspended] or assets
-    elif operation == "suspend":
-        assets = [a for a in assets if a.status == AssetStatus.active] or assets
-    return [submit(db, tenant_id, a.id, operation, {**(values or {}), "fulfil_now": True}) for a in assets]
+    """As live_change - every service an installed order made is changed from its own asset."""
+    order_based_refusal(db, tenant_id, order)
 
 
 def complete(db, order):
@@ -836,7 +1148,8 @@ def _replace_asset(db, order, asset, data, version, operation):
     new asset that points back at it."""
     item = order.items[0]
     new = Asset(tenant_id=order.tenant_id, service_account_id=data["service_account_id"], order_item_id=item.id,
-                asset_type=data["offering_name"], identifier=f"ORDER-{order.id}-ITEM-{item.id}", status=AssetStatus.active)
+                asset_type=data["offering_name"], identifier=f"ORDER-{order.id}-ITEM-{item.id}", status=AssetStatus.active,
+                billing_profile_id=asset.billing_profile_id)  # the replacement stays on the same billing profile
     db.add(new)
     db.flush()
     data.update(status=AssetStatus.active.value, replaces_asset_id=asset.id, asset_id=new.id)
@@ -855,6 +1168,20 @@ def _replace_asset(db, order, asset, data, version, operation):
     asset.instance_json = json.dumps(old)
 
 
+def _tell_outside_systems(db, order, asset, operation):
+    """A fixed service suspended, resumed or ended: the network (TMF640) changes the service's state and Billing
+    (TMF678) suspends, resumes or stops billing it. A mobile line tells its network elements itself (comm_mobile)."""
+    from app.integration import billing_initiation_adapter, network_activation_adapter
+    from app.models.mobile import MbLine
+
+    if db.query(MbLine.id).filter(MbLine.asset_id == asset.id).first():
+        return
+    state = "suspend" if operation == "suspend" else "resume" if operation == "resume" else "terminate"
+    trace = {"db": db, "tenant_id": order.tenant_id, "source": f"Order {order.id} · {operation.replace('_', ' ')} service"}
+    network_activation_adapter.change_service(asset.id, state, **trace)
+    billing_initiation_adapter.change_billing(asset.service_account_id, asset.id, state, **trace)
+
+
 def _update_asset(db, order, change, asset, data):
     """Every other change updates the installed asset as a new revision."""
     asset.service_account_id = data["service_account_id"]
@@ -864,6 +1191,15 @@ def _update_asset(db, order, change, asset, data):
     data["status"] = asset.status.value
     asset.instance_json = json.dumps(data)
     asset.attributes = json.dumps(data["configuration"].get("technical", {}))
+    from app.crm_core import comm_mobile
+    comm_mobile.stamp_asset(db, asset)  # a mobile line's number / SIM / IMSI stay on the asset through its changes
+    if change.operation in ("suspend", "resume") or change.operation in ENDING:
+        _tell_outside_systems(db, order, asset, change.operation)
+        # BRT 360 Network Inventory: the service record and what it uses (CPE, SIM, port, IP ...) follow the service
+        from app.crm_core import inventory_service
+        state = "suspend" if change.operation == "suspend" else "resume" if change.operation == "resume" else "terminate"
+        inventory_service.service_state(db, order.tenant_id, orders_of_asset(db, asset), state, source="order",
+                                        reference=f"Order {order.id} · {LABELS[change.operation]}")
     db.add(AssetRevision(tenant_id=order.tenant_id, asset_id=asset.id, order_item_id=order.items[0].id,
                          version=change.base_version + 1, snapshot_json=asset.instance_json))
 
@@ -994,6 +1330,9 @@ def _close(db, tenant_id, order, change, status, reason):
     detail = om_service.order_detail(db, tenant_id, order)
     detail.om_status, detail.cancel_reason = "cancelled", str(reason)[:200]
     db.flush()
+    from app import capabilities
+
+    capabilities.service("materials.order_event")(db, tenant_id, order, "cancelled", source="change order stopped")
 
 
 def cancel(db, tenant_id, order, reason=""):
@@ -1049,7 +1388,8 @@ def preview(db, tenant_id, asset_id, operation, values):
     finally:
         savepoint.rollback()
     shown = {k: v for k, v in out.items() if k not in ("order_id", "order_item_id", "orchestration_ref", "status", "lines")}
-    shown["order_lines"] = [{"line": r["line_number"], "action": r["action_code"], "product": r["product_name"], "quantity": r["quantity"],
+    shown["order_lines"] = [{"line": r["line_number"], "id": r["id"], "parent_id": r["parent_id"], "action": r["action_code"],
+                             "product": r["product_name"], "kind": r["kind"], "quantity": r["quantity"],
                              "net_price": r["net_price"], "price_type": r["price_type"], "note": r["note"]} for r in rows]
     shown["totals"] = {k: totals[k] for k in ("recurring", "one_time", "due_now")}
     return shown
@@ -1065,10 +1405,8 @@ def quote(db, tenant_id, asset_id, operation, values):
     from app.models.abo import AssetQuote
     from app.timeutils import utcnow
     values = dict(values or {})
-    if not asset_id and values.get("order_id"):
-        asset_id = asset_of_order(db, tenant_id, values["order_id"]).id
     if not asset_id:
-        raise ValueError("Pick the installed service (asset) or the order that installed it")
+        raise ValueError("Pick the installed service (asset) - a change is always quoted from the asset")
     shown = preview(db, tenant_id, int(asset_id), operation, values)
     asset = db.get(Asset, int(asset_id))
     row = AssetQuote(tenant_id=tenant_id, asset_id=asset.id, operation=shown["operation"], base_version=asset.version,

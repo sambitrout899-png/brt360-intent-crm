@@ -83,6 +83,18 @@ def balance(db: Session, tenant_id: int, party_id: int) -> float:
     return _r(acct.balance) if acct else 0.0
 
 
+def _to_finance(db: Session, tenant_id: int, kind: str, reference: str, amount: float, party_id: int) -> str:
+    """A bill, payment or credit memo posted to the finance system's receivables (ERP Finance through the
+    Integration Hub) - its accounting document number."""
+    from app.integration import erp_adapter
+
+    if abs(amount) < 0.005:
+        return ""
+    party = db.get(Party, party_id)
+    return erp_adapter.post_finance(kind, reference, amount, party.name if party else "", db=db, tenant_id=tenant_id,
+                                    source=f"{reference} · ERP {kind.replace('_', ' ')}")
+
+
 def _post(db: Session, tenant_id: int, party_id: int, amount: float, reason: str, order_id: int | None = None) -> BillingAdjustment:
     acct = _account(db, tenant_id, party_id)
     return order_adapter.apply_billing_adjustment(db, acct.id, order_id, _r(amount), reason)
@@ -403,7 +415,7 @@ def bill_run(db: Session, tenant_id: int, party_id: int, period_end: Any = None)
     inv.taxes = _r(sum(x["amount"] for x in lines if x["kind"] == "tax"))
     inv.total = _r(sum(x["amount"] for x in lines))
     db.flush()
-    out: dict[str, Any] = {}
+    out: dict[str, Any] = {"finance_document": _to_finance(db, tenant_id, "invoice", inv.invoice_number, inv.total, party.id)}
     # 5. order payments already captured settle what they paid for
     captured = _record_order_payments(db, tenant_id, party.id)
     # 6. prepaid accounts pay from their balance; credit on account is used up
@@ -478,9 +490,89 @@ def explain(db: Session, tenant_id: int, e: dict[str, Any]) -> dict[str, Any]:
         notes.append(f"{intl:,.2f} of international usage")
     if inv.taxes and cs.tax_exempt(db, tenant_id, inv.party_id):
         notes.append("Taxes were charged but the account is now tax exempt - consider an adjustment")
-    return {"party_id": inv.party_id, "invoice_id": inv.id, "invoice": invoice_out(db, inv, full=True), "previous": invoice_out(db, prev) if prev else None,
-            "changes": changes, "top_destinations": sorted(top.values(), key=lambda x: -x["amount"])[:8], "usage": usage[:50],
-            "notes": notes, "unbilled": unbilled(db, tenant_id, inv.party_id)}
+    out = {"party_id": inv.party_id, "invoice_id": inv.id, "invoice": invoice_out(db, inv, full=True), "previous": invoice_out(db, prev) if prev else None,
+           "changes": changes, "top_destinations": sorted(top.values(), key=lambda x: -x["amount"])[:8], "usage": usage[:50],
+           "notes": notes, "unbilled": unbilled(db, tenant_id, inv.party_id)}
+    out["explanation"] = bill_story(db, tenant_id, out)
+    return out
+
+
+_PARTS = {"recurring": "Monthly charges", "one_time": "One-time charges", "usage": "Usage", "adjustments": "Adjustments",
+          "taxes": "Taxes", "total": "The total"}
+
+
+def _money(x: Any) -> str:
+    return f"₹{float(x or 0):,.2f}"
+
+
+def _rules_story(facts: dict[str, Any]) -> dict[str, Any]:
+    """The bill explained from its own figures - always available, and what the AI is checked against."""
+    inv, prev = facts["invoice"], facts["previous"]
+    period = f"{inv['period_start']} to {inv['period_end']}" if inv.get("period_start") else "this period"
+    due = float(inv.get("balance_due") or 0)
+    headline = (f"{inv['invoice_number']} covers {period} and comes to {_money(inv['total'])}"
+                + (f" - {_money(due)} is still due by {inv['due_date']}." if due > 0 else " - it is fully paid."))
+    points = []
+    parts = [f"{_PARTS[k].lower()} {_money(inv[k])}" for k in ("recurring", "one_time", "usage", "adjustments", "taxes") if abs(float(inv.get(k) or 0)) >= 0.01]
+    if parts:
+        points.append("It is made up of " + ", ".join(parts) + ".")
+    lines = sorted(inv.get("lines") or [], key=lambda x: -abs(float(x.get("amount") or 0)))
+    if lines:
+        points.append("Biggest items: " + "; ".join(f"{x['description'] or x['kind']} {_money(x['amount'])}" for x in lines[:3]) + ".")
+    if prev:
+        moved = [c for c in facts["changes"] if c["part"] != "total"]
+        total = next((c for c in facts["changes"] if c["part"] == "total"), None)
+        if total:
+            points.append(f"That is {_money(abs(total['change']))} {'more' if total['change'] > 0 else 'less'} than the last bill "
+                          f"({prev['invoice_number']}, {_money(prev['total'])})"
+                          + (f", mainly because {', '.join(_PARTS[c['part']].lower() + (' rose' if c['change'] > 0 else ' fell') + ' by ' + _money(abs(c['change'])) for c in sorted(moved, key=lambda c: -abs(c['change']))[:2])}." if moved else "."))
+        else:
+            points.append(f"It is the same as the last bill ({prev['invoice_number']}).")
+    else:
+        points.append("This is the first bill on the account, so there is nothing to compare it with.")
+    if facts["top_destinations"]:
+        t = facts["top_destinations"][0]
+        points.append(f"Most usage charges went to {t['destination']} ({t['events']} events, {_money(t['amount'])}).")
+    points += [n + "." for n in facts["notes"] if "higher than the last one" not in n]
+    nxt = facts.get("unbilled") or {}
+    if float(nxt.get("total") or 0) > 0:
+        points.append(f"So far {_money(nxt['total'])} has built up for the next bill (due on {nxt.get('next_invoice_date')}).")
+    return {"headline": headline, "points": points, "by": "rules"}
+
+
+def bill_story(db: Session, tenant_id: int, facts: dict[str, Any]) -> dict[str, Any]:
+    """A plain-language explanation of the bill for the customer - written by the tenant's AI model from the bill's
+    figures (never inventing any), else from the rules. The figures stay in the result next to it."""
+    story = _rules_story(facts)
+    from app.crm_core import llm
+
+    target = llm.resolve(db, tenant_id)
+    if target is None:
+        return story
+    inv, prev = facts["invoice"], facts["previous"]
+    data = {
+        "bill": {k: inv.get(k) for k in ("invoice_number", "period_start", "period_end", "issue_date", "due_date", "recurring", "one_time",
+                                         "usage", "adjustments", "taxes", "total", "paid", "credited", "balance_due", "status")},
+        "lines": [{k: x.get(k) for k in ("kind", "description", "service", "quantity", "amount")} for x in (inv.get("lines") or [])[:40]],
+        "previous_bill": {k: prev.get(k) for k in ("invoice_number", "period_start", "period_end", "total")} if prev else None,
+        "changes_vs_previous": facts["changes"], "top_destinations": facts["top_destinations"][:5],
+        "notes": facts["notes"], "building_up_for_next_bill": {k: (facts.get("unbilled") or {}).get(k) for k in ("total", "next_invoice_date")},
+    }
+    system = ("You explain a telecom customer's bill to a contact-centre agent who will read it out to the customer. "
+              "Use ONLY the figures in the data - never invent amounts, dates or services. Currency is Indian rupees (₹). "
+              "Be plain and short: no jargon, no internal codes. Say what the bill is for, what it is made of, what changed against "
+              "the previous bill and why, anything unusual the customer may ask about, and what is due when. "
+              'Answer as JSON: {"headline": "<one sentence>", "points": ["<short sentence>", ... at most 6]}')
+    try:
+        with llm.budget(20):
+            answer = llm.chat_json(target, system, json.dumps(data, default=str), max_tokens=700)
+    except llm.LlmUnavailable:
+        return story
+    headline = str(answer.get("headline") or "").strip()
+    points = [str(p).strip() for p in answer.get("points") or [] if str(p).strip()][:6]
+    if not headline or not points:
+        return story
+    return {"headline": headline, "points": points, "by": "ai"}
 
 
 def duplicate(db: Session, tenant_id: int, e: dict[str, Any]) -> dict[str, Any]:
@@ -539,6 +631,8 @@ def _make_payment(db: Session, tenant_id: int, party_id: int, amount: float, met
     p.applied_json = json.dumps(applied)
     p.unapplied = left
     db.flush()
+    if method != "prepaid_balance":  # money that came in from outside - a draw on prepaid credit is internal
+        _to_finance(db, tenant_id, "payment", p.payment_number, amount, party_id)
     return p
 
 
@@ -752,6 +846,8 @@ def _post_adjustment(db: Session, tenant_id: int, a: CmAdjustmentRequest, amount
     a.approved_at = utcnow()
     a.status = "posted" if amount >= a.requested_amount - 0.005 else "partially_posted"
     a.status_description = a.status_description if a.status == "partially_posted" else ""
+    # finance gets a credit memo for a credit, an invoice for a debit
+    _to_finance(db, tenant_id, "credit_memo" if a.adjustment_type == "credit" else "invoice", a.request_number, amount, a.party_id)
     if a.adjustment_type == "credit" and a.invoice_id and a.level in ("invoice", "line"):
         inv = db.get(CmInvoice, a.invoice_id)
         inv.credited = _r(inv.credited + amount)

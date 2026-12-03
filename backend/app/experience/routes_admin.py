@@ -56,7 +56,7 @@ from app.schemas.admin import (
     TestRunOut,
     TestRunSummaryOut,
 )
-from app.schemas.auth import SecurityPolicy, UserCreate, UserOut
+from app.schemas.auth import SecurityPolicy, UserCreate, UserOut, UserUpdate
 from app.tenancy import get_current_tenant_id
 
 # Every route in this router is admin-only, within the caller's own
@@ -649,6 +649,8 @@ def _ai_settings_out(db: Session, tenant_id: int, row) -> AiSettingsOut:
         platform_key_available=llm.platform_key_available(),
         local_model=row.local_model or settings.local_llm_model,
         local_live_assist=bool(row.local_live_assist),
+        escalate_external=row.escalate_external is not False,
+        escalation_label=(lambda t: t.label if t else None)(llm.resolve_strong(db, tenant_id)),
     )
 
 
@@ -676,6 +678,8 @@ def update_ai_settings(
         row.local_model = payload.local_model.strip() or None
     if payload.local_live_assist is not None:
         row.local_live_assist = payload.local_live_assist
+    if payload.escalate_external is not None:
+        row.escalate_external = payload.escalate_external
     db.commit()
     db.refresh(row)
     return _ai_settings_out(db, tenant_id, row)
@@ -789,7 +793,7 @@ def get_test_run(run_id: int, db: Session = Depends(get_db), tenant_id: int = De
 
 @router.get("/users", response_model=list[UserOut])
 def list_users(db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> list[User]:
-    return db.query(User).filter(User.tenant_id == tenant_id).order_by(User.email).all()
+    return db.query(User).filter(User.tenant_id == tenant_id, ~User.email.like(f"%@{DELETED_EMAIL_DOMAIN}")).order_by(User.email).all()
 
 
 @router.post("/users", response_model=UserOut, status_code=201)
@@ -823,11 +827,68 @@ def create_user(
     return user
 
 
+def _keeps_an_admin(db: Session, tenant_id: int, user: User) -> None:
+    """Refuses a change that would leave the organization with no active admin."""
+    others = db.query(User.id).filter(User.tenant_id == tenant_id, User.id != user.id, User.is_active.is_(True),
+                                      User.role == UserRole.admin).first()
+    if others is None:
+        raise HTTPException(400, f"{user.name} is the only active admin - make someone else an admin first")
+
+
+@router.patch("/users/{user_id}", response_model=UserOut)
+def update_user(user_id: int, payload: UserUpdate, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id),
+                me: User = Depends(get_current_user)) -> User:
+    """Edit a user: name, email, role, a new password, or reactivate/deactivate."""
+    from app import password_policy
+    from app.crm_core import subscription_service
+
+    user = _tenant_user(db, tenant_id, user_id)
+    was_admin_active = user.is_active and user.role == UserRole.admin
+    if payload.name is not None:
+        user.name = payload.name.strip()
+        if not user.name:
+            raise HTTPException(400, "Name can't be blank")
+    if payload.email is not None:
+        email = payload.email.strip()
+        if email.lower() != user.email.lower() and db.query(User.id).filter(User.email == email, User.id != user.id).first() is not None:
+            raise HTTPException(400, f"Email '{email}' is already registered")
+        user.email = email
+    if payload.role is not None:
+        if payload.role not in (UserRole.admin.value, UserRole.agent.value, UserRole.viewer.value):
+            raise HTTPException(400, "role must be one of: admin, agent, viewer")
+        user.role = UserRole(payload.role)
+    if payload.password is not None:
+        try:
+            password_policy.check(payload.password, user.email, user.name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        user.password_hash = hash_password(payload.password)
+    if payload.is_active is not None and payload.is_active != user.is_active:
+        if not payload.is_active and user.id == me.id:
+            raise HTTPException(400, "You can't deactivate your own account")
+        user.is_active = payload.is_active
+        try:
+            if user.is_active:  # back in - takes a Core user licence again (refused when none is free)
+                subscription_service.on_user_created(db, user, f"user reactivated by {me.email}")
+            else:
+                subscription_service.on_user_deactivated(db, user, f"user deactivated by {me.email}")
+        except ValueError as exc:
+            db.rollback()
+            raise HTTPException(400, str(exc))
+    if was_admin_active and not (user.is_active and user.role == UserRole.admin):
+        _keeps_an_admin(db, tenant_id, user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
 @router.patch("/users/{user_id}/deactivate", response_model=UserOut)
 def deactivate_user(user_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> User:
     user = db.get(User, user_id)
     if user is None or user.tenant_id != tenant_id:
         raise HTTPException(404, "User not found")
+    if user.is_active and user.role == UserRole.admin:
+        _keeps_an_admin(db, tenant_id, user)
     user.is_active = False
     from app.crm_core import subscription_service
 
@@ -835,6 +896,70 @@ def deactivate_user(user_id: int, db: Session = Depends(get_db), tenant_id: int 
     db.commit()
     db.refresh(user)
     return user
+
+
+DELETED_EMAIL_DOMAIN = "deleted.invalid"  # a deleted user kept only for the audit trail: hidden from the user list
+
+
+@router.delete("/users/{user_id}")
+def delete_user(user_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id),
+                me: User = Depends(get_current_user)) -> dict:
+    """Delete a user (CRM-BUG-015). Their licence is freed, their positions, roles and assignment rules go, and
+    the records they own stay with the owning position (or become unassigned). Someone who never did anything is
+    removed outright; someone with history in the audit trail (intents run, changes made, approvals, training)
+    is anonymised instead - "Deleted user #N", signed out for good - so that history still reads."""
+    import secrets
+
+    from sqlalchemy import text
+
+    from app.crm_core import subscription_service
+    from app.models.lifecycle import AssignmentRule, EntityRecordMeta, PositionMember
+
+    user = _tenant_user(db, tenant_id, user_id)
+    if user.id == me.id:
+        raise HTTPException(400, "You can't delete your own account")
+    if user.is_active and user.role == UserRole.admin:
+        _keeps_an_admin(db, tenant_id, user)
+    name = user.name
+    subscription_service.on_user_deactivated(db, user, f"user deleted by {me.email}")
+    owned = db.query(EntityRecordMeta).filter(EntityRecordMeta.tenant_id == tenant_id, EntityRecordMeta.owner_user_id == user.id).all()
+    for meta in owned:
+        meta.owner_user_id = None
+    db.query(PositionMember).filter(PositionMember.user_id == user.id).delete(synchronize_session=False)
+    db.query(AssignmentRule).filter(AssignmentRule.user_id == user.id).update({AssignmentRule.user_id: None}, synchronize_session=False)
+    db.execute(text("DELETE FROM user_app_roles WHERE user_id = :u"), {"u": user.id})
+    db.flush()
+    history = ("intent_execution_log", "change_revisions", "change_releases", "change_workspaces", "change_locks", "flow_runs",
+               "function_map_versions", "use_case_sets", "hub_clients", "training_members", "training_sessions", "training_registrations",
+               "training_responses", "training_certificates", "training_qa_reviews", "training_notifications", "training_deliveries")
+    columns = {"change_revisions": ("author_id",), "change_releases": ("created_by_id", "deployed_by_id"), "change_workspaces": ("owner_id",),
+               "flow_runs": ("approver_user_id",), "function_map_versions": ("created_by_id", "activated_by_id"),
+               "use_case_sets": ("created_by_id",), "hub_clients": ("run_as_user_id",), "training_sessions": ("facilitator_id",),
+               "training_qa_reviews": ("reviewer_id", "facilitator_id"), "training_notifications": ("recipient_user_id",),
+               "training_deliveries": ("recipient_id",)}
+    used = False
+    for table in history:
+        for column in columns.get(table, ("user_id",)):
+            savepoint = db.begin_nested()
+            try:
+                found = db.execute(text(f"SELECT 1 FROM {table} WHERE {column} = :u LIMIT 1"), {"u": user.id}).first()  # noqa: S608 - fixed names
+                savepoint.commit()
+            except Exception:  # noqa: BLE001 - a table this install doesn't have
+                savepoint.rollback()
+                found = None
+            used = used or found is not None
+    if used:
+        user.name = f"Deleted user #{user.id}"
+        user.email = f"user-{user.id}-{secrets.token_hex(4)}@{DELETED_EMAIL_DOMAIN}"
+        user.password_hash = hash_password(secrets.token_urlsafe(32))
+        user.is_active = False
+        user.mfa_enabled, user.mfa_secret_enc, user.mfa_recovery_hashes = False, None, None
+        outcome = "anonymised"
+    else:
+        db.delete(user)
+        outcome = "deleted"
+    db.commit()
+    return {"deleted": True, "outcome": outcome, "name": name, "records_unassigned": len(owned)}
 
 
 # ---------------------------------------------------------------- sign-in security (app/crm_core/login_security.py)

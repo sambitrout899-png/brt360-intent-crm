@@ -9,12 +9,14 @@ from app.models.tenant import Tenant
 MODULES = {
     'telecom_crm': {'label': 'Telecom CRM', 'kind': 'functional', 'description': 'Customers, sales, products, orders, billing and field service'},
     'training_management': {'label': 'Training & Learning', 'kind': 'functional', 'description': 'Programs, sessions, assessments, feedback and learning outcomes'},
+    'material_management': {'label': 'Material Management', 'kind': 'functional', 'description': 'Materials, warehouses, stock, serial numbers, purchasing - and the materials of every order journey'},
+    'performance_incentives': {'label': 'Performance & Incentives', 'kind': 'functional', 'description': 'One performance index per seller, engineer, partner and vendor - incentive plans, statements and payouts on it'},
     'flow_studio': {'label': 'Flow Studio', 'kind': 'primitive', 'description': 'Design and automate reusable workflows'},
     'page_designer': {'label': 'Page Designer', 'kind': 'primitive', 'description': 'Configure forms, layouts and validation'},
     'custom_development': {'label': 'Custom Development', 'kind': 'primitive', 'description': 'Custom intents, fields and process building'},
 }
 LEGACY_MODULES = ['telecom_crm', 'flow_studio', 'page_designer', 'custom_development']
-TELECOM_PAGES = {'dashboard', 'mywork', 'customer', 'pipeline', 'orders', 'tickets', 'field', 'inventory', 'mobile', 'bulk_orders', 'catalog', 'analytics'}
+TELECOM_PAGES = {'dashboard', 'mywork', 'customer', 'pipeline', 'orders', 'tickets', 'field', 'inventory', 'mobile', 'bulk_orders', 'catalog', 'analytics', 'campaigns', 'csr', 'gis'}
 
 
 def validate_modules(values):
@@ -63,11 +65,17 @@ def licensed_pages(db, user, pages):
     modules = user_enabled(db, user)
     return [p for p in pages if (p not in TELECOM_PAGES or 'telecom_crm' in modules)
             and (not p.startswith('training') or 'training_management' in modules)
+            and (p != 'materials' or 'material_management' in modules)
+            and (p != 'performance' or 'performance_incentives' in modules)
             and (p != 'records' or 'custom_development' in modules)]
 
 
 # The tenant's own record types' intents (intent_engine/record_intents.py) - Custom Development, not Telecom CRM.
 RECORD_INTENTS = {'INT-151', 'INT-152', 'INT-153', 'INT-154', 'INT-155', 'INT-156', 'INT-157', 'INT-158'}
+# Material Management's intents (intent_engine/material_intents.py) - its own module, not Telecom CRM.
+MATERIAL_INTENTS = {'INT-182', 'INT-183', 'INT-184', 'INT-185', 'INT-186'}
+# Performance & Incentives' intents (intent_engine/performance_intents.py) - its own module.
+PERFORMANCE_INTENTS = {'INT-187', 'INT-188', 'INT-189', 'INT-190', 'INT-191'}
 
 
 def intent_module(code):
@@ -75,6 +83,10 @@ def intent_module(code):
         return 'page_designer'
     if code in RECORD_INTENTS:
         return 'custom_development'
+    if code in MATERIAL_INTENTS:
+        return 'material_management'
+    if code in PERFORMANCE_INTENTS:
+        return 'performance_incentives'
     if (code or '').startswith('TRN-'):
         return 'training_management'
     if (code or '').startswith('INT-'):
@@ -86,7 +98,7 @@ def intent_module(code):
 # stay available. Authoring tools require their own entitlement.
 TELECOM_ROUTERS = {'routes_catalog', 'routes_crm', 'routes_records', 'routes_c360',
     'routes_product_config', 'routes_configurator', 'routes_product_model', 'routes_bim',
-    'routes_field_service', 'routes_order_mgmt', 'routes_comms', 'routes_inventory_sync', 'routes_fulfillment', 'routes_inventory', 'routes_mobile', 'routes_bulk_orders', 'routes_analytics'}
+    'routes_field_service', 'routes_order_mgmt', 'routes_comms', 'routes_inventory_sync', 'routes_fulfillment', 'routes_inventory', 'routes_mobile', 'routes_bulk_orders', 'routes_analytics', 'routes_master_data', 'routes_campaigns', 'routes_csr', 'routes_svcops', 'routes_revisions', 'routes_gis', 'routes_lead_tracking', 'routes_field_app'}
 
 
 def route_module(request):
@@ -101,7 +113,7 @@ def route_module(request):
         return 'custom_development'
     if owner == 'routes_admin' and not path.startswith(('/api/admin/users', '/api/admin/ai-settings')):
         return 'telecom_crm'
-    if path.startswith(('/api/admin/price-lists', '/api/admin/process-roles')):
+    if path.startswith('/api/admin/price-lists'):
         return 'telecom_crm'
     if owner in {'routes_function_map', 'routes_builder', 'routes_conflicts', 'routes_change'}:
         return 'custom_development'

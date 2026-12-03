@@ -5,12 +5,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.access import get_access
 from app.auth import get_current_user, require_roles
 from app.crm_core import llm
+from app.crm_core.access_service import Access
 from app.db import get_db
 from app.models.auth import User, UserRole
 from app.orchestration import assistant
@@ -44,11 +46,60 @@ def understand(payload: UnderstandIn, db: Session = Depends(get_db), tenant_id: 
                                    autonomous=payload.autonomous)
 
 
+class TaskRunIn(BaseModel):
+    task: dict[str, Any]
+    mode: str = Field(default="rehearse", pattern="^(rehearse|execute)$")
+    confirmed: bool = False  # the user clicked OK on a plan the autonomy policy holds for a click
+    journal_id: int | None = None
+
+
+@router.post("/task/run")
+def run_task(payload: TaskRunIn, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id),
+             user: User = Depends(get_current_user), access: Access = Depends(get_access)) -> dict[str, Any]:
+    """Rehearses (the first few records, nothing kept) or runs a question-to-act-on task, record by record. Every step
+    still goes through the intent's own checks, roles and approvals; a plan that needs a click runs only confirmed."""
+    from app.orchestration import autopilot
+
+    out = autopilot.run(db, tenant_id, user, access, payload.task, payload.mode, payload.confirmed)
+    if payload.journal_id and payload.mode == "execute" and out["status"] != "needs_confirmation":
+        try:
+            assistant.record_outcome(db, tenant_id, user, payload.journal_id, "done" if out["status"] == "done" else out["status"], out["message"])
+        except ValueError:
+            pass  # not this user's request - the run stands
+    return out
+
+
 @router.get("/journal")
 def journal(everyone: bool = False, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id),
             user: User = Depends(get_current_user)) -> list[dict[str, Any]]:
     """My requests (administrators: everyone=true for the whole tenant's), newest first, with their outcomes."""
     return assistant.journal(db, tenant_id, user, everyone)
+
+
+@router.get("/scorecard", dependencies=[Depends(require_roles(UserRole.admin))])
+def scorecard(limit: int = Query(300, ge=1, le=2000), replay: bool = False, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id),
+              user: User = Depends(get_current_user)) -> dict[str, Any]:
+    """How the command bar is doing on what people really ask (orchestration/agent_scorecard.py): understood, finished,
+    stopped, the requests it didn't understand - and with replay=true, today's plan for requests that finished before."""
+    from app.orchestration import agent_scorecard
+
+    return agent_scorecard.real_use(db, tenant_id, user, limit=limit, replay=replay)
+
+
+@router.get("/catalog", dependencies=[Depends(require_roles(UserRole.admin))])
+def command_catalog(format: str = Query("pdf", pattern="^(pdf|xlsx)$"), db: Session = Depends(get_db),
+                    tenant_id: int = Depends(get_current_tenant_id), user: User = Depends(get_current_user)) -> Response:
+    """The Intent Command Bar catalog (orchestration/command_catalog.py) - every action, the ways to say it, what the agent
+    plans for each customer situation, questions, tasks, set-up commands and safety rules - as a PDF guide or an Excel
+    workbook (every phrasing: the training and test sheet). Built from the live system each time."""
+    from app.orchestration import command_catalog
+
+    data = command_catalog.build(db, tenant_id, user)
+    if format == "xlsx":
+        return Response(command_catalog.xlsx(data), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        headers={"Content-Disposition": 'attachment; filename="BRT360_Command_Bar_Catalog.xlsx"'})
+    return Response(command_catalog.pdf(db, tenant_id, data), media_type="application/pdf",
+                    headers={"Content-Disposition": 'attachment; filename="BRT360_Command_Bar_Catalog.pdf"'})
 
 
 class ScratchDraftIn(BaseModel):

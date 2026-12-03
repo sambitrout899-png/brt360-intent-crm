@@ -396,6 +396,18 @@ def attempt(db: Session, op: HubOperation, conn: HubConnection, payload: Any, co
     method, url, headers, body = build_request(op, conn, payload, correlation_id, reply_url, extra)
     sent = {"method": method, "url": url, "headers": headers, "body": body}
     wait = float(timeout or conn.timeout_seconds or 15)
+    from app.integration import stub_systems
+
+    if stub_systems.is_simulated(conn):
+        # a simulated system (Admin -> Integration Hub -> Simulated systems) answers here - its address isn't a real host
+        status, reply = stub_systems.answer(conn, method, url, body)
+        result = HttpResult(status, {"content-type": "application/json"}, json.dumps(reply).encode(), random.randint(60, 420))
+        try:
+            answer = _classify(result, op)
+        except CallFailed as failure:
+            failure.sent = sent  # type: ignore[attr-defined]
+            raise
+        return answer, result, sent
     try:
         result = http_send(method, url, {**headers, **_auth_headers(conn, body)}, body, wait)
         if result.status == 401 and conn.auth_type == "oauth2":  # the token went stale at their end: one more try with a fresh one
@@ -421,6 +433,33 @@ def _record_exchange(msg: HubMessage, sent: dict[str, Any] | None, result: HttpR
 
 
 # ---------------------------------------------------------------- calling an operation
+
+
+def operations(db: Session, tenant_id: int) -> list[dict[str, Any]]:
+    """The switched-on outbound operations (on switched-on connections) - what Flow Studio's AI may call."""
+    conns = {c.id: c for c in db.query(HubConnection).filter(HubConnection.tenant_id == tenant_id, HubConnection.is_active.is_(True)).all()}
+    return [{"code": o.code, "name": o.name, "description": (o.description or "")[:200], "pattern": o.pattern, "system": conns[o.connection_id].name}
+            for o in db.query(HubOperation).filter(HubOperation.tenant_id == tenant_id, HubOperation.is_active.is_(True)).order_by(HubOperation.code).all()
+            if o.connection_id in conns]
+
+
+def flow_messages(db: Session, tenant_id: int, execution_id: int, flow_id: int) -> list[dict[str, Any]]:
+    """The calls a flow run made to outside systems (its story in Flow Studio and the audit trail)."""
+    ops = {o.id: o for o in db.query(HubOperation).filter(HubOperation.tenant_id == tenant_id)}
+    conns = {c.id: c for c in db.query(HubConnection).filter(HubConnection.tenant_id == tenant_id)}
+    rows = (db.query(HubMessage).filter(HubMessage.tenant_id == tenant_id, HubMessage.execution_id == execution_id,
+                                        HubMessage.source == f"flow:{flow_id}").order_by(HubMessage.id).limit(50).all())
+    out = []
+    for m in rows:
+        op, conn = ops.get(m.operation_id), conns.get(m.connection_id)
+        try:
+            reply = json.loads(m.reply_json) if m.reply_json else None
+        except ValueError:
+            reply = m.reply_json
+        out.append({"id": m.id, "operation": op.code if op else "", "operation_name": op.name if op else "", "system": conn.name if conn else "",
+                    "status": m.status, "http_status": m.http_status, "attempts": m.attempts, "latency_ms": m.latency_ms, "error": m.error or "",
+                    "at": m.created_at, "finished_at": m.finished_at, "correlation_id": m.correlation_id, "reply": reply})
+    return out
 
 
 def operation_of(db: Session, tenant_id: int, code: str) -> tuple[HubOperation, HubConnection]:

@@ -56,7 +56,7 @@ def held(client, order_id):
 
 def test_schema_rules(client):
     loaded = sample(client)
-    assert loaded["items"] > 60 and loaded["pools"] == 7
+    assert loaded["items"] > 60 and loaded["pools"] == 8  # + the 5G cell site's FWA capacity pool
     assert client.post("/api/inventory/sample").status_code == 400  # once
     types = {t["code"]: t for t in client.get("/api/inventory/types").json()}
     assert {"exchange", "olt", "port", "ont", "vlan", "service"} <= set(types)
@@ -107,7 +107,12 @@ def test_fulfillment_allocates_from_inventory(client):
     assert by_type["port"]["identifier"].startswith("BLR-EX-01-OLT-01/")  # a port at the exchange serving the address
     assert by_type["ont"]["identifier"] == "ONT-BLR-0001" and by_type["ont"]["location"] == "BLR-STORE"  # stock from the store above it
 
-    # SOM activated: everything the order holds is in use, on its service record
+    # held for the order until the engineer has installed it ...
+    holding = held(client, order_id)
+    assert {k: v["lifecycle"] for k, v in holding.items()} == {"service": "planned", "circuit_id": "reserved", "vlan": "reserved",
+                                                              "ip_block": "reserved", "port": "reserved", "ont": "reserved"}
+    # ... then SOM activates the network: everything the order holds is in use, on its service record
+    close_next_field_job(client, order_id)
     holding = held(client, order_id)
     assert {k: v["lifecycle"] for k, v in holding.items()} == {"service": "in_use", "circuit_id": "in_use", "vlan": "in_use", "ip_block": "in_use",
                                                               "port": "in_use", "ont": "in_use"}
@@ -131,8 +136,8 @@ def test_fulfillment_allocates_from_inventory(client):
     assert client.post(f"/api/inventory/items/{olt}/lifecycle", json={"to": "maintenance"}).status_code == 400
     assert client.post(f"/api/inventory/items/{olt}/lifecycle", json={"to": "maintenance", "note": "firmware"}).status_code == 200
 
-    # the field closes the TOM jobs; COM finishes and the service record learns its CRM assets
-    for _ in range(3):
+    # the field closes the rest of the TOM jobs; COM finishes and the service record learns its CRM assets
+    for _ in range(2):
         close_next_field_job(client, order_id)
     assert tasks_of(client, "COM", order_id)[0] == "completed"
     db = client.TestSessionLocal()
@@ -160,7 +165,7 @@ def test_no_free_port_is_fallout_until_there_is_one(client):
     retried = intent(client, "INT-118", order_id=order_id)
     assert retried["status"] == "executed", retried
     assert tasks_of(client, "SOM", order_id)[1]["s3"] == "completed"
-    assert held(client, order_id)["port"]["lifecycle"] == "in_use"
+    assert held(client, order_id)["port"]["lifecycle"] == "reserved"  # in use once installed and activated
 
 
 def test_release_returns_everything_and_pools_refill(client):
@@ -213,7 +218,7 @@ def test_inventory_intents(client):
     received = client.post("/api/intents", json={"text": "Receive 3 Nokia SIMs into BLR-STORE"}).json()
     assert received["intent_type"] == "INT-122" and received["result"]["received"] == 3, received
     capacity = client.post("/api/intents", json={"text": "Check capacity at BLR-STORE"}).json()
-    assert "sim: 3 free of 3" in capacity["result"]["summary"], capacity
+    assert "sim: 13 free of 13" in capacity["result"]["summary"], capacity  # 3 added here + the sample's 10 data SIMs
 
     pool = client.post("/api/intents", json={"text": "Create a VLAN pool 1000-1099 at BLR-EX-02"}).json()
     assert pool["intent_type"] == "INT-127" and pool["result"]["capacity"] == 100, pool

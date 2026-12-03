@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { createPortal } from "react-dom";
+import { Modal } from "../ui/Overlay";
 import { changePassword, mfaDisable, mfaNewRecoveryCodes, mfaStatus, type MfaStatus } from "../../api/client";
 import { problem } from "../../api/customRecords";
 import { RecoveryCodes, TwoStepEnroll } from "./TwoStep";
@@ -16,11 +16,6 @@ export default function AccountSecurity({ onClose }: { onClose: () => void }) {
   const [mode, setMode] = useState<Mode>("view");
   const [codes, setCodes] = useState<string[]>([]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   function reload() {
     mfaStatus().then(setStatus).catch(() => setStatus(null));
@@ -34,17 +29,9 @@ export default function AccountSecurity({ onClose }: { onClose: () => void }) {
     setMode("codes");
   }
 
-  // Rendered on <body>: opened from the header, whose backdrop blur would otherwise make
-  // the header the box this "fixed" overlay fills (it showed as a strip inside the header).
-  return createPortal(
-    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-950/70 p-3 backdrop-blur-sm sm:p-6" onClick={onClose}>
-      <div role="dialog" aria-modal="true" aria-label="Account security"
-        className="relative my-auto w-full max-w-md space-y-6 rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-slate-100">Account security</h2>
-          <button type="button" onClick={onClose} aria-label="Close" className="rounded-md px-2 py-1 text-slate-500 hover:bg-slate-800 hover:text-slate-200">✕</button>
-        </div>
-
+  return (
+    <Modal onClose={onClose} size="sm" icon="🔐" title="Account security">
+      <div className="space-y-6">
         <section className="space-y-3">
           <h3 className="text-sm font-semibold text-slate-200">Two-step sign-in</h3>
           {!status && <p className="text-sm text-slate-500">Loading…</p>}
@@ -73,8 +60,7 @@ export default function AccountSecurity({ onClose }: { onClose: () => void }) {
 
         <PasswordSection />
       </div>
-    </div>,
-    document.body,
+    </Modal>
   );
 }
 

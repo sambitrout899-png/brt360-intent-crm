@@ -8,12 +8,12 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.access import require_page
+from app.access import get_access, require_page
 from app.analytics import engine, insights, nl, platform_health, predictive, semantic, telecom
 from app.crm_core.access_service import Access
 from app.db import get_db
@@ -30,6 +30,42 @@ def _run(fn, *args):
         return fn(*args)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+# ---------------------------------------------------------------- home dashboards by role (the Dashboard page)
+
+_HOME = require_page("dashboard")
+
+
+@router.get("/search")
+def search_everything(q: str = "", kinds: str = "", limit: int = Query(8, ge=1, le=50), db: Session = Depends(get_db), access: Access = Depends(get_access)) -> dict[str, Any]:
+    """One search across customers, contacts, deals, orders, tickets, outages, bills, lines, services, premises and
+    products - only the kinds whose page the user may open, within their data visibility. See analytics/search.py for
+    the query language (type:, status:, field:value, "phrases", -exclude, #id, created:7d, amount:>1000)."""
+    from app.analytics import search
+
+    only = [k.strip() for k in kinds.split(",") if k.strip()] or None
+    return search.search(db, access.tenant_id, access, q, only, limit)
+
+
+@router.get("/home")
+def home_dashboards(db: Session = Depends(get_db), access: Access = Depends(_HOME)) -> dict[str, Any]:
+    """The dashboard this user lands on (Sales, Customer service, Field & delivery, Finance, IT & platform), why, and the
+    others they may open."""
+    from app.analytics import role_dashboards
+
+    return role_dashboards.home(db, access)
+
+
+@router.get("/home/{kind}")
+def home_dashboard(kind: str, days: int = 30, db: Session = Depends(get_db), access: Access = Depends(_HOME)) -> dict[str, Any]:
+    from app.analytics import role_dashboards
+
+    if kind not in role_dashboards.KINDS:
+        raise HTTPException(404, "No such dashboard")
+    if not role_dashboards.allowed(db, access, kind):
+        raise HTTPException(403, "This dashboard isn't one of yours - ask an administrator to add its pages to your role.")
+    return role_dashboards.build(db, access.tenant_id, access, kind, days)
 
 
 # ---------------------------------------------------------------- the model and queries

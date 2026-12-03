@@ -30,6 +30,7 @@ class IntentCreateIn(BaseModel):
     phrases: list[str] = []
     fields: list[IntentFieldIn] = []
     role_ids: list[int] = []
+    position_ids: list[int] = []
     is_active: bool = True
 
 
@@ -40,6 +41,7 @@ class IntentUpdateIn(BaseModel):
     icon: str | None = None
     is_active: bool | None = None
     role_ids: list[int] | None = None
+    position_ids: list[int] | None = None
     phrases: list[str] | None = None
     defaults: dict[str, Any] | None = None
     fields: list[IntentFieldIn] | None = None  # custom intents only

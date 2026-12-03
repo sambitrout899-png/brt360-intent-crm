@@ -43,8 +43,8 @@ MODULES: tuple[Module, ...] = (
     # What every service gets: settings, database, token checks, tenant
     # scope, ids, metrics, events out, licensing, the capability registry.
     Module("chassis", (
-        "config", "db", "auth", "tenancy", "rls", "observability", "timeutils", "brt_id",
-        "capabilities", "boundaries", "licensing", "service", "ratelimit", "services", "documents", "report_design", "experience.routes_report_design", "password_policy", "secret_box", "outbound_guard", "",
+        "config", "db", "auth", "tenancy", "rls", "observability", "timeutils", "brt_id", "system_fields", "etom",
+        "capabilities", "boundaries", "licensing", "service", "ratelimit", "services", "documents", "report_design", "experience.routes_report_design", "password_policy", "secret_box", "outbound_guard", "governance", "crm_core.contact_format", "crm_core.batch", "",
         "data_intelligence.event_bus", "data_intelligence", "models.auth", "models.tenant",
         "schemas", "experience", "orchestration", "intent_engine", "crm_core", "integration",
         "experience.routes_modules", "crm_core.subscription_service", "models.subscriptions",
@@ -53,7 +53,8 @@ MODULES: tuple[Module, ...] = (
     # (app.models gathers every table for the migrations).
     # The security assessment (orchestration/security_tests.py) serves the whole platform in its sandbox - so it is assembly too.
     Module("assembly", ("main", "seed", "scheduler", "models", "services.split_app", "services.training_app", "services.core",
-                        "orchestration.security_tests", "orchestration.security_catalog", "experience.routes_security_tests", "models.security_tests")),
+                        "orchestration.security_tests", "orchestration.security_catalog", "experience.routes_security_tests", "models.security_tests",
+                        "architecture", "models.architecture", "experience.routes_architecture")),
     Module("audit", ("data_intelligence.audit", "crm_core.audit_*", "models.audit_chain")),
     Module("ai", ("crm_core.llm", "crm_core.ai_settings_service", "models.ai_settings", "services.ai_*")),
     Module("notification", (
@@ -68,42 +69,71 @@ MODULES: tuple[Module, ...] = (
     # Page Designer, custom records and fields, the generic record APIs,
     # record lifecycles and approvals.
     Module("metadata", (
-        "crm_core.page_service", "crm_core.custom_record_service", "crm_core.custom_field_service",
+        "crm_core.page_service", "crm_core.page_records", "crm_core.custom_record_service", "crm_core.custom_field_service",
+        "crm_core.joined_fields", "crm_core.page_er", "crm_core.page_versions", "crm_core.page_assist", "crm_core.field_removal",
         "crm_core.attribute_service", "crm_core.record_*", "crm_core.lifecycle_service",
-        "crm_core.approval_service", "models.pages", "models.custom_*", "models.attributes",
+        "crm_core.approval_service", "crm_core.approval_setup", "models.pages", "models.custom_*", "models.attributes",
         "models.lifecycle", "models.approval", "experience.routes_pages", "experience.routes_custom_records",
         "experience.routes_records", "experience.routes_admin", "schemas.custom_records", "schemas.admin",
         "orchestration.actions_pages", "orchestration.actions_lifecycle", "orchestration.actions_records", "services.metadata",
     ), uses=("identity", "audit", "ai")),
     # Catalog, Product Modeller, configurator, pricing.
     Module("product", (
-        "crm_core.catalog_service", "crm_core.product_*", "crm_core.configurator", "crm_core.price_formula",
+        "crm_core.catalog_service", "crm_core.catalog_sync", "crm_core.product_*", "crm_core.configurator", "crm_core.price_formula",
         "crm_core.model_lifecycle", "crm_core.model_guidance", "crm_core.instance_service", "models.catalog", "models.product_*",
         "experience.routes_catalog", "experience.routes_product_*", "experience.routes_configurator",
         "schemas.catalog", "orchestration.actions", "orchestration.actions_config",
-        "orchestration.actions_configurator", "integration.tmf620_adapter", "services.product",
-    ), uses=("metadata", "audit", "ai")),
+        "orchestration.actions_configurator", "orchestration.actions_product_master", "integration.tmf620_adapter", "services.product",
+    ), uses=("metadata", "audit", "ai", "identity")),  # identity: who may open the Catalog page (Admin -> Roles)
     # BRT Integration Manager: loads and the Integration Hub. A published service runs through the intent pipeline, and a
     # reply can continue a waiting flow - so it uses them; they reach it only through the capability registry.
     Module("bim", ("crm_core.bim_service", "models.bim", "experience.routes_bim", "services.bim", "hub", "hub.*", "models.integration_hub",
-                   "experience.routes_hub", "experience.routes_gateway"), uses=("product", "metadata", "ai", "intent", "flow", "identity", "audit", "crm")),
+                   "experience.routes_hub", "experience.routes_gateway", "integration.stub_systems", "integration.stub_gis",
+                   "integration.stub_kyc", "integration.stub_vendor"), uses=("product", "metadata", "ai", "intent", "flow", "identity", "audit", "crm")),
+    # Material Management: materials, stock, purchasing - and the materials of the order journeys, which reach it only through
+    # the capability registry (materials.order_event / fulfillment_step / order_view); it reads the orders it serves.
+    Module("materials", (
+        "crm_core.material_*", "models.materials", "experience.routes_materials",
+        "orchestration.actions_materials", "services.materials",
+    ), uses=("telecom", "crm", "product", "identity", "audit", "notification", "metadata", "ai", "intent", "bim")),  # bim: vendors through the Integration Hub
+    # Performance & Incentives: one index per seller, engineer, partner and vendor, and pay on it. Reads the work the other
+    # modules record (orders, quotes, tickets, job cards, geo-fence stamps, stock movements, invoices, surveys).
+    Module("performance", (
+        "crm_core.performance_*", "models.performance", "experience.routes_performance",
+        "orchestration.actions_performance", "services.performance",
+    ), uses=("telecom", "crm", "materials", "product", "identity", "audit", "notification", "metadata", "ai", "intent")),
     Module("training", (
         "crm_core.training_*", "models.training", "experience.routes_training*", "schemas.training", "services.training*",
     ), uses=("identity", "notification", "metadata", "ai")),
     # Leads, accounts, opportunities, quotes.
     Module("crm", (
-        "crm_core.lead_service", "crm_core.account_service", "crm_core.quote_*", "crm_core.customer_overview",
+        "crm_core.lead_service", "crm_core.account_service", "crm_core.quote_*", "crm_core.customer_overview", "crm_core.sales_world",
         "crm_core.dashboard_service", "models.crm", "models.accounts", "models.quote_docs",
         "experience.routes_crm", "schemas.crm", "orchestration.actions_l2q", "orchestration.actions_prospect",
         "orchestration.actions_sales", "integration.party_adapter", "integration.address_adapter",
         "integration.document_adapter",
-    ), uses=("identity", "metadata", "product", "audit", "notification", "ai")),
+        # KYC from the provider (through the Integration Hub): a prospect's / consumer's details filled from a lookup
+        "crm_core.kyc_service", "experience.routes_kyc",
+    ), uses=("identity", "metadata", "product", "audit", "notification", "ai", "bim")),  # bim: outside systems through the Integration Hub
     # Orders, fulfilment, inventory, field service, assets, tickets, SLAs,
     # communications billing - telecom-core until load or a team needs it split.
     Module("telecom", (
-        "crm_core.order_service", "crm_core.om_service", "crm_core.b2c_order_service", "crm_core.abo_service",
-        "crm_core.feasibility_service", "crm_core.ponr_service", "crm_core.fs_*", "crm_core.field_service",
-        "crm_core.inventory_*", "crm_core.network_guidance", "crm_core.sla_service", "crm_core.ticket_service", "crm_core.comm_*",
+        "crm_core.campaign_service", "models.campaigns", "experience.routes_campaigns", "crm_core.portal_service", "crm_core.portal_selfcare", "models.portal", "experience.routes_portal", "crm_core.csr_service", "models.csr", "experience.routes_csr", "crm_core.order_service", "crm_core.om_service", "crm_core.b2c_order_service", "crm_core.abo_service", "crm_core.account_hierarchy", "crm_core.change_quote", "crm_core.master_data", "models.master_data",
+        "experience.routes_master_data", "crm_core.service_world",
+        # Service Management: network events, incidents, maintenance, problems, customer notifications
+        "crm_core.svcops_*", "models.svcops", "experience.routes_svcops", "orchestration.actions_svcops",
+        # Quote and order revisions: versions of a quote, changes found on site, reconciling the order in flight
+        "crm_core.deal_revision", "models.revision", "experience.routes_revisions", "orchestration.actions_revision",
+        # GIS & geo-fencing: zones, fibre routes, site positions, the field geo-fence
+        "crm_core.gis_service", "models.gis", "experience.routes_gis",
+        # Lead effort, cost and geography: who works a lead, for how long, at what cost, where it is
+        "crm_core.lead_tracking_service", "models.lead_tracking", "experience.routes_lead_tracking",
+        # the sales analyst on the pipeline and lead insights pages: insights, pivots and questions over every lead
+        "crm_core.sales_analyst",
+        # the mobile app for sales executives and field delivery agents (/m): leads, visits, jobs - offline-safe entries
+        "crm_core.field_app", "models.field_app", "experience.routes_field_app",
+        "crm_core.feasibility_service", "crm_core.b2c_journey", "crm_core.ponr_service", "crm_core.fs_*", "crm_core.field_service",
+        "crm_core.inventory_*", "crm_core.network_guidance", "crm_core.sla_service", "crm_core.ticket_*", "crm_core.comm_*",
         "models.orders", "models.order_mgmt", "models.fulfillment*", "models.inventory", "models.field_service",
         "models.abo", "models.feasibility", "models.ponr", "models.sla", "models.assurance", "models.comms", "models.mobile",
         "experience.routes_order_mgmt", "experience.routes_fulfillment", "experience.routes_inventory*",
@@ -112,20 +142,21 @@ MODULES: tuple[Module, ...] = (
         "orchestration.actions_b2c", "orchestration.actions_fulfillment", "orchestration.actions_inventory",
         "orchestration.actions_feasibility", "orchestration.actions_offering_order", "orchestration.actions_site",
         "orchestration.actions_comm", "orchestration.actions_mobile", "orchestration.fulfillment_*", "integration.*",
-    ), uses=("crm", "product", "metadata", "identity", "audit", "notification", "ai")),
+    ), uses=("crm", "product", "metadata", "identity", "audit", "notification", "ai", "bim")),  # bim: outside systems through the Integration Hub
     Module("c360", ("c360.*", "c360", "models.c360", "experience.routes_c360", "orchestration.actions_c360"),
            uses=("crm", "telecom", "product", "metadata", "identity", "ai")),
     Module("analytics", ("analytics.*", "analytics", "models.analytics", "experience.routes_analytics"),
            uses=("crm", "telecom", "product", "c360", "metadata", "identity", "ai")),
     # Flow Studio: flows, processes, the function map, test runs.
     Module("flow", (
-        "orchestration.flow_*", "orchestration.process_*", "orchestration.function_map", "orchestration.use_cases", "models.use_cases",
+        "orchestration.flow_*", "orchestration.process_*", "orchestration.function_map", "orchestration.use_cases", "orchestration.use_case_rollback", "models.use_cases",
         "crm_core.process_service", "crm_core.orchestration_mode_service", "crm_core.test_runner_service",
         "models.flows", "models.process", "models.orchestration_policy", "models.testing", "models.function_map",
         "models.change_control", "orchestration.change_control", "experience.routes_change",
+        "orchestration.promotion", "experience.routes_promotion",
         "experience.routes_studio", "experience.routes_process", "experience.routes_function_map",
         "experience.routes_builder", "schemas.studio", "services.flow",
-    ), uses=("metadata", "intent", "identity", "audit", "notification", "ai")),
+    ), uses=("metadata", "intent", "product", "identity", "audit", "notification", "ai")),  # product: a standing discount names its offering
     # The intent pipeline: understand, reason, plan, run (via the registry),
     # verify - and the agent and assistant built on it.
     Module("intent", (

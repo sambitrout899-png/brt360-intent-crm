@@ -299,6 +299,8 @@ def normalize(raw: list[Any]) -> list[dict[str, Any]]:
         case["main_flow"] = flow
         for k in LIST_FIELDS:
             case[k] = [str(x).strip()[:400] for x in (c.get(k) or []) if str(x).strip()][:MAX_LINES]
+        if isinstance(c.get("switch"), dict) and c["switch"].get("state") in ("off", "rolled_back"):
+            case["switch"] = c["switch"]  # switched off / rolled back (use_case_rollback) - kept through edits
         out.append(case)
     seen: set[str] = set()
     for i, c in enumerate(out, start=1):  # ids unique - the tests and requirements are keyed on them
@@ -482,6 +484,8 @@ def designs(db: Session, tenant_id: int, name: str, cases: list[dict[str, Any]])
 
     groups: dict[str, dict[str, Any]] = {}
     for c in cases:
+        if (c.get("switch") or {}).get("state") in ("off", "rolled_back"):
+            continue  # switched off / rolled back: left out until it is restored
         m = c["mapping"]
         where = m["process"]
         key = f"append:{where['key']}" if where["mode"] == "append" else f"new:{where['label']}"
@@ -655,6 +659,8 @@ def generate_tests(s) -> dict[str, Any]:
                       "steps": steps, "expected": expected, "data": data, "automation": automation, "intents": intents or []})
 
     for c in cases:
+        if (c.get("switch") or {}).get("state") in ("off", "rolled_back"):
+            continue  # not running - nothing to test
         m = c.get("mapping") or {}
         mapped = list(zip(c["main_flow"], m.get("steps") or []))
         actor = c.get("actor") or "The user"
@@ -851,7 +857,8 @@ def out(s, full: bool = True) -> dict[str, Any]:
     base = {"id": s.id, "name": s.name, "filename": s.filename, "status": s.status, "read_by": s.read_by, "version_id": s.version_id,
             "summary": summary(cases), "updated_at": s.updated_at.isoformat() if s.updated_at else None,
             "committed_at": s.committed_at.isoformat() if s.committed_at else None,
-            "tests": {"count": len(tests.get("manual") or []), "generated_at": tests.get("generated_at"), "stale": bool(tests.get("stale"))}}
+            "tests": {"count": len(tests.get("manual") or []), "generated_at": tests.get("generated_at"), "stale": bool(tests.get("stale"))},
+            "switched_off": sum(1 for c in cases if (c.get("switch") or {}).get("state") in ("off", "rolled_back"))}
     if full:
         base.update(use_cases=cases, gaps=gaps(cases), test_cases=tests.get("manual") or [])
     return base

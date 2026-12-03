@@ -9,7 +9,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.crm_core import abo_service, account_service, order_service, ponr_service, sla_service
+from app.crm_core import abo_service, account_hierarchy, account_service, order_service, ponr_service, process_service, sla_service
 from app.crm_core import product_config_service as product_config
 from app.data_intelligence import event_bus
 from app.integration import order_adapter
@@ -21,11 +21,33 @@ from app.orchestration.orchestrator import SagaStep
 from app.timeutils import utcnow
 
 
+def _actor_id(entities: dict[str, Any]) -> int | None:
+    try:
+        return int(entities["_actor_user_id"]) if entities.get("_actor_user_id") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _accounts(db: Session, tenant_id: int, party, entities: dict[str, Any], default_name: str) -> account_hierarchy.OrderAccounts:
+    """The order's accounts: an existing service account row named by id (order enrichment) keeps working,
+    checked to be in the customer's hierarchy; otherwise account_hierarchy picks / checks them."""
+    if entities.get("service_account_id"):
+        from app.crm_core.abo_service import account
+
+        from app.models.orders import BillingAccount
+
+        service_account, owner = account(db, tenant_id, int(entities["service_account_id"]), party.id)
+        billing = db.get(BillingAccount, service_account.billing_account_id)
+        profile = account_hierarchy.profile_for(db, tenant_id, billing.party_id, entities.get("billing_profile_id"))
+        return account_hierarchy.OrderAccounts(service_account, billing, service_account.party_id or owner, billing.party_id, profile)
+    return account_hierarchy.resolve(db, tenant_id, party, entities, default_name)
+
+
 def _consumer_order(db: Session, tenant_id: int, entities: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     """INT-07 without a quote: a consumer order, created here (or, with
     _approved_order_id, the one whose discount was just approved) - fills
     `state` the way the quote path does, so the same activation runs."""
-    from app.crm_core import approval_service, catalog_service, process_service
+    from app.crm_core import approval_service, catalog_service
     from app.integration import tmf620_adapter
     from app.models.crm import Party
 
@@ -34,7 +56,7 @@ def _consumer_order(db: Session, tenant_id: int, entities: dict[str, Any], state
         order = db.get(Order, int(approved_id))
         item = order.items[0]
         state.update(order=order, offering=db.get(ProductOffering, item.product_offering_id), party_id=order.party_id,
-                     billing_account_id=order_adapter.get_or_create_billing_account(db, tenant_id, order.party_id).id,
+                     billing_account_id=order_adapter.billing_account_of(db, order).id,
                      sites=["Primary"])
         return {"order_id": order.id, "service_account_id": order.service_account_id}
 
@@ -56,17 +78,14 @@ def _consumer_order(db: Session, tenant_id: int, entities: dict[str, Any], state
     ceiling = offering.price_plan.discount_ceiling_pct if offering.price_plan else 100.0
     unit_price = catalog_service.compute_price(configured["configured"], discount, ceiling, offering.price_floor)
 
-    billing_account = order_adapter.get_or_create_billing_account(db, tenant_id, party.id)
-    if entities.get("service_account_id"):
-        from app.crm_core.abo_service import account
-        service_account, _ = account(db, tenant_id, int(entities["service_account_id"]), party.id)
-    else:
-        service_account = account_service.get_or_create_service_account(
-            db, tenant_id, billing_account.id, entities.get("service_account_name") or f"{offering.name} Service")
+    # where it is installed, who pays, on which billing profile - picked on the form, else the hierarchy's defaults
+    accounts = _accounts(db, tenant_id, party, entities, entities.get("service_account_name") or f"{offering.name} Service")
+    billing_account, service_account = accounts.billing_account, accounts.service_account
     order = order_adapter.create_order(
         db, tenant_id=tenant_id, party_id=party.id, service_account_id=service_account.id, quote_id=None,
         order_type=OrderType.new, monthly_price=round(unit_price * quantity, 2),
     )
+    account_hierarchy.stamp(order, accounts)
     segment = process_service.party_segment(party) or "B2C"
     profile = process_service.order_profile(order, create=True)
     profile.segment, profile.requested_discount_pct = segment, discount
@@ -86,7 +105,7 @@ def _consumer_order(db: Session, tenant_id: int, entities: dict[str, Any], state
            "service_account_name": service_account.name, "monthly_price": order.monthly_price}
 
     rule = approval_service.resolve_monetary(db, tenant_id, "order", discount, segment, order.monthly_price)
-    if rule is not None and discount > 0:
+    if approval_service.needs_approval(rule) and discount > 0:  # an automatic band is within the seller's authority
         order.status = OrderStatus.pending_approval
         instance = approval_service.instantiate_chain(
             db, "order", order.id, rule, gate="discount",
@@ -124,6 +143,11 @@ def build_int07_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         if not quote_id:
             return _consumer_order(db, tenant_id, entities, state)
         quote = db.get(Quote, quote_id)
+        from app.crm_core import change_quote
+
+        if change_quote.for_quote(db, quote) is not None:
+            raise ValueError(f"Quote {quote.id} prices a change to an installed service - once the customer accepts it, "
+                             "create its order with “Create the order” (or match the customer's PO)")
         opportunity = db.get(Opportunity, quote.opportunity_id)
         lead = opportunity.lead
         item = db.query(QuoteItem).filter(QuoteItem.quote_id == quote.id).first()
@@ -137,14 +161,14 @@ def build_int07_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         # creation moved here from step5 (which still flips it to "active"
         # once provisioning completes); get_or_create is idempotent so this
         # is a no-op on every order after a party's first.
-        billing_account = order_adapter.get_or_create_billing_account(db, tenant_id, party_id)
-        service_account_name = entities.get("service_account_name") or f"{offering.name} Service"
-        service_account = account_service.get_or_create_service_account(
-            db, tenant_id, billing_account.id, service_account_name
-        )
-        if entities.get("service_account_id"):
-            from app.crm_core.abo_service import account
-            service_account, _ = account(db, tenant_id, int(entities["service_account_id"]), party_id)
+        # ... in the account hierarchy: the service account it is installed on, the billing account that
+        # pays and the billing profile - picked on the form, else the hierarchy's defaults (a flat customer:
+        # its own billing account and a service account named after the product, as always)
+        from app.models.crm import Party
+
+        accounts = _accounts(db, tenant_id, db.get(Party, party_id), entities,
+                             entities.get("service_account_name") or f"{offering.name} Service")
+        billing_account, service_account = accounts.billing_account, accounts.service_account
 
         order = order_adapter.create_order(
             db,
@@ -154,7 +178,9 @@ def build_int07_steps(db: Session, tenant_id: int, execution_id: int, entities: 
             quote_id=quote.id,
             order_type=OrderType.new,
             monthly_price=quote.total_price,
+            contract_months=process_service.service_term_of(db, quote) or 12,  # the duration the customer asked for
         )
+        account_hierarchy.stamp(order, accounts)
         order_item = order_adapter.add_order_item(db, order.id, offering.id, item.quantity)
         product_config.carry_to_order(db, tenant_id, item, order_item, opportunity)
         state["order"] = order
@@ -248,7 +274,11 @@ def build_int07_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         # separate from this platform's own operational BillingAccount.
         orchestration_ref = orchestration_adapter.submit_order_for_orchestration(state["order"].id)
         provisioning_ref = provisioning_adapter.confirm_provisioning(state["service_order_ids"][0])
-        erp_ref = erp_adapter.sync_customer(state["offering"].name)
+        from app.models.crm import Party
+
+        customer = db.get(Party, state["order"].party_id) if state["order"].party_id else None
+        erp_ref = erp_adapter.sync_customer(customer.name if customer else state["offering"].name, db=db, tenant_id=tenant_id,
+                                            source=f"Order {state['order'].id} · ERP customer")
 
         order_adapter.set_order_status(db, state["order"].id, OrderStatus.active)
         event_bus.publish(
@@ -302,6 +332,17 @@ def build_int08_steps(db: Session, tenant_id: int, execution_id: int, entities: 
     def step3() -> dict[str, Any]:
         order = state["order"]
         if abo_service.installed(order):
+            abo_service.order_based_refusal(db, tenant_id, order)  # an installed service is changed from its asset (INT-107)
+            from app.crm_core import change_quote
+
+            asset = abo_service.asset_of_order(db, tenant_id, order.id)
+            party = change_quote.customer_of_asset(db, tenant_id, asset)
+            if change_quote.is_b2b(party):
+                values = {"new_monthly_price": new_monthly_price}
+                assessment = change_quote.assess(db, tenant_id, asset.id, "modify", values)
+                if assessment["commercial"]:
+                    state["quoted"] = change_quote.open_quote(db, tenant_id, asset, party, "modify", values, assessment, _actor_id(entities))
+                    return state["quoted"]
             # the service lives on as an asset: a change order from it, fulfilled now
             change = abo_service.live_change(db, tenant_id, order, "modify", {"new_monthly_price": new_monthly_price})
             state["old_price"], state["change"] = change["current_monthly"], change
@@ -316,6 +357,8 @@ def build_int08_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         return {"delta": delta}
 
     def step4() -> dict[str, Any]:
+        if "quoted" in state:  # nothing changes until the customer accepts the quote and its order is made
+            return {}
         if "change" in state:
             return {"provisioning_delta_applied": True, "change_order_status": state["change"]["status"]}
         service_orders = state["order"].service_orders
@@ -327,7 +370,10 @@ def build_int08_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         return {"provisioning_delta_applied": True}
 
     def step5() -> dict[str, Any]:
-        account = order_adapter.get_or_create_billing_account(db, tenant_id, state["order"].party_id)
+        if "quoted" in state:
+            event_bus.publish(db, execution_id, "asset_change.quoted", {k: state["quoted"][k] for k in ("quote_id", "opportunity_id", "asset_id")})
+            return state["quoted"]
+        account = order_adapter.billing_account_of(db, state["order"])
         if "change" in state:
             change = state["change"]
             order_adapter.apply_billing_adjustment(db, account.id, change["order_id"], state["delta"], "Service change proration")
@@ -360,12 +406,16 @@ def _finalize_cancellation(db: Session, tenant_id: int, correlation_id: int, ord
     fee = order_service.calculate_early_termination_fee(order.monthly_price, order.contract_months, months_elapsed)
     for so in order.service_orders:
         order_adapter.release_service_order(db, so.id)
-    account = order_adapter.get_or_create_billing_account(db, tenant_id, order.party_id)
+    account = order_adapter.billing_account_of(db, order)
     if fee > 0:
         order_adapter.apply_billing_adjustment(db, account.id, order.id, fee, f"Early termination fee ({action})")
     new_status = OrderStatus.cancelled if action == "cancel" else OrderStatus.terminated
     order_adapter.set_order_status(db, order.id, new_status)
     order_adapter.set_billing_account_status(db, account.id, "closed")
+    from app import capabilities
+
+    # Material Management: what was set aside or sent out and not installed goes back
+    capabilities.service("materials.order_event")(db, tenant_id, order, "cancelled", source=f"order {action}")
     event_bus.publish(db, correlation_id, "order.cancelled", {"order_id": order.id, "action": action})
     return {"order_id": order.id, "status": new_status.value, "early_termination_fee": fee}
 
@@ -378,7 +428,7 @@ def _escalate_suspension(db: Session, tenant_id: int, correlation_id: int, order
     order = db.get(Order, order_id)
     for so in order.service_orders:
         order_adapter.release_service_order(db, so.id)
-    account = order_adapter.get_or_create_billing_account(db, tenant_id, order.party_id)
+    account = order_adapter.billing_account_of(db, order)
     months_elapsed = max(0, (utcnow() - order.created_at).days // 30)
     fee = order_service.calculate_early_termination_fee(order.monthly_price, order.contract_months, months_elapsed)
     if fee > 0:
@@ -389,7 +439,24 @@ def _escalate_suspension(db: Session, tenant_id: int, correlation_id: int, order
     return {"order_id": order.id, "status": OrderStatus.terminated.value, "early_termination_fee": fee}
 
 
+def _asset_breach(db: Session, clock: SlaClock, operation: str, outcome: str, why: str, correlation_id: int) -> dict[str, Any]:
+    """A retention window / suspension grace period that lapsed on an asset: its own asset-based order, fulfilled now."""
+    from app.models.fulfillment import Asset
+
+    asset = db.get(Asset, clock.entity_id)
+    if asset is None or asset.status.value == "decommissioned" or (operation == "terminate" and asset.status.value != "suspended"):
+        return {"outcome": "skipped", "detail": "The service is no longer " + ("suspended" if operation == "terminate" else "live") + " - nothing to do."}
+    try:
+        change = abo_service.submit(db, clock.tenant_id, asset.id, operation, {"fulfil_now": True})
+    except ValueError as exc:
+        return {"outcome": "skipped", "detail": str(exc)}
+    event_bus.publish(db, correlation_id, f"asset.{outcome}", {"asset_id": asset.id, "change_order_id": change["order_id"]})
+    return {"outcome": outcome, "detail": f"{why} - asset #{asset.id} {outcome} (order {change['order_id']})."}
+
+
 def _handle_retention_breach(db: Session, clock: SlaClock, correlation_id: int) -> dict[str, Any]:
+    if clock.entity_type == "asset":
+        return _asset_breach(db, clock, "disconnect", "cancelled", "Retention window lapsed with no offer accepted", correlation_id)
     order = db.get(Order, clock.entity_id)
     if abo_service.installed(order):
         try:
@@ -409,6 +476,8 @@ def _handle_retention_breach(db: Session, clock: SlaClock, correlation_id: int) 
 
 
 def _handle_suspension_breach(db: Session, clock: SlaClock, correlation_id: int) -> dict[str, Any]:
+    if clock.entity_type == "asset":
+        return _asset_breach(db, clock, "terminate", "terminated", "Suspension grace period lapsed", correlation_id)
     order = db.get(Order, clock.entity_id)
     if abo_service.installed(order):
         try:
@@ -450,6 +519,8 @@ def _live_lifecycle(db: Session, tenant_id: int, correlation_id: int, order: Ord
     operation = {"suspend": "suspend", "terminate": "terminate", "cancel": "disconnect", "resume": "resume"}.get(action)
     if operation is None:
         raise ValueError("The action is suspend, cancel or terminate")
+    if not now:  # a person's request: an installed service is suspended / disconnected from its asset (INT-107)
+        abo_service.order_based_refusal(db, tenant_id, order)
     if operation == "disconnect" and not now:
         window = _running_clock(db, tenant_id, "retention_window", order.id)
         if window is not None:
@@ -464,9 +535,11 @@ def _live_lifecycle(db: Session, tenant_id: int, correlation_id: int, order: Ord
         if clock is not None:
             event_bus.publish(db, correlation_id, "order.retention_window_opened", {"order_id": order.id, "deadline": clock.deadline.isoformat()})
             return {"order_id": order.id, "status": OrderStatus.pending_cancellation.value, "retention_window_deadline": clock.deadline.isoformat()}
-    changes = abo_service.live_change_all(db, tenant_id, order, operation)  # every service the order installed
+    # a retention window that lapsed (opened before changes moved to the asset): each service's own asset change order
+    changes = [abo_service.submit(db, tenant_id, a.id, operation, {"fulfil_now": True})
+               for a in abo_service.live_assets_of_order(db, tenant_id, order.id)]
     change = changes[0]
-    account = order_adapter.get_or_create_billing_account(db, tenant_id, order.party_id)
+    account = order_adapter.billing_account_of(db, order)
     fee = 0.0
     if operation in ("terminate", "disconnect"):
         months_elapsed = max(0, (utcnow() - order.created_at).days // 30)
@@ -552,7 +625,7 @@ def build_int09_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         if order.status == OrderStatus.suspended:
             return {"order_id": order.id, "status": OrderStatus.suspended.value, "early_termination_fee": 0.0}
         order_adapter.set_order_status(db, order.id, OrderStatus.suspended)
-        account = order_adapter.get_or_create_billing_account(db, tenant_id, order.party_id)
+        account = order_adapter.billing_account_of(db, order)
         order_adapter.set_billing_account_status(db, account.id, "suspended")
         clock = sla_service.start_clock(db, tenant_id, "suspension_grace", "order", order.id)
         event_bus.publish(db, execution_id, "order.suspended", {"order_id": order.id})

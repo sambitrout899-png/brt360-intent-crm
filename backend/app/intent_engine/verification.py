@@ -107,6 +107,13 @@ def verify(db: Session, intent_type: str, result: dict[str, Any] | None) -> Veri
             return VerificationResult(False, "No approval chain decision was recorded for this quote.")
         return VerificationResult(True, f"Quote {quote.id} chain status: {quote.status.value} (chain {instance.status.value}).")
 
+    if intent_type in ("INT-08", "INT-107") and result.get("route") == "quote":
+        # a B2B change that alters the price: no order yet - its quote (crm_core/change_quote.py)
+        quote = db.get(Quote, result.get("quote_id")) if result.get("quote_id") else None
+        if quote is None:
+            return VerificationResult(False, "The change needed a quote, but none was created.")
+        return VerificationResult(True, f"The change alters the price - quote {quote.id} opened for it ({quote.status.value}).")
+
     if intent_type in ("INT-07", "INT-08", "INT-09"):
         order_id = _require(result, "order_id")
         order = db.get(Order, order_id) if order_id else None

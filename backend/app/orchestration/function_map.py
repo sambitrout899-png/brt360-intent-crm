@@ -46,6 +46,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app import etom
 from app.db import cached, forget
 
 KIND = "FUNCTION-MAP"
@@ -57,23 +58,37 @@ PROCESSES: list[dict[str, Any]] = [
     {"key": "b2b_sto", "label": "B2B Sales to Order",
      "steps": ["INT-15", "INT-46", "INT-17", "INT-37", "INT-38", "INT-18", "INT-05", "INT-06", "INT-109", "INT-22", "INT-23", "INT-39", "INT-40",
                "INT-25", "INT-26", "INT-27", "INT-28"]},
-    # B2C goes straight from the prospect to the order - no lead, opportunity, quote or Presales; the Order Module checks
-    # feasibility; any channel (IVR, retail point, store, WhatsApp, SMS, USSD, web, app) - see b2c_order_service.py
-    {"key": "b2c", "label": "B2C New Connect", "steps": ["INT-15", "INT-41", "INT-13", "INT-49", "INT-104", "INT-105", "INT-57", "INT-25",
-                                                         "INT-26", "INT-27", "INT-28"]},
+    # B2C goes straight from the prospect to the order - no lead, opportunity or quote; the Order Module checks feasibility,
+    # and a fixed-line order goes to Presales' check first (INT-159, the "presales_check" switch below), as B2B fixed line does;
+    # any channel (IVR, retail point, store, WhatsApp, SMS, USSD, web, app) - see b2c_order_service.py
+    {"key": "b2c", "label": "B2C New Connect", "steps": ["INT-15", "INT-41", "INT-13", "INT-49", "INT-104", "INT-160", "INT-36", "INT-161",
+                                                         "INT-162", "INT-163", "INT-164", "INT-117", "INT-165", "INT-26", "INT-27",
+                                                         "INT-105", "INT-71"],
+     "etom": {c: f"{etom.STEP_ETOM[c]} {etom.ETOM[etom.STEP_ETOM[c]]}" for c in etom.STEP_ETOM}},
+    # the same journey per kind of order - eTOM Fulfillment for B2C fixed line and mobile, prepaid and postpaid (app/etom.py)
+    *etom.B2C_PROCESSES,
     {"key": "l2q", "label": "Lead to Quote", "steps": ["INT-35", "INT-04", "INT-16", "INT-47", "INT-05", "INT-19", "INT-116", "INT-30", "INT-06", "INT-20", "INT-44"]},
     {"key": "order_capture", "label": "Order Capture",
      "steps": ["INT-65", "INT-66", "INT-51", "INT-52", "INT-69", "INT-53", "INT-54", "INT-55", "INT-56", "INT-57", "INT-58", "INT-59",
                "INT-60", "INT-61", "INT-62", "INT-63", "INT-64", "INT-67", "INT-68", "INT-71"]},
     {"key": "fulfilment", "label": "Order Fulfilment", "steps": ["INT-24", "INT-25", "INT-117", "INT-118", "INT-45", "INT-26", "INT-27", "INT-28", "INT-07", "INT-14", "INT-102", "INT-98"]},
     {"key": "inlife", "label": "In-life Changes", "steps": ["INT-08", "INT-50", "INT-09", "INT-70", "INT-21"]},
+    # Quote and order revisions (crm_core/deal_revision.py): a quote's next version under the same number, Presales for a
+    # changed build, approval and the revised proposal; a change found on site reconciled into the order in flight
+    {"key": "revisions", "label": "Quote & Order Revisions", "steps": ["INT-30", "INT-38", "INT-18", "INT-06", "INT-22", "INT-23",
+                                                                      "INT-180", "INT-181"]},
     # Bulk ordering (orchestration/bulk_orders.py): many orders, each through the single-order steps to fulfilment and billing
     {"key": "bulk", "label": "Bulk Ordering", "steps": ["INT-149", "INT-41", "INT-104", "INT-24", "INT-136", "INT-107", "INT-25", "INT-117", "INT-118",
                                                         "INT-108", "INT-150"]},
     # The tenant's own record types (custom_record_service.py) - designed, then run like any record
     {"key": "custom_records", "label": "Custom Records", "steps": ["INT-158", "INT-151", "INT-152", "INT-153", "INT-154", "INT-155", "INT-156",
                                                                    "INT-157"]},
-    {"key": "assurance", "label": "Service Assurance", "steps": ["INT-10", "INT-11", "INT-99", "INT-12", "INT-95", "INT-96", "INT-97", "INT-78", "INT-80", "INT-81"]},
+    # Service Management: customer tickets, and network outages / planned maintenance (crm_core/svcops_service.py) - an alarm
+    # raises the outage, its CSR tickets and the customer messages; the key stays "assurance" so saved map versions keep working
+    {"key": "assurance", "label": "Service Management", "steps": ["INT-176", "INT-177", "INT-178", "INT-179", "INT-10", "INT-11", "INT-99", "INT-12",
+                                                                 "INT-95", "INT-96", "INT-97", "INT-78", "INT-80", "INT-81"]},
+    # Material Management (a module of its own - crm_core/material_orders.py): an order's materials through fulfilment, and buying them
+    {"key": "materials", "label": "Order Materials", "steps": ["INT-25", "INT-182", "INT-186", "INT-185", "INT-183", "INT-26", "INT-184"]},
     {"key": "accounts", "label": "Account Setup", "steps": ["INT-72", "INT-73", "INT-75", "INT-77", "INT-79", "INT-74", "INT-82", "INT-83", "INT-100", "INT-101"]},
     {"key": "billing", "label": "Bill to Cash", "steps": ["INT-84", "INT-90", "INT-85", "INT-86", "INT-87", "INT-88", "INT-89", "INT-91", "INT-92"]},
     {"key": "fraud", "label": "Fraud", "steps": ["INT-93", "INT-94", "INT-76"]},
@@ -85,6 +100,9 @@ PROCESSES: list[dict[str, Any]] = [
     {"key": "sim_lifecycle", "label": "SIM & Number Care", "steps": ["INT-13", "INT-137", "INT-138", "INT-139", "INT-107", "INT-143"]},
     {"key": "wholesale", "label": "Wholesale & MVNO", "steps": ["INT-146", "INT-145", "INT-136", "INT-129", "INT-147"]},
     {"key": "product", "label": "Product Lifecycle", "steps": ["INT-01", "INT-42", "INT-43", "INT-48", "INT-02", "INT-03"]},
+    # The Product Master (crm_core/product_master.py): the SID record, its services, review and publication to CRM, Billing, Provisioning
+    {"key": "product_master", "label": "Product Master (SID)", "steps": ["INT-168", "INT-166", "INT-167", "INT-169", "INT-172", "INT-170", "INT-171",
+                                                                     "INT-173", "INT-174", "INT-175"]},
     {"key": "workspace", "label": "Workspace & Records", "steps": ["INT-33", "INT-34", "INT-103", "INT-29", "INT-31", "INT-32", "INT-36"]},
 ]
 # what an automatic step decides when it is a decision (the map's "auto" link means "and pass it")
@@ -175,18 +193,143 @@ def vanilla(db=None, tenant_id=None) -> dict[str, Any]:
     return module_view(db, tenant_id, graph) if db is not None else graph
 
 
+# A BRT process's switches, set in a map version like its steps (and live only when the version is activated):
+# {process key: {option: {"label", "values": {value: words}, "default"}}}. The engines ask process_option().
+PROCESS_OPTIONS: dict[str, dict[str, dict[str, Any]]] = {
+    "b2c": {"sales_path": {"label": "B2C sales path", "default": "direct",
+                           "values": {"direct": "Direct order - consumer → order; no lead, opportunity or quote for B2C",
+                                      "lead": "Lead path - consumer → lead → opportunity → quote → order, like a business"}},
+            # B2C orders that install or change a fixed-line service (fibre, broadband, fixed voice) go to Presales'
+            # feasibility check as B2B fixed line does (INT-159); mobile-only orders never need it
+            # the consumer order journey (app/etom.py, crm_core/b2c_journey.py)
+            "order_journey": {"label": "Order journey", "default": "guided",
+                              "values": {"guided": "Step by step, per eTOM - raise the order, configure, approve discounts, check "
+                                                  "feasibility, reserve (number & SIM for mobile), advance payment (prepaid), activate "
+                                                  "through the fulfilment pattern, ship the SIM",
+                                         "one_step": "In one step - the order is checked and submitted as it is placed"}},
+            "presales_check": {"label": "Presales feasibility check", "default": "installed",
+                               "values": {"installed": "Fixed-line orders and technical changes go to Presales first - "
+                                                       "new connects, relocations, product / speed changes of installed services, as for B2B",
+                                          "off": "No Presales - the Order Module's automatic checks decide"}}},
+}
+
+
+# Who receives a process's hand-overs: {process key: {role: {"label", "words", "step"}}}. Set per process in a map
+# version (a position name - names travel with Promote to production, ids don't), live when the version is activated.
+# This replaced Admin -> Process Roles. The engines ask process_service.role_position(); the tenant's own assignment
+# rules still come first (process_service._tenant_rule_first).
+PROCESS_HANDOFFS: dict[str, dict[str, dict[str, str]]] = {
+    "b2b_sto": {
+        "account_manager": {"label": "Account Manager", "step": "INT-46",
+                            "words": "Owns prospects, leads, opportunities and quotes; gets the opportunity back after Presales"},
+        "presales": {"label": "Presales", "step": "INT-38", "words": "Receives configured opportunities for the feasibility check"},
+        "sales_ops": {"label": "Sales Ops", "step": "INT-39",
+                      "words": "Receives quotes with the customer's PO and runs Match all - a full match creates the order"},
+        "cpmo": {"label": "CPMO", "step": "INT-40", "words": "Receives new orders for approval before they go to fulfilment"},
+        "bsd": {"label": "Installation team (BSD)", "step": "INT-25", "words": "Closes the installation (WFM1) once an order is approved"},
+    },
+    "b2c": {
+        "presales": {"label": "Presales", "step": "INT-159",
+                     "words": "Receives fixed-line consumer orders and technical changes for the feasibility check "
+                              "(when not set: B2B Sales to Order's Presales)"},
+    },
+}
+
+
+def clean_handoffs(key: str, raw: Any) -> dict[str, str]:
+    allowed = PROCESS_HANDOFFS.get(key) or {}
+    if not isinstance(raw, dict):
+        return {}
+    return {role: str(raw[role]).strip()[:150] for role in allowed if isinstance(raw.get(role), str) and raw[role].strip()}
+
+
+def handoff_of(overrides: list[dict[str, Any]] | None, key: str, role: str) -> str | None:
+    """The position a list of process overrides gives a process's role - None when it doesn't set it."""
+    for o in overrides or []:
+        if isinstance(o, dict) and o.get("key") == key:
+            return clean_handoffs(key, o.get("handoffs")).get(role)
+    return None
+
+
+def process_handoff(db: Session, tenant_id: int, key: str, role: str) -> str | None:
+    """A process's hand-over as the map in use sets it (a position name); None = the map doesn't set it."""
+    return handoff_of((saved(db, tenant_id) or {}).get("processes"), key, role)
+
+
+def _with_handoffs(db: Session, tenant_id: int, processes: list[dict[str, Any]], overrides: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """The processes with their hand-overs as they would run with these overrides (unset ones: as they run now)."""
+    from app.crm_core import process_service
+
+    for p in processes:
+        if p["key"] in PROCESS_HANDOFFS:
+            p["handoff_specs"] = PROCESS_HANDOFFS[p["key"]]
+            p["handoffs"] = {role: process_service.handoff_name(db, tenant_id, role, p["key"], overrides) or ""
+                             for role in PROCESS_HANDOFFS[p["key"]]}
+    return processes
+
+
+def org_positions(db: Session, tenant_id: int) -> list[str]:
+    from app.models.lifecycle import Position
+
+    return [n for (n,) in db.query(Position.name).filter(Position.tenant_id == tenant_id, Position.is_active.is_(True)).order_by(Position.name)]
+
+
+def settle_handoffs(db: Session, tenant_id: int, overrides: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every hand-over written out, as it runs now where these overrides don't set it - so the map in use always says
+    who receives what (and a choice made before the map held it - the old Process Roles page - is carried in)."""
+    from app.crm_core import process_service
+
+    out = [dict(o) for o in overrides if isinstance(o, dict)]
+    for key, roles in PROCESS_HANDOFFS.items():
+        o = next((x for x in out if x.get("key") == key), None)
+        given = clean_handoffs(key, (o or {}).get("handoffs"))
+        full = {**{r: n for r in roles if (n := process_service.handoff_name(db, tenant_id, r, key, None, own_only=key != "b2b_sto"))}, **given}
+        if not full or full == given:
+            continue
+        if o is None:
+            o = {"key": key, "steps": list(next(p["steps"] for p in PROCESSES if p["key"] == key))}
+            out.append(o)
+        o["handoffs"] = full
+    return out
+
+
+def clean_options(key: str, raw: Any) -> dict[str, str]:
+    allowed = PROCESS_OPTIONS.get(key) or {}
+    if not isinstance(raw, dict):
+        return {}
+    return {name: str(raw[name]) for name, spec in allowed.items() if str(raw.get(name)) in spec["values"]}
+
+
+def _options_of(overrides: list[dict[str, Any]] | None) -> dict[str, dict[str, str]]:
+    return {str(o["key"]): clean_options(str(o["key"]), o.get("options")) for o in overrides or []
+            if isinstance(o, dict) and o.get("key") and clean_options(str(o["key"]), o.get("options"))}
+
+
+def process_option(db: Session, tenant_id: int, key: str, name: str) -> str | None:
+    """A process switch as the map in use sets it; None = the map doesn't set it (the engine's own default applies)."""
+    return _options_of((saved(db, tenant_id) or {}).get("processes")).get(key, {}).get(name)
+
+
 def merged_processes(overrides: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """BRT's processes with a tenant's own on top: an override with a BRT key
     changes that process's steps (a process appended to), any other key is a
     process of the tenant's own ("tenant": true)."""
     out = [dict(p) for p in PROCESSES]
     keys = {p["key"]: p for p in out}
+    for p in out:  # the process's switches, at BRT's defaults until a version sets them
+        if p["key"] in PROCESS_OPTIONS:
+            p["option_specs"] = PROCESS_OPTIONS[p["key"]]
+            p["options"] = {n: s["default"] for n, s in PROCESS_OPTIONS[p["key"]].items()}
     for o in overrides or []:
         if not isinstance(o, dict) or not o.get("key") or not isinstance(o.get("steps"), list):
             continue
         steps = [str(s) for s in o["steps"]]
         if o["key"] in keys:
             keys[o["key"]]["steps"] = steps
+            if o.get("label"):  # a BRT process the tenant renamed
+                keys[o["key"]]["label"] = str(o["label"])
+            if clean_options(o["key"], o.get("options")):
+                keys[o["key"]]["options"] = {**keys[o["key"]].get("options", {}), **clean_options(o["key"], o.get("options"))}
         else:
             out.append({"key": str(o["key"]), "label": str(o.get("label") or o["key"]), "steps": steps, "tenant": True})
     return out
@@ -425,8 +568,12 @@ def current(db: Session, tenant_id: int) -> dict[str, Any]:
         user = db.get(User, mine["user_id"])
         by = user.name if user is not None else None
     overrides = (mine or {}).get("processes") or []
-    out = {"lanes": _lanes(), "nodes": nodes, "edges": edges + autos, "processes": merged_processes(overrides), "process_overrides": overrides,
-           "vanilla": False, "saved_at": mine["at"] if mine else None, "saved_by": by, "customized": mine is not None}
+    processes = _with_handoffs(db, tenant_id, merged_processes(overrides), overrides)
+    active = _active(db, tenant_id)
+    _fill_empty(db, tenant_id, processes, _read(active) if active is not None else {}, codes)
+    out = {"lanes": _lanes(), "nodes": nodes, "edges": edges + autos, "processes": processes,
+           "process_overrides": overrides, "org_positions": org_positions(db, tenant_id),
+           "layouts": clean_layouts((mine or {}).get("layouts")), "vanilla": False, "saved_at": mine["at"] if mine else None, "saved_by": by, "customized": mine is not None}
     out = module_view(db, tenant_id, out)
     out["differences"] = differences(out)
     return out
@@ -626,6 +773,28 @@ def plan(db: Session, tenant_id: int, desired: dict[str, Any]) -> dict[str, Any]
             else:
                 problems.append({"source": pair[0], "target": pair[1],
                                  "text": f"“{e['flow_name']}” was made in Flow Studio - change or switch it off there"})
+    if isinstance(desired.get("processes"), list):  # a process's switches (B2C sales path ...)
+        was, will = _options_of(now.get("process_overrides")), _options_of(desired["processes"])
+        for key, specs in PROCESS_OPTIONS.items():
+            for opt, spec in specs.items():
+                a, b = was.get(key, {}).get(opt, spec["default"]), will.get(key, {}).get(opt, spec["default"])
+                if a != b:
+                    proc = next((p["label"] for p in PROCESSES if p["key"] == key), key)
+                    changes.append({"kind": "process_option", "engine": "Processes", "process": key, "option": opt, "value": b,
+                                    "text": f"{proc}: {spec['label']} becomes “{spec['values'][b]}”"})
+        from app.crm_core import approval_service, process_service
+
+        for key, roles in PROCESS_HANDOFFS.items():  # who receives the process's hand-overs
+            proc = next((p["label"] for p in PROCESSES if p["key"] == key), key)
+            for role, spec in roles.items():
+                a = process_service.handoff_name(db, tenant_id, role, key, None)
+                b = process_service.handoff_name(db, tenant_id, role, key, desired["processes"])
+                if a != b and b and approval_service.position_by_name(db, tenant_id, b, create=False) is None:
+                    problems.append({"text": f"{proc}: {spec['label']} hand-overs go to “{b}”, but there is no such position - "
+                                             "add it in Org Structure or pick another; until then nobody receives them"})
+                if a != b:
+                    changes.append({"kind": "handoff", "engine": "Processes", "process": key, "role": role, "value": b,
+                                    "text": f"{proc}: {spec['label']} hand-overs go to “{b or 'nobody'}”" + (f" (was “{a}”)" if a else "")})
     return {"changes": changes, "problems": problems, "layout_only": not changes}
 
 
@@ -748,7 +917,10 @@ def apply(db: Session, tenant_id: int, user_id: int | None, desired: dict[str, A
         log.user_id = user_id
         # base: the release these links were reconciled with - later releases merge in (release_merge)
         processes = desired["processes"] if isinstance(desired.get("processes"), list) else previous.get("processes") or []
-        audit.record_context(log, {"version": 2, "edges": edges, "positions": positions, "base": original_pairs(), "processes": processes})
+        processes = settle_handoffs(db, tenant_id, processes)  # read before this map replaces the one in use
+        layouts = clean_layouts(desired["layouts"] if isinstance(desired.get("layouts"), dict) else previous.get("layouts"))
+        audit.record_context(log, {"version": 2, "edges": edges, "positions": positions, "base": original_pairs(), "processes": processes,
+                                   "layouts": layouts})
         audit.record_plan(log, done)
         audit.complete(log, "executed")
         forget(db, ("function_map", tenant_id))
@@ -775,7 +947,7 @@ def restore_draft(db: Session, tenant_id: int) -> dict[str, Any]:
                       "dy": n["dy"] if n["lane"] != "custom" else bottom + (i // 8) * ROW})
     edges = [*van["edges"], *[e for e in now["edges"] if e["kind"] == "auto" and e["active"] and not e["by_map"]]]
     return {**now, "nodes": [{**next(x for x in now["nodes"] if x["code"] == n["code"]), **n} for n in nodes], "edges": edges,
-            "processes": van["processes"], "process_overrides": []}
+            "processes": van["processes"], "process_overrides": [], "layouts": {}}
 
 
 # ---------------------------------------------------------------- versions
@@ -796,7 +968,52 @@ def _picture_of(m: dict[str, Any]) -> dict[str, Any]:
                        **({"when": e["when"]} if isinstance(e.get("when"), dict) else {})}
                       for e in m["edges"] if e.get("kind", "next") == "next" or e.get("active")],
             "processes": list(m.get("process_overrides") or []),
+            "layouts": clean_layouts(m.get("layouts")),
             "base": original_pairs()}
+
+
+TOP = "__processes__"  # the layouts key of the process map (the sub-processes' boxes)
+
+
+def clean_layouts(raw: Any) -> dict[str, dict[str, dict[str, int]]]:
+    """Where the boxes sit on each sub-process map (Siebel-style): {process
+    key or TOP: {code or process key: {x, y}}} - layout only, the engines
+    never read it."""
+    out: dict[str, dict[str, dict[str, int]]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, spots in list(raw.items())[:200]:
+        if not isinstance(spots, dict):
+            continue
+        clean = {str(c)[:80]: {"x": int(p["x"]), "y": int(p["y"])} for c, p in list(spots.items())[:400]
+                 if isinstance(p, dict) and isinstance(p.get("x"), (int, float)) and isinstance(p.get("y"), (int, float))}
+        if clean:
+            out[str(key)[:80]] = clean
+    return out
+
+
+def clean_processes(raw: Any) -> list[dict[str, Any]]:
+    """A version's sub-processes as the editor sends them: overrides of BRT's
+    (its key - steps, a new name) and the tenant's own (a key of its own)."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    brt = {p["key"] for p in PROCESSES}
+    for o in raw if isinstance(raw, list) else []:
+        if not isinstance(o, dict) or not isinstance(o.get("steps"), list):
+            continue
+        key = str(o.get("key") or "").strip()[:60]
+        if not key or key in seen or key == TOP:
+            continue
+        seen.add(key)
+        steps = list(dict.fromkeys(str(s)[:40] for s in o["steps"] if s))[:200]
+        label = str(o.get("label") or "").strip()[:120]
+        if key not in brt and not label:
+            label = key
+        options = clean_options(key, o.get("options"))
+        handoffs = clean_handoffs(key, o.get("handoffs"))
+        out.append({"key": key, "steps": steps, **({"label": label} if label else {}), **({"options": options} if options else {}),
+                    **({"handoffs": handoffs} if handoffs else {})})
+    return out
 
 
 def _clean_picture(draft: dict[str, Any]) -> dict[str, Any]:
@@ -911,11 +1128,15 @@ def create_version(db: Session, tenant_id: int, user_id: int | None, name: str, 
         picture, based_on = _picture_of(current(db, tenant_id)), "active map"
         active = _active(db, tenant_id)
         picture["builds"] = list(_read(active).get("builds") or []) if active is not None else []
+        if active is not None and _read(active).get("switched_off"):  # use cases switched off stay off in its copies
+            picture["switched_off"] = _read(active)["switched_off"]
     elif str(source).isdigit():
         src = _get(db, tenant_id, int(source))
         pic = _read(src)
         picture, based_on = _picture_of(_view(db, tenant_id, pic)[0]), f"version {src.number}"
         picture["builds"] = list(pic.get("builds") or [])
+        if pic.get("switched_off"):
+            picture["switched_off"] = pic["switched_off"]
     else:
         raise VersionError("Copy from 'original', 'active' or a version")
     v = _new(db, tenant_id, user_id, name, based_on, picture, workspace=workspace)
@@ -931,6 +1152,12 @@ def _active(db: Session, tenant_id: int):
 
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")[:40] or "process"
+
+
+def is_configuration(blueprint: dict[str, Any]) -> bool:
+    """Only page changes (new fields, rules, layout, buttons) - setup, not a process: nothing runs by itself."""
+    parts = blueprint.get("components") or []
+    return bool(parts) and all(c.get("kind") == "page" for c in parts)
 
 
 def stage(db: Session, tenant_id: int, user_id: int | None, spec: dict[str, Any], placement: dict[str, Any] | None = None,
@@ -957,14 +1184,20 @@ def stage(db: Session, tenant_id: int, user_id: int | None, spec: dict[str, Any]
             raise VersionError(f"Version {v.number} is {v.status} - put the process into a draft version")
         _claim(db, tenant_id, v, user_id, workspace)
     else:
-        made = create_version(db, tenant_id, user_id, f"{blueprint['name']} - new process"[:150], "active", workspace)
+        made = create_version(db, tenant_id, user_id, f"{blueprint['name']} - {'configuration' if is_configuration(blueprint) else 'new process'}"[:150],
+                              "active", workspace)
         v = _get(db, tenant_id, made["version"]["id"])
     pic = _read(v)
     builds = pic.setdefault("builds", [])
     overrides = pic.setdefault("processes", [])
     placement = dict(placement or {})
     codes = process_builder.process_steps(blueprint, None, db, tenant_id)
-    if placement.get("mode") == "append":
+    if is_configuration(blueprint):
+        # fields, layouts, buttons: a one-time setup change - kept in the version (versioned, promoted,
+        # rolled back with it) but never drawn as a process of its own
+        placement = {"mode": "config", "label": blueprint["name"]}
+        key = None
+    elif placement.get("mode") == "append":
         key = str(placement.get("process_key") or "")
         current_steps = next((p["steps"] for p in merged_processes(overrides) if p["key"] == key), None)
         if current_steps is None:
@@ -979,7 +1212,8 @@ def stage(db: Session, tenant_id: int, user_id: int | None, spec: dict[str, Any]
             key += "_2"
         overrides.append({"key": key, "label": label, "steps": codes})
         placement = {"mode": "new", "label": label}
-    placement["process_key"] = key
+    if key:
+        placement["process_key"] = key
     builds.append({"id": f"b{len(builds) + 1}", "name": blueprint["name"], "request": blueprint["request"], "steps": blueprint["steps"],
                    "answers": blueprint.get("answers") or {}, "status": "pending", "placement": placement, "made": [],
                    "graphs": {c["id"]: c["spec"]["graph"] for c in blueprint["components"] if c["kind"] == "flow"},
@@ -1030,11 +1264,36 @@ def _view(db: Session, tenant_id: int, picture: dict[str, Any]) -> tuple[dict[st
     # automations made in Flow Studio are Flow Studio's - a version shows them as they run (a process it built included)
     out_edges += [a for pair, a in live.items() if a["active"] and not a["by_map"] and pair not in drawn]
     overrides = [o for o in picture.get("processes") or [] if isinstance(o, dict)]
-    processes = [{**p, "steps": [c for c in p["steps"] if c in codes]} for p in merged_processes(overrides)]
+    processes = [{**p, "steps": [c for c in p["steps"] if c in codes]} for p in _with_handoffs(db, tenant_id, merged_processes(overrides), overrides)]
+    _fill_empty(db, tenant_id, processes, picture, codes)
     view = {**now, "nodes": nodes, "edges": out_edges, "processes": [p for p in processes if p["steps"] or p.get("tenant")],
-            "process_overrides": overrides, "builds": [_build_out(b) for b in picture.get("builds") or [] if isinstance(b, dict)]}
+            "process_overrides": overrides, "layouts": clean_layouts(picture.get("layouts")), "builds": [_build_out(b) for b in picture.get("builds") or [] if isinstance(b, dict)]}
     view["differences"] = differences(view)
     return view, notes
+
+
+def _fill_empty(db: Session, tenant_id: int, processes: list[dict[str, Any]], picture: dict[str, Any], codes: set[str]) -> None:
+    """A process of the tenant's own put on the map with no steps (its approval or automation acts at a stage no
+    lifecycle step leads into - fixed since in process_builder._gate) shows the steps of what was built for it; one
+    with nothing built says so instead of a bare 0."""
+    from app.orchestration import process_builder
+
+    builds = [b for b in picture.get("builds") or [] if isinstance(b, dict)]
+    for p in processes:
+        if p["steps"] or not p.get("tenant"):
+            continue
+        mine = [b for b in builds if (b.get("placement") or {}).get("process_key") == p["key"]]
+        made = [m for b in mine if b.get("status") == "built" for m in b.get("made") or []]
+        try:
+            found = [c for c in process_builder.steps_of_made(db, tenant_id, made) if c in codes] if made else []
+        except Exception:  # noqa: BLE001 - the map still draws; the process just stays empty
+            found = []
+        if found:
+            p["steps"] = found
+        else:
+            p["empty_reason"] = ("Built, but none of its pieces acts at a step of the map" if made else
+                                 "Staged - its steps appear when this version is activated" if mine else
+                                 "Nothing was built for it - open it in the Process Builder to describe what it should do")
 
 
 def _build_out(b: dict[str, Any]) -> dict[str, Any]:
@@ -1103,10 +1362,14 @@ def save_version(db: Session, tenant_id: int, version_id: int, user_id: int | No
         v.name = str(payload["name"]).strip()[:150] or v.name
     if payload.get("notes") is not None:
         v.notes = str(payload["notes"])[:2000]
-    if payload.get("nodes") is not None:
-        old = _read(v)  # the editor sends the picture; the version's processes and pending builds stay
-        v.picture_json = json.dumps({**_clean_picture({"nodes": payload["nodes"], "edges": payload.get("edges") or []}),
-                                     "processes": old.get("processes") or [], "builds": old.get("builds") or []})
+    if payload.get("nodes") is not None or payload.get("processes") is not None or payload.get("layouts") is not None:
+        old = _read(v)  # what the editor doesn't send stays; pending builds always stay
+        picture = (_clean_picture({"nodes": payload["nodes"], "edges": payload.get("edges") or []}) if payload.get("nodes") is not None
+                   else {k: old[k] for k in ("nodes", "edges", "base") if k in old})
+        processes = clean_processes(payload["processes"]) if payload.get("processes") is not None else old.get("processes") or []
+        layouts = clean_layouts(payload["layouts"] if payload.get("layouts") is not None else old.get("layouts"))
+        v.picture_json = json.dumps({**picture, "processes": processes, "layouts": layouts, "builds": old.get("builds") or [],
+                                     **{k: old[k] for k in ("switched_off", "architect", "promotion") if k in old}})
     v.updated_at = utcnow()
     db.commit()
     return version_map(db, tenant_id, v.id)
@@ -1145,10 +1408,26 @@ def _builds_of(db: Session, tenant_id: int, version_id: int | None) -> list[dict
 def plan_activation(db: Session, tenant_id: int, version_id: int | None) -> dict[str, Any]:
     """What activating this version (None: BRT's original) would change -
     in the map, and the processes staged into it - nothing is changed."""
+    from app.orchestration import use_case_rollback
+
     out = plan(db, tenant_id, _activation(db, tenant_id, version_id))
-    builds = _builds_of(db, tenant_id, version_id)
+    builds = json.loads(json.dumps(_builds_of(db, tenant_id, version_id)))
+    for b in builds:
+        use_case_rollback.settle(b)
     active = _active(db, tenant_id)
     keep = _made_keys(builds)
+    now_off = (_read(active).get("switched_off") or {}) if active is not None else {}
+    then_off = (_read(_get(db, tenant_id, version_id)).get("switched_off") or {}) if version_id is not None else {}
+    for k, r in then_off.items():
+        if k not in now_off:
+            out["changes"].append({"kind": "use_case_off", "engine": "Use cases",
+                                   "text": f"Switch off use case {r.get('use_case')} “{r.get('title')}” of “{r.get('set_name')}”"
+                                           + (f" - {len(r.get('pages') or [])} page change(s) reversed" if r.get("pages") else "")
+                                           + (f", {len(r.get('also_off'))} other flow(s) with it" if r.get("also_off") else "")})
+    for k, r in now_off.items():
+        if version_id is not None and k not in then_off:
+            out["changes"].append({"kind": "use_case_on", "engine": "Use cases",
+                                   "text": f"Switch use case {r.get('use_case')} “{r.get('title')}” of “{r.get('set_name')}” back on"})
     off = [m for k, m in _made_keys(_read(active).get("builds") or [] if active is not None else []).items() if k not in keep]
     for b in builds:
         if b.get("status") == "built":
@@ -1162,8 +1441,9 @@ def plan_activation(db: Session, tenant_id: int, version_id: int | None) -> dict
             continue
         where = b.get("placement") or {}
         out["changes"].append({"kind": "build", "engine": "Process Builder",
-                               "text": f"Build “{b['name']}” ({len(bp['components'])} piece(s)) "
-                                       + (f"as a new process “{where.get('label')}”" if where.get("mode") == "new" else "into an existing process"),
+                               "text": (f"Apply the configuration change “{b['name']}” ({len(bp['components'])} page(s))" if where.get("mode") == "config"
+                                        else f"Build “{b['name']}” ({len(bp['components'])} piece(s)) "
+                                        + (f"as a new process “{where.get('label')}”" if where.get("mode") == "new" else "into an existing process")),
                                "pieces": [f"{c['engine']}: {c['title']}" for c in bp["components"]]})
     if off:
         out["changes"].append({"kind": "build_off", "engine": "Process Builder",
@@ -1188,16 +1468,23 @@ def activate(db: Session, tenant_id: int, version_id: int | None, user_id: int |
         raise VersionError(f"Version {v.number} is already active.")
     olds = db.query(FunctionMapVersion).filter(FunctionMapVersion.tenant_id == tenant_id, FunctionMapVersion.status == "active").all()
     built: list[dict[str, Any]] = []
+    from app.orchestration import use_case_rollback
+
     try:
         pic = _read(v) if v is not None else {}
+        for b in pic.get("builds") or []:  # use cases switched off: their pieces stay out of "made"
+            if isinstance(b, dict):
+                use_case_rollback.settle(b)
         keep = _made_keys(pic.get("builds") or [])
-        for old in olds:
-            gone = [m for k, m in _made_keys(_read(old).get("builds") or []).items() if k not in keep]
+        old_pics = [_read(old) for old in olds]
+        for old, old_pic in zip(olds, old_pics):
+            gone = [m for k, m in _made_keys(old_pic.get("builds") or []).items() if k not in keep]
             process_builder.switch(db, tenant_id, gone, False)
             old.status = "retired"
         for b in pic.get("builds") or []:
             if b.get("status") == "built":
                 process_builder.switch(db, tenant_id, b.get("made") or [], True)
+                process_builder.switch(db, tenant_id, [m for e in b.get("off") or [] for m in e.get("made") or []], False)
                 continue
             bp = _redesign(db, tenant_id, b)
             if bp["questions"] or not bp["components"]:
@@ -1207,6 +1494,8 @@ def activate(db: Session, tenant_id: int, version_id: int | None, user_id: int |
             impact = rehearsal.summarize(db, rows, {})
             process_builder.record_build(db, tenant_id, bp, made)
             b.update(status="built", made=made, built_at=utcnow().isoformat(timespec="seconds"))
+            process_builder.switch(db, tenant_id, use_case_rollback.settle(b), False)  # built switched off (promoted that way)
+            made = b["made"]
             key = (b.get("placement") or {}).get("process_key")
             for o in pic.get("processes") or []:  # the process's own flows join its steps now that they have numbers
                 if o.get("key") == key:
@@ -1221,6 +1510,7 @@ def activate(db: Session, tenant_id: int, version_id: int | None, user_id: int |
             desired = _picture_of(_view(db, tenant_id, pic)[0])
         else:
             desired = _picture_of(restore_draft(db, tenant_id))
+        use_case_rollback.on_activation(db, tenant_id, old_pics, pic if v is not None else None, user_id)
         out = apply(db, tenant_id, user_id, desired)  # commits all of it with the engines' changes, or rolls all back
     except Exception:
         db.rollback()

@@ -169,6 +169,53 @@ class InternalData:
         return [{"id": a.id, "asset_type": a.asset_type, "identifier": a.identifier, "status": _v(a.status),
                  "inventory_ref": a.inventory_system_ref, "created_at": _iso(a.created_at)} for a in abo_service.customer_assets(self.db, self.tenant_id, self.party.id)]
 
+    # ---- BRT 360 Billing (crm_core/comm_billing): bills, payments and rated usage
+
+    def has_billing(self) -> bool:
+        """Does this tenant bill in BRT 360 (any bill, payment or rated usage)?"""
+        if "_billing_in_use" not in self._cache:
+            from app.models.comms import CmInvoice, CmPayment, CmUsage
+
+            used = any(self.db.query(m.id).filter(m.tenant_id == self.tenant_id).first() is not None for m in (CmInvoice, CmUsage, CmPayment))
+            self._cache["_billing_in_use"] = [{"yes": used}]
+        return self._cache["_billing_in_use"][0]["yes"]
+
+    def _load_invoices(self) -> list[dict[str, Any]]:
+        from app.models.comms import CmInvoice
+
+        q = self.db.query(CmInvoice).filter(CmInvoice.tenant_id == self.tenant_id, CmInvoice.party_id == self.party.id)
+        return [{"invoice_id": i.invoice_number or f"#{i.id}", "period": _iso(i.period_start), "amount": i.total, "status": i.status,
+                 "due_date": _iso(i.due_date)} for i in q.order_by(CmInvoice.period_start).all()]
+
+    def _load_payments(self) -> list[dict[str, Any]]:
+        from app.models.comms import CmPayment
+
+        q = self.db.query(CmPayment).filter(CmPayment.tenant_id == self.tenant_id, CmPayment.party_id == self.party.id, CmPayment.status != "failed")
+        return [{"payment_id": p.payment_number or f"#{p.id}", "date": _iso(p.received_at), "amount": p.amount,
+                 "method": p.method.replace("_", " ")} for p in q.order_by(CmPayment.received_at).all()]
+
+    def _load_usage(self) -> list[dict[str, Any]]:
+        """Rated usage per month: data in GB (rated in MB), voice minutes, messages."""
+        from app.models.comms import CmUsage
+
+        months: dict[str, dict[str, float]] = defaultdict(lambda: {"data_gb": 0.0, "voice_min": 0.0, "sms": 0.0})
+        q = self.db.query(CmUsage.at, CmUsage.event_type, CmUsage.quantity).filter(CmUsage.tenant_id == self.tenant_id, CmUsage.party_id == self.party.id)
+        for at, kind, qty in q.all():
+            m = months[at.date().replace(day=1).isoformat()]
+            if kind == "data":
+                m["data_gb"] += (qty or 0) / 1024
+            elif kind == "sms":
+                m["sms"] += qty or 0
+            else:
+                m["voice_min"] += qty or 0
+        return [{"period": k, "data_gb": round(v["data_gb"], 2), "voice_min": round(v["voice_min"], 1), "sms": int(v["sms"])}
+                for k, v in sorted(months.items())]
+
+    def answers(self, dataset: str) -> bool:
+        """Can BRT 360 itself answer this dataset for this tenant?"""
+        ds = DATASETS[dataset]
+        return ds.internal or (ds.inventory and self.has_inventory()) or (ds.billing and self.has_billing())
+
     def identity_verified(self) -> bool:
         return self.db.query(IdentityVerification).filter(
             IdentityVerification.tenant_id == self.tenant_id, IdentityVerification.party_id == self.party.id,
@@ -187,32 +234,46 @@ class Sources:
         self.party = {"id": internal.party.id, "name": internal.party.name, "email": internal.party.email}
         self._cache: dict[tuple[str, str], tuple[list[dict[str, Any]], str | None]] = {}
         self.used: dict[tuple[str, str], dict[str, Any]] = {}
+        # (dataset, connector) answered from BRT 360's own data because the connector failed -> why
+        self.fallback: dict[tuple[str, str], str] = {}
 
     def resolve(self, dataset: str, source: str | None) -> str | None:
         """Explicit source wins; then BRT 360 for data it holds; then any connector serving it; then BRT 360's
-        Network Inventory for the datasets it can answer (a tenant recording its network there)."""
+        Network Inventory / Billing for the datasets they can answer (a tenant running them here).
+        A named connector that is missing or switched off falls back to BRT 360's own data when it has it."""
         ds = DATASETS[dataset]
-        if source == BRT and (ds.internal or (ds.inventory and self.internal.has_inventory())):
+        if source == BRT and self.internal.answers(dataset):
             return BRT
         if source and source in self.specs and self.specs[source].serves(dataset):
             return source
         if source and source != BRT:
-            return f"!{source}"
+            return BRT if self.internal.answers(dataset) else f"!{source}"
         if ds.internal:
             return BRT
         connector = next((k for k, s in self.specs.items() if s.serves(dataset)), None)
-        if connector is None and ds.inventory and self.internal.has_inventory():
+        if connector is None and self.internal.answers(dataset):
             return BRT
         return connector
 
+    def _own_label(self, dataset: str | None) -> str:
+        if dataset and (DATASETS[dataset].inventory or dataset in ("network_services", "resources")) and self.internal.has_inventory():
+            return f"{BRT_LABEL} Network Inventory"
+        if dataset and DATASETS[dataset].billing and self.internal.has_billing():
+            return f"{BRT_LABEL} Billing"
+        return BRT_LABEL
+
     def label(self, source: str | None, dataset: str | None = None) -> str:
         if source == BRT:
-            if dataset and (DATASETS[dataset].inventory or dataset in ("network_services", "resources")) and self.internal.has_inventory():
-                return f"{BRT_LABEL} Network Inventory"
-            return BRT_LABEL
+            return self._own_label(dataset)
+        if dataset and source and (dataset, source) in self.fallback:
+            return self._own_label(dataset)
         if source and source in self.specs:
             return self.specs[source].name
         return "Not connected"
+
+    def note(self, dataset: str, source: str) -> str | None:
+        """Why this widget shows BRT 360's own data instead of the system it names."""
+        return self.fallback.get((dataset, source))
 
     def load(self, dataset: str, source: str) -> tuple[list[dict[str, Any]], str | None]:
         key = (dataset, source)
@@ -226,9 +287,13 @@ class Sources:
                     result = ([], str(exc))
                 except Exception as exc:  # noqa: BLE001 - an unreachable system must not break the page
                     result = ([], f"Could not reach {self.specs[source].name}: {type(exc).__name__}")
+                # an external system that can't answer must not blank the page when BRT 360 holds the data itself
+                if result[1] and self.internal.answers(dataset):
+                    self.fallback[key] = f"{self.specs[source].name} could not be reached ({result[1]}) - showing {self._own_label(dataset)} data."
+                    result = (self.internal.rows(dataset), None)
             self._cache[key] = result
             self.used[key] = {"dataset": dataset, "source": source, "label": self.label(source, dataset),
-                              "rows": len(result[0]), "error": result[1]}
+                              "rows": len(result[0]), "error": result[1], "note": self.fallback.get(key)}
         return self._cache[key]
 
     def rows_for(self, dataset: str) -> list[dict[str, Any]]:
@@ -483,6 +548,8 @@ def build_view(
             return out
         rows, error = src.load(dataset, resolved)
         out["source_label"] = src.label(resolved, dataset)
+        if src.note(dataset, resolved):
+            out["message"] = src.note(dataset, resolved)
         if error:
             out.update(status="error", message=error)
             return out

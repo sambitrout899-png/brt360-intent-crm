@@ -18,7 +18,7 @@ from app.data_intelligence import event_bus
 from app.integration import party_adapter, tmf620_adapter
 from app.models.catalog import ProductOffering
 from app.models.product_config import QuoteItemConfig, QuoteTerms
-from app.models.crm import FeasibilityResult, Lead, LeadStatus, Opportunity, OpportunityStage, Quote, QuoteItem, QuoteStatus
+from app.models.crm import ApprovalStatus, FeasibilityResult, Lead, LeadStatus, Opportunity, OpportunityStage, Quote, QuoteItem, QuoteStatus
 from app.orchestration.orchestrator import SagaStep
 
 
@@ -32,6 +32,14 @@ def _decide_or_submit(db: Session, state: dict[str, Any], entities: dict[str, An
     other people: then a chain opened by this very call has just been
     submitted to them, and one already open can't be decided by this user."""
     instance = state["instance"]
+    if state.get("new") and instance.status != ApprovalStatus.pending:
+        # an automatic band (within the seller's authority): approved as it opened - a "reject" still turns it down
+        if decision == "reject":
+            instance.status = ApprovalStatus.rejected
+            for step in instance.steps:
+                step.status, step.reasoning = ApprovalStatus.rejected, reasoning_text or "Rejected"
+            db.flush()
+        return {"chain_status": instance.status.value, "decided_tier": None, "next_tier": None, "automatic": True}
     allowed, why = approval_service.can_decide(db, instance, _actor(entities))
     if not allowed:
         if state.get("new"):
@@ -93,7 +101,7 @@ def build_int04_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         db.add(lead)
         db.flush()
 
-        gate_template = approval_service.resolve_lead_qualification_template(db, tenant_id)
+        gate_template = approval_service.resolve_lead_qualification_template(db, tenant_id, approval_service.record_segment(db, "lead", lead))
         if gate_template is None:
             lead.status = LeadStatus.qualified
             opportunity = Opportunity(
@@ -140,6 +148,7 @@ def build_int16_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         from app.orchestration import actions_prospect
 
         wanted = actions_prospect.normalize_products(entities.get("products")) or [(offering_name, int(entities.get("quantity") or 1))]
+        actions_prospect.one_lead_product(wanted)
         if process_service.party_segment(lead.party):
             wanted = actions_prospect.check_products(db, tenant_id, lead.party, wanted)
         products = actions_prospect.add_lead_products(db, lead, wanted)
@@ -179,7 +188,7 @@ def build_int17_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         lead = state["lead"]
         instance = approval_service.get_chain_instance(db, "lead", lead.id)
         if instance is None:
-            template = approval_service.resolve_lead_qualification_template(db, tenant_id)
+            template = approval_service.resolve_lead_qualification_template(db, tenant_id, approval_service.record_segment(db, "lead", lead))
             if template is None:
                 if lead.status != LeadStatus.pending_qualification:
                     raise ValueError(f"Lead {lead.id} is already {lead.status.value.replace('_', ' ')}")
@@ -329,6 +338,12 @@ def build_int05_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         db.flush()
         if entities.get("price_list"):
             db.add(QuoteTerms(quote_id=quote.id, price_list_id=state["price_list"].id))
+            db.flush()
+        # the service duration asked for - given here, else what was configured on the opportunity
+        from app.crm_core import process_service
+
+        process_service.set_quote_term(db, quote, process_service.parse_term(entities.get("service_term_months"))
+                                       or process_service.service_term_of(db, opportunity=opportunity))
         if state["keep_config"]:
             from app.orchestration import actions_config
 
@@ -430,10 +445,17 @@ def build_int06_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         elif outcome["chain_status"] == "rejected":
             quote.status = QuoteStatus.rejected
         db.flush()
+        revision = None
         if quote.status in (QuoteStatus.approved, QuoteStatus.rejected):
             event_bus.publish(
                 db, execution_id, "quote.approved" if quote.status == QuoteStatus.approved else "quote.rejected", {"quote_id": quote.id}
             )
+            from app import capabilities
+
+            # a revised version moves on by itself: its proposal, the customer, the order it changes
+            revision = capabilities.service("revision.on_quote_decided")(db, tenant_id, quote)
+        if revision is not None:
+            return {"quote_id": quote.id, "status": quote.status.value, "decision": decision, **revision}
         if outcome.get("waiting_for"):
             return {"quote_id": quote.id, "status": quote.status.value, "decision": decision, "waiting_for": outcome["waiting_for"]}
         return {"quote_id": quote.id, "status": quote.status.value, "decision": decision}
@@ -518,6 +540,9 @@ def build_int20_steps(db: Session, tenant_id: int, execution_id: int, entities: 
             raise ValueError(f"Quote {quote.id} has passed its PONR (status={quote.status.value}) - cannot be cancelled")
         quote.status = QuoteStatus.cancelled
         db.flush()
+        from app.crm_core import change_quote
+
+        change_quote.cancel_for_quote(db, quote)  # a withdrawn change quote: the service may be changed (or quoted) again
         event_bus.publish(db, execution_id, "quote.cancelled", {"quote_id": quote.id, "reasoning": reasoning_text})
         return {"quote_id": quote.id, "status": quote.status.value}
 

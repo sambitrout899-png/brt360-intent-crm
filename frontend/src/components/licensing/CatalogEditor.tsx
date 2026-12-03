@@ -254,7 +254,11 @@ export default function CatalogEditor({ catalog, onChanged, setError, setDone }:
               {e.highlight && <span className="absolute -top-2 right-3 rounded-full bg-sky-600 px-2 py-0.5 text-[10px] font-bold text-white">Most popular</span>}
               <p className="text-base font-bold text-slate-100">{e.name}</p>
               <p className="text-xs text-slate-400">{e.description}</p>
-              <p className="mt-2 text-2xl font-bold text-slate-100">{money(e.monthly_estimate, e.currency)}<span className="text-xs font-normal text-slate-500"> / month</span></p>
+              {e.per_user_monthly > 0 && <p className="mt-2 text-2xl font-bold text-slate-100">{money(e.per_user_monthly, e.currency)}<span className="text-xs font-normal text-slate-500"> / user / month</span></p>}
+              <p className={e.per_user_monthly > 0 ? "text-xs text-slate-400" : "mt-2 text-2xl font-bold text-slate-100"}>
+                {money(e.monthly_estimate, e.currency)}<span className="text-xs font-normal text-slate-500"> / month as listed</span>
+              </p>
+              {e.support_pct > 0 && <p className="text-xs text-slate-400">+ support {e.support_pct}%: {money(e.support_estimate, e.currency)} → <b className="text-slate-200">{money(e.total_estimate, e.currency)}</b> / month</p>}
               {e.discount_pct > 0 && <p className="text-xs text-emerald-300">{e.discount_pct}% edition discount</p>}
               <ul className="mt-2 space-y-0.5 text-xs text-slate-300">
                 {e.items.map((i) => <li key={i.product}>• {i.quantity} × {names[i.product] ?? i.product}</li>)}

@@ -86,7 +86,7 @@ function RegisterAsset({ onDone }: { onDone: () => void }) {
   const [f, setF] = useState({ party_id: "", product_name: "", serial_number: "", installed_on: todayIso(), address: "", region_id: "" });
   const act = useAction();
   useEffect(() => {
-    const t = setTimeout(() => listParties(partyQ || undefined).then((p) => setParties(p.slice(0, 50))).catch(() => setParties([])), 200);
+    const t = setTimeout(() => listParties(partyQ || undefined, 50).then((p) => setParties(p.slice(0, 50))).catch(() => setParties([])), 200);
     return () => clearTimeout(t);
   }, [partyQ]);
   useEffect(() => {

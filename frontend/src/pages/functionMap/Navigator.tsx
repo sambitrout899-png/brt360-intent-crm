@@ -76,7 +76,7 @@ export default function Navigator({
                     <button onClick={() => onProcess(on ? "" : p.key)} className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-2 text-left text-xs" title={on ? "Stop highlighting" : "Highlight this process on the map"}>
                       <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: processColor[p.key] }} />
                       <span className={`min-w-0 flex-1 truncate ${on ? "font-semibold text-white" : "text-slate-200"}`}>{p.label}</span>
-                      <span className="text-[10px] text-slate-500">{p.steps.length}</span>
+                      <span className="text-[10px] text-slate-500" title={p.steps.length ? undefined : p.empty_reason}>{p.steps.length || (p.empty_reason ? "⚠" : 0)}</span>
                     </button>
                   </div>
                   {expanded && <ol className="mb-1 ml-3 border-l border-slate-800 pl-1">{p.steps.map((code, i) => item(nodes[code], code, i + 1))}</ol>}

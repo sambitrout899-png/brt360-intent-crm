@@ -3,7 +3,7 @@ run through the same single-transaction process - customer, order, approval, ful
 TOM with field work), installed assets, billing start - one row's failure never stops the others."""
 
 from tests.test_fulfillment_orchestration import close_next_field_job, standard_pattern
-from tests.test_b2c_direct_order import _setup
+from tests.test_b2c_direct_order import _setup, no_presales
 
 from app.models.intent_log import IntentExecutionLog as IntentExecution
 from app.models.mobile import MbLine
@@ -51,14 +51,22 @@ def test_b2c_new_connects_run_the_single_order_process_to_fulfilment_assets_and_
 
     step = process(client, bulk["id"])
     r = rows(client, bulk["id"])
-    # rows 1 and 2: customer added, order placed and booked, approved by Order Control -> the pattern runs, TOM waits for the engineer
+    # rows 1 and 2: customer added, order placed - a fixed-line order waits for Presales' feasibility check (as B2B)
+    for n in (1, 2):
+        assert r[n]["stage"] == "awaiting_presales", r[n]
+        assert [x["intent"] for x in r[n]["runs"]] == ["INT-41", "INT-104"]
+    # row 4: the B2C order refused the product - the row stops with the reason, the others went ahead
+    assert r[4]["stage"] == "failed" and r[4]["message"].startswith("Place a B2C order: Add at least one service from the catalog")
+    assert step["counts"] == {"awaiting_presales": 2, "invalid": 1, "failed": 1}
+    # Presales marks them feasible -> booked, approved by Order Control -> the pattern runs, TOM waits for the engineer
+    for n in (1, 2):
+        assert run(client, "INT-159", order_id=r[n]["order_ids"][0], decision="feasible")["status"] == "executed"
+    process(client, bulk["id"])
+    r = rows(client, bulk["id"])
     for n in (1, 2):
         assert r[n]["stage"] == "in_fulfillment", r[n]
         assert [x["intent"] for x in r[n]["runs"]] == ["INT-41", "INT-104", "INT-25"] and all(x["status"] == "executed" for x in r[n]["runs"])
         assert r[n]["party_id"] and len(r[n]["order_ids"]) == 1 and "work order" in r[n]["message"].lower()
-    # row 4: the B2C order refused the product - the row stops with the reason, the others went ahead
-    assert r[4]["stage"] == "failed" and r[4]["message"].startswith("Place a B2C order: Add at least one service from the catalog")
-    assert step["counts"] == {"in_fulfillment": 2, "invalid": 1, "failed": 1}
 
     # every step was an intent of its own in the audit trail, run as the submitter
     db = client.TestSessionLocal()
@@ -90,6 +98,7 @@ def test_b2c_new_connects_run_the_single_order_process_to_fulfilment_assets_and_
 
 def test_orders_wait_for_their_approver_when_the_request_does_not_approve(client):
     _setup(client)
+    no_presales(client)  # the Order Module decides - this is about the approver
     standard_pattern(client, products="Home Fiber 100")
     bulk = create(client, process="b2c_new_connect", auto_approve=False, rows=[
         {"customer_name": "Uma Iyer", "products": "Home Fiber 100", "installation_address": "3 Beach Road Chennai"}])
@@ -102,6 +111,9 @@ def test_orders_wait_for_their_approver_when_the_request_does_not_approve(client
 
 
 def test_mobile_lines_and_asset_changes_in_bulk(client):
+    from test_post_order_scenarios import hold_changes
+
+    hold_changes(client)  # the change orders stay in flight until confirmed (INT-108)
     assert client.post("/api/mobile/sample-catalog").status_code == 200
     party = run(client, "INT-41", name="Fleet Owner")["result"]["party_id"]
     bulk = create(client, process="mobile_lines", rows=[

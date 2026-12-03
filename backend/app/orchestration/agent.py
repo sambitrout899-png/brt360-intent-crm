@@ -250,6 +250,65 @@ def _order(steps: list[dict], catalog: dict) -> list[dict]:
     return ordered
 
 
+# records of different kinds: a lead field never takes a party's number, an order field never a quote's...
+_DISTINCT_IDS = {"party_id", "lead_id", "opportunity_id", "quote_id", "order_id", "ticket_id", "contract_id", "invoice_id",
+                 "work_order_id", "asset_id", "case_id", "contact_id"}
+
+
+def _drop_bad_refs(steps: list[dict], catalog: dict) -> None:
+    """"$1.lead_id" where step 1 makes no lead (a prospect step makes a party): the reference goes, so the field is filled
+    from the step that really makes it - or asked for. A reference to a later step, or to itself, goes too - and so does
+    one of the wrong kind ("lead_id": "$1.party_id"), which would hand a lead step a customer's number."""
+    for n, s in enumerate(steps, 1):
+        entities = s.get("entities") or {}
+        for key, value in list(entities.items()):
+            m = _REF.match(value) if isinstance(value, str) else None
+            if not m:
+                continue
+            k, field = int(m.group(1)), m.group(2)
+            source = steps[k - 1] if 0 < k < n else None
+            wrong_kind = key in _DISTINCT_IDS and field in _DISTINCT_IDS and key != field
+            if source is None or wrong_kind or field not in _produces(catalog.get(source.get("intent_type"))):
+                entities.pop(key)
+
+
+def _wire(steps: list[dict], catalog: dict, context: dict | None = None) -> list[dict]:
+    """Each step's records come from the earlier steps that make them.
+    A step on a lead after a new prospect, with nothing in between making the lead, works on a lead generated for that
+    prospect: "Add a product to a lead" becomes "Generate a lead" with that product; any other lead step gets a
+    "Generate a lead" step before it."""
+    _drop_bad_refs(steps, catalog)
+    out: list[dict] = []
+    made: set[str] = {f"{context['entity_type']}_id"} if context and context.get("entity_type") and context.get("entity_id") else set()
+    moved: dict[int, int] = {}  # old step number -> new
+    for old, s in enumerate(steps, 1):
+        code = s.get("intent_type")
+        entry = catalog.get(code) or {}
+        inputs = {f["key"] for f in entry.get("fields", [])}
+        wants_lead = "lead_id" in inputs and (s.get("entities") or {}).get("lead_id") in (None, "")
+        if wants_lead and "lead_id" not in made and "party_id" in made and "INT-46" in catalog:
+            product = _product_of(s.get("entities") or {})
+            if code == "INT-16":
+                s = {**s, "intent_type": "INT-46", "entities": {"products": [product]} if product else {},
+                     "why": "Generates the lead for the new prospect, with the product they're interested in"}
+            else:
+                out.append({"text": "Generate a lead for the new prospect", "intent_type": "INT-46",
+                            "entities": {"products": [product]} if product else {},
+                            "why": f"“{entry.get('label', 'This step')}” works on a lead - this makes one for the new prospect"})
+                made.update(_produces(catalog.get("INT-46")))
+        out.append(s)
+        moved[old] = len(out)
+        made.update(_produces(catalog.get(s.get("intent_type"))))
+    for s in out:  # "$2.quote_id" follows its step to its new number
+        entities = s.get("entities") or {}
+        for key, value in list(entities.items()):
+            m = _REF.match(value) if isinstance(value, str) else None
+            if m and int(m.group(1)) in moved:
+                entities[key] = f"${moved[int(m.group(1))]}.{m.group(2)}"
+    _drop_bad_refs(out, catalog)
+    return out
+
+
 def _rules_plan(db: Session, tenant_id: int, goal: str, context: dict | None, catalog: dict) -> list[dict]:
     from app.intent_engine import classifier
 
@@ -364,11 +423,25 @@ def _ask_model(target: Any, catalog: dict, goal: str, context: dict | None) -> d
 
 
 def _llm_plan(db: Session, tenant_id: int, goal: str, context: dict | None, catalog: dict) -> list[dict] | None:
+    """The model's plan - our own model first; a plan it couldn't make (or with steps it couldn't place) goes to the
+    stronger external model when the tenant allows it (llm.resolve_strong)."""
     from app.crm_core import llm
 
     target = llm.resolve(db, tenant_id)
     if target is None:
         return None
+    steps = _llm_plan_with(db, tenant_id, target, goal, context, catalog)
+    if steps is None or any(s["intent_type"] is None for s in steps):
+        strong = llm.resolve_strong(db, tenant_id) if target.provider == "local" else None
+        better = _llm_plan_with(db, tenant_id, strong, goal, context, catalog) if strong is not None else None
+        if better and sum(s["intent_type"] is not None for s in better) > sum(s["intent_type"] is not None for s in steps or []):
+            for s in better:
+                s["why"] = (s.get("why") or "") + (" " if s.get("why") else "") + f"(planned by {strong.label})"
+            return better
+    return steps
+
+
+def _llm_plan_with(db: Session, tenant_id: int, target: Any, goal: str, context: dict | None, catalog: dict) -> list[dict] | None:
     answer = _ask_model(target, catalog, goal, context)
     if answer is None:
         return None
@@ -402,8 +475,10 @@ def _llm_plan(db: Session, tenant_id: int, goal: str, context: dict | None, cata
     return steps or None
 
 
-def plan(db: Session, tenant_id: int, user: User, goal: str, context: dict | None = None, prefer_ai: bool = False) -> dict:
-    """The steps for a goal, each annotated with what it needs."""
+def plan(db: Session, tenant_id: int, user: User, goal: str, context: dict | None = None, prefer_ai: bool = False,
+         use_model: bool = True) -> dict:
+    """The steps for a goal, each annotated with what it needs. use_model=False: rules, memory and the goal planner
+    only - the scorecard's replay, which must be quick and repeatable."""
     catalog = _catalog(db, tenant_id, user)
     from app.orchestration import chain_memory
 
@@ -412,8 +487,18 @@ def plan(db: Session, tenant_id: int, user: User, goal: str, context: dict | Non
         # this exact request ran to the end before - its proven plan, checked against today's catalog
         steps = [{"text": s.get("text") or "", "intent_type": s["intent_type"], "entities": dict(s.get("entities") or {}),
                   "why": "The plan that worked last time"} for s in remembered["steps"]]
-        steps = annotate(db, tenant_id, steps, context, catalog)
-        return {"goal": goal, "planner": "memory", "memory_id": remembered["id"], "steps": steps,
+        from app.orchestration import goal_planner
+
+        try:  # where the customer stands now may need steps the last run didn't
+            steps, agent_info = goal_planner.complete(db, tenant_id, user, steps, context, goal, catalog)
+        except Exception:  # noqa: BLE001
+            agent_info = None
+        steps = annotate(db, tenant_id, steps[:MAX_STEPS], context, catalog)
+        if agent_info is not None:
+            agent_info["needs_accept"] = any(s.get("added") for s in steps)
+        from app.orchestration import autonomy
+
+        return {"goal": goal, "planner": "memory", "memory_id": remembered["id"], "steps": steps, "risk": autonomy.annotate(steps), "agent": agent_info,
                 "notes": [*(remembered.get("notes") or []), "Reusing the plan that carried this exact request out before."],
                 **prerun_scan(db, tenant_id, user, steps)}
     steps = _rules_plan(db, tenant_id, goal, context, catalog)
@@ -424,12 +509,38 @@ def plan(db: Session, tenant_id: int, user: User, goal: str, context: dict | Non
         s.pop("sure", None)
     planner = "rules"
     if prefer_ai or not steps or sure < len(steps) or len(steps) == 1 and len(goal.split()) > 14:
-        drafted = _llm_plan(db, tenant_id, goal, context, catalog)
-        if drafted and sum(s["intent_type"] is not None for s in drafted) >= sure:
-            steps, planner = drafted, "ai"
-    steps = annotate(db, tenant_id, _order(steps, catalog), context, catalog)
-    return {"goal": goal, "planner": planner, "steps": steps, "notes": notes if planner == "rules" else [],
-            **prerun_scan(db, tenant_id, user, steps)}
+        # a request said the same way about another customer ran to the end before: its chain, no model call
+        from app.orchestration import goal_planner
+
+        similar = None
+        if not context:
+            customer = goal_planner.customer_of(db, tenant_id, goal)
+            recipe = chain_memory.recall_similar(db, tenant_id, chain_memory.shape(goal, customer)) if customer else None
+            similar = goal_planner.from_similar(recipe, steps, catalog) if recipe else None
+        if similar:
+            steps, planner = similar, "memory"
+            notes = [*notes, "Planned like a similar request that worked before - no AI model needed."]
+        elif use_model:
+            drafted = _llm_plan(db, tenant_id, goal, context, catalog)
+            if drafted and sum(s["intent_type"] is not None for s in drafted) >= sure:
+                steps, planner = drafted, "ai"
+    steps = _wire(_order(steps, catalog), catalog, context)
+    # the goal planner: what the customer's records already give, and the steps the request skipped over
+    from app.orchestration import goal_planner
+
+    try:
+        steps, agent_info = goal_planner.complete(db, tenant_id, user, steps, context, goal, catalog)
+    except Exception:  # noqa: BLE001 - completing a plan is help, never a reason to lose the plan as read
+        agent_info = None
+    steps = annotate(db, tenant_id, steps[:MAX_STEPS], context, catalog)
+    from app.orchestration import autonomy
+
+    added = sum(1 for s in steps if s.get("added"))
+    if agent_info is not None:
+        agent_info["needs_accept"] = added > 0
+    return {"goal": goal, "planner": "goal" if added and planner == "rules" else planner, "steps": steps,
+            "notes": notes if planner in ("rules", "memory") else [],
+            "risk": autonomy.annotate(steps), "agent": agent_info, **prerun_scan(db, tenant_id, user, steps)}
 
 
 def prerun_scan(db: Session, tenant_id: int, user: User, steps: list[dict], flow_ids: list[int] | None = None) -> dict:
@@ -450,6 +561,8 @@ def annotate(db: Session, tenant_id: int, steps: list[dict], context: dict | Non
     step that will supply it (or that the user has to)."""
     from app.intent_engine.intent_registry import requirements
 
+    if catalog is not None:
+        _drop_bad_refs(steps, catalog)
     supplied: dict[str, int] = {}
     if context and context.get("entity_type") and context.get("entity_id"):
         supplied[f"{context['entity_type']}_id"] = 0
@@ -472,11 +585,16 @@ def annotate(db: Session, tenant_id: int, steps: list[dict], context: dict | Non
             "n": n, "text": step.get("text") or "", "intent_type": code, "label": label or (entry or {}).get("label") or "Not understood",
             "icon": (entry or {}).get("icon") or "❔", "entities": entities, "why": step.get("why") or "",
             "required": required, "needs": needs, "fields": [f["key"] for f in (entry or {}).get("fields", [])],
+            # added by the goal planner (not in the request) - shown as such, and the plan waits for the user's OK
+            **({"added": True} if step.get("added") else {}), **({"found": step["found"]} if step.get("found") else {}),
         })
         for produced in _produces(entry):
             supplied[produced] = n  # the latest step that makes it - as when the steps run
         if _product_of(entities) or code in ("INT-04", "INT-37"):
             supplied["offering_name"] = n  # the product chosen here carries on to configure / quote
+    from app.orchestration import autonomy
+
+    autonomy.annotate(out)  # each step: may it run alone (risk "auto"), or does it wait for a click ("confirm")
     return out
 
 
@@ -735,6 +853,13 @@ def run(db: Session, tenant_id: int, user: User, access, steps: list[dict], mode
                     stopped = {"step": n, "kind": kind, "missing_fields": missing, "message": f"Step {n} needs {ask[1]} before I can go on."}
                 reasons = " ".join([response.rationale or "", *(response.missing_fields or [])])
                 fixes = _repairs(reasons, set(intent_registry_codes(db, tenant_id, user)), n, site_address) if not ask else []
+                if not fixes and not ask:  # re-plan: what would let this step go ahead, from where the records stand now
+                    from app.orchestration import goal_planner
+
+                    try:
+                        fixes = goal_planner.repairs(db, tenant_id, user, {**step, "entities": entities}, memory, n, reasons)
+                    except Exception:  # noqa: BLE001 - no fix offered; the step's own message stands
+                        fixes = []
                 if fixes:
                     stopped.update(kind="blocked", missing_fields=[], repairs=fixes, message=f"Step {n} - {fixes[0]['message']}")
                     report[-1]["missing_fields"] = []
@@ -767,7 +892,11 @@ def run(db: Session, tenant_id: int, user: User, access, steps: list[dict], mode
         try:  # remember the chain that worked, for an exact repeat of this request
             from app.orchestration import chain_memory
 
-            chain_memory.remember(db, tenant_id, getattr(user, "id", None), goal, steps[:MAX_STEPS])
+            from app.orchestration import goal_planner
+
+            customer = goal_planner.customer_of(db, tenant_id, goal)
+            chain_memory.remember(db, tenant_id, getattr(user, "id", None), goal, steps[:MAX_STEPS],
+                                  goal_shape=chain_memory.shape(goal, customer) if customer else None)
         except Exception:  # noqa: BLE001 - memory is a convenience; the run itself is already committed
             db.rollback()
     else:

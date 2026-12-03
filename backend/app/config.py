@@ -13,6 +13,17 @@ class Settings(BaseSettings):
     integration_allow_private_cidrs: str = ""
     integration_log_days: int = 30  # how long messages are kept; the dead-letter queue three times this. 0: for ever
 
+    # Where this server sits in the release path (app/governance.py): "development" (a PC; behaves like staging),
+    # "staging" (customizations are made and tested here, then promoted) or "production" (customizations arrive only by
+    # promotion from staging - nobody makes them here directly). The deploy writes it into backend/.env.
+    brt_environment: str = "development"
+    # Promotion (app/orchestration/promotion.py). On staging: production's address (https://brt360-tech.com) and the
+    # shared token; on production: the same token, which the receiving endpoint checks. Blank token: promotion is off.
+    promotion_target_url: str = ""
+    promotion_token: str = ""
+    # Where admins on production are sent to make a change (shown in the refusal); blank: "your staging system".
+    staging_url: str = ""
+
     database_url: str = "sqlite:///./brt360.db"
     openai_api_key: str | None = None
     openai_model: str = "gpt-4o-mini"
@@ -102,6 +113,23 @@ class Settings(BaseSettings):
     smtp_user: str = ""
     smtp_password: str = ""
     smtp_from: str = "BRT 360 <no-reply@localhost>"
+    # Customer messages by SMS / WhatsApp (app/crm_core/notification_channels.py): "off" records what would
+    # have been sent; "twilio" sends through Twilio; "meta" (WhatsApp only) through the WhatsApp Cloud API;
+    # "webhook" POSTs {channel, to, subject, body} as JSON to NOTIFY_WEBHOOK_URL (an SMS gateway, a CPaaS, the
+    # Integration Hub) with NOTIFY_WEBHOOK_TOKEN as a Bearer token.
+    notify_sms: str = "off"
+    notify_whatsapp: str = "off"
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_sms_from: str = ""  # +E.164 number or messaging service sid (MG...)
+    twilio_whatsapp_from: str = ""  # +E.164 number enabled for WhatsApp
+    meta_whatsapp_token: str = ""
+    meta_whatsapp_phone_id: str = ""
+    meta_whatsapp_template: str = ""  # an approved template with one body parameter - needed outside the 24-hour window
+    notify_webhook_url: str = ""
+    notify_webhook_token: str = ""
+    # where customers check their service (the customer portal) - put into messages when set
+    customer_portal_url: str = ""
 
     # Sign-in lockout (app/crm_core/login_security.py): this many wrong
     # passwords or codes in a row lock the account for this many minutes.

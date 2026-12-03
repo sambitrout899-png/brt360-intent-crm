@@ -72,7 +72,7 @@ def build_int14_steps(db: Session, tenant_id: int, execution_id: int, entities: 
             .count()
         )
         if remaining == 0:
-            account = order_adapter.get_or_create_billing_account(db, tenant_id, order.party_id)
+            account = order_adapter.billing_account_of(db, order)
             order_adapter.set_billing_account_status(db, account.id, "active", rate_plan=state["offering"].name)
             order_adapter.set_order_status(db, order.id, OrderStatus.active)
             event_bus.publish(db, execution_id, "order.activated", {"order_id": order.id, "all_sites_provisioned": True})

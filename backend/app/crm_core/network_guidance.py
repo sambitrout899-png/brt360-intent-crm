@@ -171,9 +171,36 @@ def _baseline(entries: list[dict[str, Any]], inventory: dict[str, Any]) -> dict[
             if _key(k) not in known:
                 attrs.append({"name": k, "value": str(v), "default": "", "source": "saved", "resource_type": None, "options": [],
                               "required": False, "modelled": False, "saved": True, "reason": "Saved at an earlier visit"})
+        # fibre: the engineer always records the ONT's serial (scanned on site) and the optical power it receives
+        if _FIBRE.search(f"{_medium(e) or ''} {e['product']}"):
+            have = {_key(a["name"]) for a in attrs}
+            for name, reason in (("ONT serial", "Scanned from the ONT's label on site - it becomes the customer's asset"),
+                                 ("Optical power (dBm)", f"Received power at the ONT - healthy between {OPTICAL_DBM[0]} and {OPTICAL_DBM[1]} dBm")):
+                if _key(name) not in have:
+                    current = next((v for k, v in e["technical"].items() if _key(k) == _key(name)), None)
+                    attrs.append({"name": name, "value": "" if current is None else str(current), "default": "", "source": "engineer",
+                                  "resource_type": None, "options": [], "required": False, "modelled": False, "saved": current is not None,
+                                  "reason": reason})
         products.append({"order_item_id": e["item"].id, "product": e["product"], "access_medium": _medium(e), "attributes": attrs})
     return {"location": inventory["serving_location"], "address": inventory["address"], "products": products, "summary": "",
             "notes": []}
+
+
+_FIBRE = re.compile(r"\b(fib(?:er|re)|ftth|fttx|gpon|xgs-?pon|pon|ont)\b", re.I)
+OPTICAL_DBM = (-27.0, -8.0)  # GPON class B+ receive window at the ONT
+
+
+def optical_note(values: dict[str, Any]) -> str | None:
+    """A reading outside the healthy window - said on save, so the engineer re-checks the drop before leaving."""
+    raw = next((v for k, v in values.items() if _key(k) == _key("Optical power (dBm)")), None)
+    try:
+        dbm = float(str(raw).replace("dBm", "").strip()) if raw not in (None, "") else None
+    except ValueError:
+        return f"Optical power '{raw}' isn't a number in dBm"
+    if dbm is None or OPTICAL_DBM[0] <= dbm <= OPTICAL_DBM[1]:
+        return None
+    return (f"Optical power {dbm:g} dBm is {'too low' if dbm < OPTICAL_DBM[0] else 'too high'} (healthy {OPTICAL_DBM[0]:g} to {OPTICAL_DBM[1]:g} dBm) - "
+            "check the drop, the connectors and the splitter port before closing the job")
 
 
 def _real_values(inventory: dict[str, Any]) -> tuple[dict[str, list[str]], set[str]]:
@@ -235,12 +262,15 @@ def save(db: Session, tenant_id: int, work_order_id: int, products: list[dict[st
     entries = {e["item"].id: e for e in _items(db, tenant_id, order)}
     overridden: list[str] = []
     saved: list[str] = []
+    warnings: list[str] = []
     network: dict[int, set[str]] = {}  # per order item, the network attribute names (for the job sheet)
     for p in products:
         entry = entries.get(int(p.get("order_item_id") or 0))
         if entry is None:
             raise ValueError(f"Order {order.id} has no item {p.get('order_item_id')}")
         values = {str(k).strip(): str(v).strip() for k, v in (p.get("values") or {}).items() if str(k).strip()}
+        if note := optical_note(values):
+            warnings.append(f"{entry['product']}: {note}")
         modelled = {_key(a["name"]) for a in entry["modelled"]}
         # modelled attributes are checked against the product's design (values, ranges); the extra network
         # attributes the AI proposed from the inventory set-up are kept as given
@@ -279,7 +309,8 @@ def save(db: Session, tenant_id: int, work_order_id: int, products: list[dict[st
         sheet += [f"  {o}" for o in overridden]
     wo.technical_parameters = "\n".join(sheet)
     db.flush()
-    return {"saved": saved, "overridden": overridden, "missing": missing(db, tenant_id, order), "job_sheet": wo.technical_parameters}
+    return {"saved": saved, "overridden": overridden, "missing": missing(db, tenant_id, order), "job_sheet": wo.technical_parameters,
+            "warnings": warnings}
 
 
 def missing(db: Session, tenant_id: int, order) -> list[str]:

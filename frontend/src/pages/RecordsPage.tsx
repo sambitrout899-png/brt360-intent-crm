@@ -16,6 +16,7 @@ import {
 } from "../api/customRecords";
 import type { CustomRecord, RecordForm, RecordFormField, RecordType, RelatedSection } from "../api/customRecords";
 import { useWorkspace } from "../workspace";
+import { Drawer } from "../components/ui/Overlay";
 
 /** The records of the tenant's own record types (Admin -> Record Types). Each record shows the page its
  *  administrator designed (Page Designer), moves through its state model, can be assigned, and lists what it
@@ -319,11 +320,6 @@ function RecordDrawer({
     void reload();
   }, [reload]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   async function act(action: () => Promise<unknown>, done?: string) {
     setBusy(true);
@@ -378,31 +374,67 @@ function RecordDrawer({
   const loading = !form && !error;
   const editable = canWrite && (record ? record.editable : true);
   return (
-    <>
-      <div className="fixed inset-0 z-40 bg-black/50" onClick={onClose} aria-hidden="true" />
-      <aside role="dialog" aria-label={record ? `${type.label} ${record.number}` : `New ${type.label}`} className="fixed inset-y-0 right-0 z-50 flex w-full max-w-2xl flex-col border-l border-slate-800 bg-[var(--app-panel)] shadow-2xl">
-        <header className="space-y-3 border-b border-slate-800 px-5 py-4">
-          <div className="flex items-start gap-3">
-            <div className="min-w-0 flex-1">
-              <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                {type.icon} {type.label} {record && <span className="font-mono text-sky-300">{record.number}</span>}
-              </p>
-              <h2 className="truncate text-lg font-semibold text-slate-100">{record ? record.name : `New ${type.label}`}</h2>
-              {record && (
-                <p className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-400">
-                  <StateBadge type={type} state={record.state} label={record.state_label} />
-                  <span>Owner: {record.owner ?? "not assigned"}</span>
-                  {record.parent && (
-                    <button className="text-sky-400 hover:text-sky-300" onClick={() => record.parent?.custom_key && onOpenOther({ key: record.parent.custom_key, id: record.parent.id })}>
-                      ↑ {record.parent.title}
-                    </button>
-                  )}
-                </p>
+    <Drawer
+      onClose={onClose}
+      width="max-w-2xl"
+      flush
+      icon={type.icon}
+      title={record ? record.name : `New ${type.label}`}
+      subtitle={
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="font-semibold uppercase tracking-wide text-slate-500">
+            {type.label} {record && <span className="font-mono text-sky-300">{record.number}</span>}
+          </span>
+          {record && (
+            <>
+              <StateBadge type={type} state={record.state} label={record.state_label} />
+              <span>Owner: {record.owner ?? "not assigned"}</span>
+              {record.parent && (
+                <button className="text-sky-400 hover:text-sky-300" onClick={() => record.parent?.custom_key && onOpenOther({ key: record.parent.custom_key, id: record.parent.id })}>
+                  ↑ {record.parent.title}
+                </button>
               )}
-            </div>
-            <button onClick={onClose} aria-label="Close" className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-800 hover:text-slate-200">✕</button>
-          </div>
-          {record && canWrite && (
+            </>
+          )}
+        </span>
+      }
+      footer={canWrite && form ? (
+        <>
+          {recordId !== null && !confirmDelete && (
+            <button onClick={() => setConfirmDelete(true)} disabled={busy} className={`${BTN} hover:border-red-500 hover:text-red-400`}>Delete</button>
+          )}
+          {confirmDelete && record && (
+            <span className="flex items-center gap-2 text-sm text-red-300">
+              Delete for good?
+              <button onClick={async () => {
+                setBusy(true);
+                try {
+                  await deleteCustomRecord(type.key, record.id);
+                  onDeleted();
+                } catch (e) {
+                  setError(problem(e, "Could not delete."));
+                  setConfirmDelete(false);
+                } finally {
+                  setBusy(false);
+                }
+              }} disabled={busy} className="rounded-lg bg-red-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-red-500">Delete</button>
+              <button onClick={() => setConfirmDelete(false)} className={BTN}>Keep</button>
+            </span>
+          )}
+          <span className="flex-1" />
+          <button onClick={onClose} className={BTN}>Close</button>
+          {tab === "details" && editable && (
+            <button onClick={save} disabled={busy || !String(values.name ?? "").trim()} className={BTN_PRIMARY}>
+              {busy ? "Saving…" : recordId === null ? `Create ${type.label}` : "Save"}
+            </button>
+          )}
+        </>
+      ) : undefined}
+    >
+      {/* state moves, assignment and the tabs stay pinned above the scrolling body */}
+      {record && (
+        <div className="sticky top-0 z-10 space-y-3 border-b border-slate-800 bg-[var(--app-panel)] px-5 py-3">
+          {canWrite && (
             <div className="flex flex-wrap items-center gap-1.5">
               {(record.transitions ?? []).map((m) => (
                 <button key={`${m.action}-${m.to_state}`} disabled={busy || !!m.passed} title={m.passed ?? `Move to ${m.to_label}`}
@@ -413,113 +445,78 @@ function RecordDrawer({
               <button onClick={() => setAssigning((a) => !a)} className={SMALL}>👥 Assign</button>
             </div>
           )}
-          {assigning && record && (
+          {assigning && (
             <AssignForm onCancel={() => setAssigning(false)} busy={busy}
               onAssign={(body) => act(async () => { await assignCustomRecord(type.key, record.id, body); setAssigning(false); }, "Assigned.")} />
           )}
-          {record && (
-            <div className="flex gap-1 text-sm" role="tablist">
-              {(["details", "related", "history"] as Tab[]).map((t) => (
-                <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}
-                  className={`rounded-md px-3 py-1 ${tab === t ? "bg-slate-800 text-slate-100" : "text-slate-400 hover:text-slate-200"}`}>
-                  {t === "details" ? "Details" : t === "related" ? `Related${record.related ? ` · ${record.related.reduce((n, s) => n + s.items.length, 0)}` : ""}` : "History"}
-                </button>
-              ))}
-            </div>
-          )}
-        </header>
-
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
-          {loading && <p className="text-sm text-slate-500">Loading…</p>}
-          {form && tab === "details" && (
-            <>
-              {record && !record.editable && (
-                <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
-                  {record.state_label} - this {type.label.toLowerCase()} can no longer be changed. Move it to another state to edit it.
-                </p>
-              )}
-              {form.sections.map((s) => (
-                <fieldset key={s.title} className="space-y-3">
-                  <legend className="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-500">{s.title}</legend>
-                  <div className={`grid gap-3 ${s.columns === 2 ? "sm:grid-cols-2" : ""}`}>
-                    {s.fields.map((f) => (
-                      <div key={f.key} className={f.span === "full" || f.kind === "text" ? "sm:col-span-2" : ""}>
-                        <FormField field={f} type={type} value={values[f.key]} title={titles[f.key]} disabled={!editable || busy} isNew={record === null}
-                          onChange={(v, title) => {
-                            setValues((cur) => ({ ...cur, [f.key]: v }));
-                            if (title !== undefined) setTitles((cur) => ({ ...cur, [f.key]: title }));
-                          }}
-                          onRun={runButton} />
-                      </div>
-                    ))}
-                  </div>
-                </fieldset>
-              ))}
-            </>
-          )}
-          {record && tab === "related" && (
-            <RelatedPanel sections={record.related ?? []} types={types} canWrite={canWrite} busy={busy}
-              onOpen={onOpenOther}
-              onNewChild={(section) => {
-                const child = types.find((t) => t.entity_type === section.entity_type);
-                if (child) onOpenOther({ key: child.key, id: "new", parent: { id: record.id, title: `${record.number} · ${record.name}` } });
-              }}
-              onLink={(section, related, unlink) => act(() => linkCustomRecord(type.key, record.id, { relationship: section.relationship ?? "", related, unlink }),
-                unlink ? "Unlinked." : "Linked.")} />
-          )}
-          {record && tab === "history" && (
-            <div className="space-y-2 text-sm">
-              {(record.history ?? []).map((h, i) => (
-                <div key={i} className="flex items-center gap-2 rounded-lg border border-slate-800 px-3 py-2">
-                  <span className="text-slate-500">{when(h.at)}</span>
-                  {h.from_state ? <StateBadge type={type} state={h.from_state} /> : <span className="text-xs text-slate-500">created</span>}
-                  <span className="text-slate-500">→</span>
-                  <StateBadge type={type} state={h.to_state} />
-                  <span className="ml-auto text-xs text-slate-500">{h.source.replace("intent:", "").replace("flow:", "flow #")}</span>
-                </div>
-              ))}
-              <p className="text-xs text-slate-500">Created {when(record.created_at)}{record.created_by ? ` by ${record.created_by}` : ""} · updated {when(record.updated_at)} · every change is in the Audit Log.</p>
-              {record.brt_id && <p className="font-mono text-xs text-slate-500">BRT_ID {record.brt_id}</p>}
-            </div>
-          )}
-          {note && <p className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-300">{note}</p>}
-          {error && <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-300">{error}</p>}
-        </div>
-
-        {canWrite && form && (
-          <footer className="flex items-center gap-2 border-t border-slate-800 px-5 py-3">
-            {recordId !== null && !confirmDelete && (
-              <button onClick={() => setConfirmDelete(true)} disabled={busy} className={`${BTN} hover:border-red-500 hover:text-red-400`}>Delete</button>
-            )}
-            {confirmDelete && record && (
-              <span className="flex items-center gap-2 text-sm text-red-300">
-                Delete for good?
-                <button onClick={async () => {
-                  setBusy(true);
-                  try {
-                    await deleteCustomRecord(type.key, record.id);
-                    onDeleted();
-                  } catch (e) {
-                    setError(problem(e, "Could not delete."));
-                    setConfirmDelete(false);
-                  } finally {
-                    setBusy(false);
-                  }
-                }} disabled={busy} className="rounded-lg bg-red-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-red-500">Delete</button>
-                <button onClick={() => setConfirmDelete(false)} className={BTN}>Keep</button>
-              </span>
-            )}
-            <span className="flex-1" />
-            <button onClick={onClose} className={BTN}>Close</button>
-            {tab === "details" && editable && (
-              <button onClick={save} disabled={busy || !String(values.name ?? "").trim()} className={BTN_PRIMARY}>
-                {busy ? "Saving…" : recordId === null ? `Create ${type.label}` : "Save"}
+          <div className="flex gap-1 text-sm" role="tablist">
+            {(["details", "related", "history"] as Tab[]).map((t) => (
+              <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}
+                className={`rounded-md px-3 py-1 ${tab === t ? "bg-slate-800 text-slate-100" : "text-slate-400 hover:text-slate-200"}`}>
+                {t === "details" ? "Details" : t === "related" ? `Related${record.related ? ` · ${record.related.reduce((n, s) => n + s.items.length, 0)}` : ""}` : "History"}
               </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="space-y-4 px-5 py-4">
+        {loading && <p className="text-sm text-slate-500">Loading…</p>}
+        {form && tab === "details" && (
+          <>
+            {record && !record.editable && (
+              <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                {record.state_label} - this {type.label.toLowerCase()} can no longer be changed. Move it to another state to edit it.
+              </p>
             )}
-          </footer>
+            {form.sections.map((s) => (
+              <fieldset key={s.title} className="space-y-3">
+                <legend className="mb-1 text-xs font-semibold uppercase tracking-wide text-slate-500">{s.title}</legend>
+                <div className={`grid gap-3 ${s.columns === 2 ? "sm:grid-cols-2" : ""}`}>
+                  {s.fields.map((f) => (
+                    <div key={f.key} className={f.span === "full" || f.kind === "text" ? "sm:col-span-2" : ""}>
+                      <FormField field={f} type={type} value={values[f.key]} title={titles[f.key]} disabled={!editable || busy} isNew={record === null}
+                        onChange={(v, title) => {
+                          setValues((cur) => ({ ...cur, [f.key]: v }));
+                          if (title !== undefined) setTitles((cur) => ({ ...cur, [f.key]: title }));
+                        }}
+                        onRun={runButton} />
+                    </div>
+                  ))}
+                </div>
+              </fieldset>
+            ))}
+          </>
         )}
-      </aside>
-    </>
+        {record && tab === "related" && (
+          <RelatedPanel sections={record.related ?? []} types={types} canWrite={canWrite} busy={busy}
+            onOpen={onOpenOther}
+            onNewChild={(section) => {
+              const child = types.find((t) => t.entity_type === section.entity_type);
+              if (child) onOpenOther({ key: child.key, id: "new", parent: { id: record.id, title: `${record.number} · ${record.name}` } });
+            }}
+            onLink={(section, related, unlink) => act(() => linkCustomRecord(type.key, record.id, { relationship: section.relationship ?? "", related, unlink }),
+              unlink ? "Unlinked." : "Linked.")} />
+        )}
+        {record && tab === "history" && (
+          <div className="space-y-2 text-sm">
+            {(record.history ?? []).map((h, i) => (
+              <div key={i} className="flex items-center gap-2 rounded-lg border border-slate-800 px-3 py-2">
+                <span className="text-slate-500">{when(h.at)}</span>
+                {h.from_state ? <StateBadge type={type} state={h.from_state} /> : <span className="text-xs text-slate-500">created</span>}
+                <span className="text-slate-500">→</span>
+                <StateBadge type={type} state={h.to_state} />
+                <span className="ml-auto text-xs text-slate-500">{h.source.replace("intent:", "").replace("flow:", "flow #")}</span>
+              </div>
+            ))}
+            <p className="text-xs text-slate-500">Created {when(record.created_at)}{record.created_by ? ` by ${record.created_by}` : ""} · updated {when(record.updated_at)} · every change is in the Audit Log.</p>
+            {record.brt_id && <p className="font-mono text-xs text-slate-500">BRT_ID {record.brt_id}</p>}
+          </div>
+        )}
+        {note && <p className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-300">{note}</p>}
+        {error && <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-300">{error}</p>}
+      </div>
+    </Drawer>
   );
 }
 

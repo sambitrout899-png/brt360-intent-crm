@@ -48,7 +48,7 @@ SPECS: dict[str, tuple[str, str, str, str, str | None, list[str], list[str]]] = 
                 "and what it will be once its open orders are fulfilled.", "orders", "🕘", None, ["asset_id", "as_of"],
                 ["History of asset 4", "What did asset 4 look like on 2026-01-31"]),
     "INT-114": ("Quote an asset change", "Price a change of an installed service as a quote first - its delta lines, the new monthly "
-                "price and any penalty, valid for 30 days.", "orders", "🧾", "order", ["asset_id", "order_id", *_CHANGE_FIELDS],
+                "price and any penalty, valid for 30 days.", "orders", "🧾", "order", ["asset_id", *_CHANGE_FIELDS],
                 ["Quote an upgrade of asset 4 to 500 Mbps", "Quote relocating asset 4 to 5 MG Road, Bengaluru"]),
     "INT-115": ("Order a change quote", "Turn a quoted asset change into its change order - while the quote is valid and the service "
                 "hasn't changed since.", "orders", "🛒", "order", ["quote_number"], ["Order change quote AQ-3"]),
@@ -56,7 +56,7 @@ SPECS: dict[str, tuple[str, str, str, str, str | None, list[str], list[str]]] = 
 LABELS: dict[str, str] = {code: spec[0] for code, spec in SPECS.items()}
 LIB: dict[str, dict[str, Any]] = {
     "due_date": {"label": "Due date", "placeholder": "YYYY-MM-DD - blank = as soon as possible",
-                 "help": "A future-dated change; a later one queues behind a change still open on the service"},
+                 "help": "A future-dated change - one change at a time on a service: it can't start while another is still open"},
     "asset_ids": {"label": "Installed asset numbers", "placeholder": "e.g. 4, 5, 9",
                   "help": "Or leave blank and pick the customer - every live service of theirs (of the product below) changes"},
     "current_offering": {"label": "Only services of product", "help": "With a customer: change only their live services of this product"},
@@ -67,13 +67,12 @@ OVERRIDES: dict[tuple[str, str], dict[str, Any]] = {
     ("INT-111", "order_id"): {"label": "Change order number", "help": "Or the asset - its change still to be fulfilled is revised"},
     ("INT-111", "asset_operation"): {"help": "Blank keeps the change's operation", "default": None},
     ("INT-113", "as_of"): {"label": "As of", "placeholder": "YYYY-MM-DD - blank = now"},
-    ("INT-114", "order_id"): {"label": "Order that installed it", "help": "Instead of the asset number"},
     ("INT-112", "offering_name"): {"label": "New product", "help": "Product change: the product the services change to"},
 }
 REQUIRED: dict[str, list[str]] = {"INT-110": [], "INT-111": [], "INT-112": ["asset_operation"], "INT-113": ["asset_id"],
-                                  "INT-114": ["asset_operation"], "INT-115": ["quote_number"]}
+                                  "INT-114": ["asset_id", "asset_operation"], "INT-115": ["quote_number"]}
 EITHER: dict[str, list[tuple[str, ...]]] = {"INT-110": [("order_id", "asset_id")], "INT-111": [("order_id", "asset_id")],
-                                            "INT-112": [("asset_ids", "party_id")], "INT-114": [("asset_id", "order_id")]}
+                                            "INT-112": [("asset_ids", "party_id")]}
 
 
 def missing(code: str, entities: dict[str, Any]) -> list[str]:

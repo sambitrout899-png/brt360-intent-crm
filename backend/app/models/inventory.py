@@ -50,7 +50,8 @@ TRANSITIONS: dict[str, tuple[str, ...]] = {
     "maintenance": ("available", "in_use", "retired"),
     "retired": (),
 }
-OPER_STATUSES = ("up", "down", "degraded", "unknown")
+# suspended: the customer's service (and what it uses) is barred on purpose - not a fault, nothing is released
+OPER_STATUSES = ("up", "down", "degraded", "unknown", "suspended")
 # relationship type -> (forward wording, reverse wording)
 RELATIONSHIPS: dict[str, tuple[str, str]] = {
     "connects_to": ("connects to", "is connected from"),

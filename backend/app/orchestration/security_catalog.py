@@ -400,8 +400,12 @@ PUBLIC_BY_DESIGN = {
     "/api/assessments/{token}/qr": "QR code of the assessment link (capability token)",
     "/api/p/": "Participant self-service links for training - unguessable capability tokens or codes",
     "/api/health": "Liveness check (no data)",
+    "/api/portal/": "Customer portal - its own sign-ins and session tokens (staff APIs refuse them); consumer sign-up and sign-in rate "
+                    "limited with lockout; every other call needs a portal session and reads only that customer's own records",
     "/api/gateway/oauth/token": "OAuth2 token endpoint for integration clients - exchanges a client's key for a short-lived token, rate limited",
     "/api/gateway/callback/": "An external system's reply to an async request - needs the single-use random token it was sent, stored only as a hash",
+    "/api/promotion/receive": "Staging's promote-to-production call - answers only on production, only to the platform's shared PROMOTION_TOKEN "
+                              "(compared in constant time); 404 everywhere else",
 }
 
 

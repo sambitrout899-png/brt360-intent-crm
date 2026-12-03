@@ -11,19 +11,18 @@ import {
   listApprovalRules,
   listCatalog,
   listPriceLists,
-  listProcessRoles,
   listQuoteDocumentTemplates,
   previewQuoteDocumentTemplate,
   saveQuoteDocumentTemplate,
   setApprovalRuleActive,
-  setProcessRole,
   updateApprovalRule,
   updatePriceList,
 } from "../api/client";
 import type {
-  ApprovalLogEntry, ApprovalRule, Broadcast, ApprovalRuleInput, ApprovalRuleOptions, Offering, PriceList, ProcessRole, QuoteDocumentTemplate,
+  ApprovalLogEntry, ApprovalRule, Broadcast, ApprovalRuleInput, ApprovalRuleOptions, Offering, PriceList, QuoteDocumentTemplate,
 } from "../api/types";
 import { WaitingNow, WhoDecides } from "../components/approvals/ApprovalPolicyPanel";
+import ApprovalCheckup from "../components/approvals/ApprovalCheckup";
 
 const INPUT ="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200";
 const SMALL_BTN = "rounded-md border border-slate-700 px-2.5 py-1 text-xs font-bold text-slate-300";
@@ -208,6 +207,7 @@ export function ApprovalsSection() {
         decides</b>. Every decision is kept in the approval log below.
       </p>
 
+      <ApprovalCheckup positions={options?.positions ?? []} onApplied={reload} />
       <WhoDecides positions={options?.positions ?? []} onSaved={reload} />
       <WaitingNow positions={options?.positions ?? []} refresh={refresh} />
 
@@ -893,56 +893,3 @@ export function QuoteDocumentsSection() {
   );
 }
 
-// ---------------------------------------------------------------- process roles
-
-const ROLE_HELP: Record<string, string> = {
-  account_manager: "Owns prospects, leads, opportunities and quotes; gets the opportunity back after Presales.",
-  presales: "Receives configured opportunities for the feasibility check.",
-  sales_ops: "Receives quotes with the customer's PO and runs Match all - a full match creates the order and its agreement.",
-  cpmo: "Receives new orders for approval before they go to fulfilment.",
-  bsd: "The installation team that closes WFM1 once an order is approved.",
-};
-
-export function ProcessRolesSection() {
-  const [roles, setRoles] = useState<ProcessRole[]>([]);
-  const [options, setOptions] = useState<ApprovalRuleOptions | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    listProcessRoles().then(setRoles).catch(() => setRoles([]));
-    approvalRuleOptions().then(setOptions).catch(() => setOptions(null));
-  }, []);
-
-  function change(roleKey: string, positionId: number | null) {
-    setError(null);
-    setProcessRole(roleKey, positionId).then(setRoles).catch((e) => setError(errorText(e, "Could not save.")));
-  }
-
-  return (
-    <div className="space-y-6">
-      <p className="text-sm text-slate-400">
-        Who does each step of the B2B Sales-to-Order process. When a step hands a record over - to Presales, to Sales Ops, to CPMO, to the
-        installation team - it goes to the position below. Your own assignment rules and flows still run on top.
-      </p>
-      <div className="divide-y divide-slate-800 rounded-xl border border-slate-700 bg-slate-900/60">
-        {roles.map((r) => (
-          <div key={r.role_key} className="flex flex-wrap items-center gap-3 px-4 py-3">
-            <div className="min-w-[220px] flex-1">
-              <div className="text-sm font-semibold text-slate-200">{r.label}</div>
-              <div className="text-xs text-slate-500">{ROLE_HELP[r.role_key]}</div>
-            </div>
-            <select
-              value={r.position_id ?? 0}
-              onChange={(e) => change(r.role_key, Number(e.target.value) || null)}
-              className="w-64 rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200"
-            >
-              <option value={0}>Nobody (no hand-over)</option>
-              {(options?.positions ?? []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-            </select>
-          </div>
-        ))}
-      </div>
-      {error && <p className="text-xs text-red-400">{error}</p>}
-    </div>
-  );
-}

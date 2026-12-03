@@ -51,6 +51,8 @@ class AssetChange(Base):
     after_change_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     revision_of_change_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     values_json: Mapped[str | None] = mapped_column(Text, nullable=True)  # what was asked for - a revision starts from it
+    # a modify / product change that raises the monthly price is an upgrade, one that lowers it a downgrade ("" = neither)
+    direction: Mapped[str | None] = mapped_column(String(20), nullable=True)
     reason: Mapped[str | None] = mapped_column(String(300), nullable=True)
     completed_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
 
@@ -69,6 +71,26 @@ class AssetQuote(Base):
     preview_json: Mapped[str] = mapped_column(Text, default="{}")
     status: Mapped[str] = mapped_column(String(20), default="quoted")  # quoted | ordered | expired | cancelled
     valid_until: Mapped[dt.date] = mapped_column(Date)
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(default=utcnow)
+
+
+class QuoteChange(Base):
+    """A B2B change of an installed service that changes what the customer pays - taken through the full
+    quote process (a quote on its own opportunity: approval, proposal and revisions, the customer's answer or
+    PO) before its change order is made (crm_core/change_quote.py). One row per change, on the first quote;
+    later revisions of that quote find it through Quote.revision_of_quote_id."""
+    __tablename__ = "quote_changes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"))
+    quote_id: Mapped[int] = mapped_column(ForeignKey("quotes.id"), unique=True)
+    opportunity_id: Mapped[int] = mapped_column(ForeignKey("opportunities.id"), index=True)
+    asset_id: Mapped[int] = mapped_column(ForeignKey("assets.id"), index=True)
+    operation: Mapped[str] = mapped_column(String(30))
+    base_version: Mapped[int] = mapped_column(Integer)
+    values_json: Mapped[str] = mapped_column(Text, default="{}")  # what was asked for - replayed as the change order
+    assessment_json: Mapped[str] = mapped_column(Text, default="{}")  # why it is commercial: the price before / after
+    status: Mapped[str] = mapped_column(String(20), default="quoted")  # quoted | ordered | cancelled
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(default=utcnow)
 

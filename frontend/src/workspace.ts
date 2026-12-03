@@ -23,6 +23,8 @@ export interface Workspace {
   setCurrentRecord?: (record: { entityType: EntityType; entityId: number; title?: string } | null) => void;
   /** Admins: open the Configure 360 studio (optionally with a request for its agent). */
   openConfigure360?: (opts?: { instruction?: string; partyId?: number; tab?: "ai" | "layout" | "look" | "sources" }) => void;
+  /** Open Customer 360 on this customer (undefined without the Customer 360 page). */
+  openCustomer360?: (partyId: number) => void;
   /** Admins: open Admin > Product Modeller on a product. */
   openProductModeller?: (product?: string) => void;
 }

@@ -264,6 +264,61 @@ def test_rest_system_with_its_own_schema_is_mapped_onto_ours(client, monkeypatch
     assert _widgets(view)["sales.pipeline_by_stage"]["status"] == "ok"  # one broken system never breaks the page
 
 
+def test_unreachable_system_falls_back_to_brt360_billing(client, monkeypatch):
+    """A tenant billing in BRT 360 never sees a blank billing pane because an external
+    system (e.g. a placeholder address) can't be reached - the widget shows BRT 360 Billing, flagged."""
+    import datetime as dt
+
+    from app.models.comms import CmInvoice, CmPayment, CmUsage
+
+    party_id = _customer(client, "Fallback 360")
+    with client.TestSessionLocal() as db:
+        tenant_id = db.query(Tenant).filter(Tenant.slug == DEFAULT_TENANT_SLUG).one().id
+        db.add(CmInvoice(tenant_id=tenant_id, party_id=party_id, invoice_number="BL-1", period_start=dt.date(2026, 10, 1),
+                         period_end=dt.date(2026, 10, 31), issue_date=dt.date(2026, 11, 1), due_date=dt.date(2026, 11, 15), total=1180.0, status="open"))
+        db.add(CmPayment(tenant_id=tenant_id, party_id=party_id, payment_number="PY-1", amount=500.0, method="bank_transfer"))
+        db.add(CmUsage(tenant_id=tenant_id, party_id=party_id, event_type="data", at=dt.datetime(2026, 10, 5, 10), quantity=2048))
+        db.commit()
+
+    def unreachable(url, headers):
+        raise connectors.ConnectorError("Can't resolve host 'billing-system.example.com'")
+
+    monkeypatch.setattr(connectors, "http_get", unreachable)
+    monkeypatch.setattr(connectors, "check_url", lambda url: None)
+    created = client.post("/api/admin/c360/connectors", json={
+        "name": "Billing system", "domain": "billing", "kind": "rest", "base_url": "http://billing-system.example.com",
+        "endpoints": {"invoices": {"path": "/customers/{party_id}/invoices"}},
+    }).json()
+    lay = client.get("/api/c360/layout").json()["layout"]
+    for pane in lay["panes"]:
+        for w in pane["widgets"]:
+            if w.get("recipe") == "billing.revenue_trend":
+                w["source"] = created["key"]
+    assert client.put("/api/admin/c360/layout", json={"layout": lay}).status_code == 200
+
+    view = client.get(f"/api/c360/parties/{party_id}/view").json()
+    revenue = _widgets(view)["billing.revenue_trend"]
+    assert revenue["status"] == "ok" and revenue["source_label"] == "BRT 360 Billing", revenue
+    assert revenue["data"]["total"] == 1180.0
+    assert "could not be reached" in revenue["message"] and "billing-system.example.com" in revenue["message"]
+
+    # the system switched off: still BRT 360's own bills
+    client.put(f"/api/admin/c360/connectors/{created['id']}", json={
+        "name": "Billing system", "domain": "billing", "kind": "rest", "base_url": "http://billing-system.example.com", "is_active": False,
+        "endpoints": {"invoices": {"path": "/customers/{party_id}/invoices"}},
+    })
+    revenue = _widgets(client.get(f"/api/c360/parties/{party_id}/view").json())["billing.revenue_trend"]
+    assert revenue["status"] == "ok" and revenue["source_label"] == "BRT 360 Billing"
+
+    with client.TestSessionLocal() as db:
+        from app.c360 import data
+        from app.models.crm import Party
+
+        own = data.InternalData(db, tenant_id, None, db.get(Party, party_id))
+        assert own.rows("payments")[0]["amount"] == 500.0 and own.rows("payments")[0]["method"] == "bank transfer"
+        assert own.rows("usage") == [{"period": "2026-10-01", "data_gb": 2.0, "voice_min": 0.0, "sms": 0}]
+
+
 def test_mapping_from_a_pasted_sample(client):
     resp = client.post("/api/admin/c360/connectors/map", json={"dataset": "network_health", "sample": '{"nodes": [{"hostname": "PE-1", '
                        '"location": "Mumbai", "operState": "up", "cpu": 41, "rtt": 12, "uptime": 99.98}]}'}).json()

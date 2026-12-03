@@ -5,7 +5,10 @@
 /* collapsed: only the title row stays */
 [data-pk-collapsed] { height: auto !important; min-height: 0 !important; align-self: start !important; }
 [data-pk-collapsed] > :not([data-pk-head]) { display: none !important; }
-[data-pk-collapsed] > [data-pk-head] { border-bottom-color: transparent !important; margin-bottom: 0 !important; }
+[data-pk-collapsed] > [data-pk-head] { border-bottom-color: transparent !important; margin-bottom: 0 !important; cursor: pointer; }
+/* a collapsed section must never look empty: say so, and the title row expands it */
+[data-pk-collapsed] > [data-pk-head]::after { content: "▸ Collapsed - click to show"; flex: none; align-self: center; margin-left: auto; font-size: 11px; font-weight: 600; color: var(--c-accent); border: 1px solid color-mix(in srgb, var(--c-accent) 40%, var(--c-border)); border-radius: 999px; padding: 3px 10px; white-space: nowrap; }
+[data-pk-collapsed] > [data-pk-head]:not(:is(div, header, summary))::after, [data-pk-collapsed] > summary[data-pk-head]::after { display: inline-block; margin-left: 10px; }
 details[data-pk-collapsed] > summary { pointer-events: auto; }
 
 /* size */

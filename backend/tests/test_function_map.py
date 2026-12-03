@@ -50,7 +50,10 @@ def test_the_vanilla_map_has_every_function_point_and_the_standard_hand_offs(cli
     from app.intent_engine.intent_registry import BUILTIN
 
     van = client.get(f"{MAP}/vanilla").json()
-    assert {n["code"] for n in van["nodes"]} == set(BUILTIN) and van["vanilla"]
+    from app.licensing import MATERIAL_INTENTS, PERFORMANCE_INTENTS
+
+    # every function point of the modules the tenant has (Material Management, Performance & Incentives are licensed separately)
+    assert {n["code"] for n in van["nodes"]} == set(BUILTIN) - MATERIAL_INTENTS - PERFORMANCE_INTENTS and van["vanilla"]
     links = {(e["source"], e["target"]) for e in van["edges"]}
     assert {("INT-15", "INT-46"), ("INT-46", "INT-17"), ("INT-37", "INT-38"), ("INT-38", "INT-18"), ("INT-74", "INT-84")} <= links
     sto = next(p for p in van["processes"] if p["key"] == "b2b_sto")

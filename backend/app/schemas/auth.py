@@ -2,11 +2,23 @@ from __future__ import annotations
 
 import datetime as dt
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app import password_policy
+from app.crm_core import contact_format
 
-_EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+_EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"  # sign-in only: an existing account's address is never refused here
+
+
+def valid_email(value: str | None) -> str | None:
+    """A user's email address - trimmed, and refused when it isn't one (crm_core/contact_format.py)."""
+    if value is None:
+        return None
+    value = value.strip()
+    problem = contact_format.email_problem(value)
+    if problem:
+        raise ValueError(f"Email {problem}")
+    return value
 
 
 class LoginRequest(BaseModel):
@@ -84,15 +96,49 @@ class ChangePasswordRequest(BaseModel):
 
 
 class UserCreate(BaseModel):
-    email: str = Field(pattern=_EMAIL_PATTERN)
+    email: str = Field(max_length=254)
     password: str = Field(min_length=1)
     name: str = Field(min_length=1, max_length=200)
     role: str = Field(default="agent")
+
+    _email = field_validator("email")(valid_email)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        value = value.strip()
+        problem = contact_format.name_problem(value) if value else "is required"
+        if problem:
+            raise ValueError(f"Name {problem}")
+        return value
 
     @model_validator(mode="after")
     def _strong(self):
         password_policy.check(self.password, self.email, self.name)
         return self
+
+
+class UserUpdate(BaseModel):
+    """An admin's edit of a user - only the fields given change. is_active=True
+    reactivates a deactivated user; password sets a new one."""
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    email: str | None = Field(default=None, max_length=254)
+    role: str | None = None
+    is_active: bool | None = None
+    password: str | None = Field(default=None, min_length=1)
+
+    _email = field_validator("email")(valid_email)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        problem = contact_format.name_problem(value) if value else "is required"
+        if problem:
+            raise ValueError(f"Name {problem}")
+        return value
 
 
 class UserOut(BaseModel):

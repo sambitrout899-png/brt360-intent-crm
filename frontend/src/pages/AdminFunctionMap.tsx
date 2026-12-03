@@ -11,8 +11,25 @@ import {
   functionMapVanilla,
   functionMapVersion,
 } from "../api/client";
-import type { FunctionMap, MapChange, MapDraft, MapEdge, MapNode, MapPlan, MapSimulation, MapVersion, MapVersions } from "../api/functionMapTypes";
+import type {
+  FunctionMap,
+  MapChange,
+  MapDraft,
+  MapEdge,
+  MapLayouts,
+  MapNode,
+  MapPlan,
+  MapProcess,
+  MapProcessOverride,
+  MapSimulation,
+  MapVersion,
+  MapVersions,
+} from "../api/functionMapTypes";
+import { Modal } from "../components/ui/Overlay";
 import ConditionEditor from "./functionMap/ConditionEditor";
+import ProcessCanvas from "./functionMap/ProcessCanvas";
+import { LinkPanel, ProcessPanel } from "./functionMap/ProcessPanels";
+import { LOOSE, TOP, membership, processLinks, withLoose, type Spot } from "./functionMap/subprocess";
 import MiniMap from "./functionMap/MiniMap";
 import Navigator from "./functionMap/Navigator";
 import FunctionPointPicker from "./functionMap/FunctionPointPicker";
@@ -27,9 +44,11 @@ const STATUS: Record<MapVersion["status"], { label: string; cls: string }> = {
   active: { label: "Active", cls: "border-emerald-500/40 bg-emerald-500/10 text-emerald-200" },
   retired: { label: "Retired", cls: "border-slate-600 bg-slate-800/60 text-slate-400" },
 };
-type Selection = { node: string } | { edge: string } | null;
+type Selection = { node: string } | { edge: string } | { process: string } | { link: string } | null;
 type View = { x: number; y: number; k: number };
-type Snapshot = { nodes: MapNode[]; edges: MapEdge[] };
+type Snapshot = { nodes: MapNode[]; edges: MapEdge[]; procs: MapProcess[]; layouts: MapLayouts };
+/** the process map with its sub-process maps (Siebel-style), or every function point on one canvas */
+type Mode = "processes" | "full";
 type Aim = { codes: string[]; mode: "center" | "fit"; maxK?: number };
 
 const MIN_K = 0.2;
@@ -37,13 +56,51 @@ const MAX_K = 1.6;
 const clampK = (k: number) => Math.min(MAX_K, Math.max(MIN_K, k));
 const PREFS = "brt360.functionMap.prefs";
 
-function readPrefs(): { links: "all" | "focus"; collapsed: string[]; nav: boolean } {
+function readPrefs(): { links: "all" | "focus"; collapsed: string[]; nav: boolean; mode: Mode } {
   try {
     const p = JSON.parse(localStorage.getItem(PREFS) ?? "{}");
-    return { links: p.links === "focus" ? "focus" : "all", collapsed: Array.isArray(p.collapsed) ? p.collapsed : [], nav: p.nav !== false };
+    return {
+      links: p.links === "focus" ? "focus" : "all",
+      collapsed: Array.isArray(p.collapsed) ? p.collapsed : [],
+      nav: p.nav !== false,
+      mode: p.mode === "full" ? "full" : "processes",
+    };
   } catch {
-    return { links: "all", collapsed: [], nav: true };
+    return { links: "all", collapsed: [], nav: true, mode: "processes" };
   }
+}
+
+/** What a version stores about its sub-processes: every one of the tenant's
+ * own, and BRT's that it changed (steps or name). Steps of modules not on
+ * screen are kept as they were. */
+function overridesOf(procs: MapProcess[], base: MapProcess[], had: MapProcessOverride[]): MapProcessOverride[] {
+  const baseBy = Object.fromEntries(base.map((p) => [p.key, p]));
+  const hadBy = Object.fromEntries(had.map((o) => [o.key, o]));
+  const out = procs.flatMap((p): MapProcessOverride[] => {
+    const b = baseBy[p.key];
+    const h = hadBy[p.key];
+    const renamed = !!b && b.label !== p.label;
+    // a switch away from BRT's default (B2C sales path ...) is kept in the version
+    const setOptions = Object.entries(p.options ?? {}).some(([k, v]) => p.option_specs?.[k]?.default !== v) || !!h?.options;
+    // who receives the hand-overs: kept once the version (or this draft) sets them
+    const setHandoffs = !!h?.handoffs || !!p.handoffs_set;
+    const changed = !b || renamed || b.steps.join() !== p.steps.join() || setOptions || setHandoffs;
+    if (!p.tenant && !h && !changed) return [];
+    const shown = new Set(b?.steps ?? []);
+    const hidden = (h?.steps ?? []).filter((c) => !shown.has(c) && !p.steps.includes(c));
+    const handoffs = setHandoffs ? Object.fromEntries(Object.entries(p.handoffs ?? {}).filter(([, v]) => !!v)) : {};
+    return [
+      {
+        key: p.key,
+        steps: [...p.steps, ...hidden],
+        ...(p.tenant || h?.label || renamed ? { label: p.label } : {}),
+        ...(setOptions ? { options: p.options } : {}),
+        ...(Object.keys(handoffs).length ? { handoffs } : {}),
+      },
+    ];
+  });
+  // a sub-process with none of its steps in the selected modules isn't on screen - kept as it was
+  return [...out, ...had.filter((o) => !baseBy[o.key])];
 }
 
 const isTyping = (t: EventTarget | null) => t instanceof HTMLElement && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName));
@@ -57,12 +114,14 @@ function ago(iso?: string | null): string {
   return `${Math.round(minutes / 1440)} d ago`;
 }
 
-function toDraft(nodes: MapNode[], edges: MapEdge[]): MapDraft {
+function toDraft(nodes: MapNode[], edges: MapEdge[], processes?: MapProcessOverride[], layouts?: MapLayouts): MapDraft {
   return {
     nodes: nodes.map(({ code, label, lane, active, x, dy }) => ({ code, label, lane, active, x, dy })),
     edges: edges
       .filter((e) => e.kind === "next" || e.active)
       .map(({ source, target, kind, why, when }) => ({ source, target, kind, why: why ?? "", ...(when ? { when } : {}) })),
+    ...(processes ? { processes } : {}),
+    ...(layouts ? { layouts } : {}),
   };
 }
 
@@ -87,6 +146,11 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
   const [mine, setMine] = useState<FunctionMap | null>(null);
   const [nodes, setNodes] = useState<MapNode[]>([]);
   const [edges, setEdges] = useState<MapEdge[]>([]);
+  const [procs, setProcs] = useState<MapProcess[]>([]);
+  const [layouts, setLayouts] = useState<MapLayouts>({});
+  const [mode, setMode] = useState<Mode>(prefs.mode);
+  const [drill, setDrill] = useState<string | null>(null);
+  const [drillFocus, setDrillFocus] = useState<string | null>(null);
   const [baseline, setBaseline] = useState("");
   const [selection, setSelection] = useState<Selection>(null);
   const [view, setView] = useState<View>({ x: 0, y: 0, k: 0.7 });
@@ -128,22 +192,27 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
   const map = isOriginal ? vanilla : mine;
   const shownNodes = useMemo(() => (isOriginal ? vanilla?.nodes ?? [] : nodes), [isOriginal, nodes, vanilla]);
   const shownEdges = useMemo(() => (isOriginal ? vanilla?.edges ?? [] : edges), [isOriginal, edges, vanilla]);
-  const dirty = editable && mine !== null && JSON.stringify(toDraft(nodes, edges)) !== baseline;
+  const shownProcs = useMemo(() => (isOriginal ? vanilla?.processes ?? [] : procs), [isOriginal, vanilla, procs]);
+  const shownLayouts = useMemo(() => (isOriginal ? {} : layouts), [isOriginal, layouts]);
+  const draftNow = () => toDraft(nodes, edges, overridesOf(procs, mine?.processes ?? [], mine?.process_overrides ?? []), layouts);
+  const dirty = editable && mine !== null && JSON.stringify(draftNow()) !== baseline;
 
   useEffect(() => {
     try {
-      localStorage.setItem(PREFS, JSON.stringify({ links, collapsed: [...collapsed], nav: navOpen }));
+      localStorage.setItem(PREFS, JSON.stringify({ links, collapsed: [...collapsed], nav: navOpen, mode }));
     } catch {
       /* private window - the view resets next visit */
     }
-  }, [links, collapsed, navOpen]);
+  }, [links, collapsed, navOpen, mode]);
 
   const load = useCallback((fresh?: FunctionMap) => {
     const take = (m: FunctionMap) => {
       setMine(m);
       setNodes(m.nodes);
       setEdges(m.edges.filter((e) => e.kind === "next" || e.active));
-      setBaseline(JSON.stringify(toDraft(m.nodes, m.edges)));
+      setProcs(m.processes);
+      setLayouts(m.layouts ?? {});
+      setBaseline(JSON.stringify(toDraft(m.nodes, m.edges, overridesOf(m.processes, m.processes, m.process_overrides ?? []), m.layouts ?? {})));
       past.current = [];
       future.current = [];
       setHistoryTick((t) => t + 1);
@@ -195,19 +264,25 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
       lastTag.current.at = now;
       return;
     }
-    past.current.push({ nodes, edges });
+    past.current.push({ nodes, edges, procs, layouts });
     if (past.current.length > 100) past.current.shift();
     future.current = [];
     lastTag.current = { tag, at: now };
     setHistoryTick((t) => t + 1);
   }
 
+  function restore(s: Snapshot) {
+    setNodes(s.nodes);
+    setEdges(s.edges);
+    setProcs(s.procs);
+    setLayouts(s.layouts);
+  }
+
   function undo() {
     const prev = past.current.pop();
     if (!prev) return;
-    future.current.push({ nodes, edges });
-    setNodes(prev.nodes);
-    setEdges(prev.edges);
+    future.current.push({ nodes, edges, procs, layouts });
+    restore(prev);
     lastTag.current = { tag: "", at: 0 };
     setHistoryTick((t) => t + 1);
   }
@@ -215,9 +290,8 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
   function redo() {
     const next = future.current.pop();
     if (!next) return;
-    past.current.push({ nodes, edges });
-    setNodes(next.nodes);
-    setEdges(next.edges);
+    past.current.push({ nodes, edges, procs, layouts });
+    restore(next);
     lastTag.current = { tag: "", at: 0 };
     setHistoryTick((t) => t + 1);
   }
@@ -341,21 +415,94 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
   }, []);
 
   // ---------- processes, search, compare ----------
-  const processColor = useMemo(() => Object.fromEntries((map?.processes ?? []).map((p, i) => [p.key, PROCESS_COLORS[i % PROCESS_COLORS.length]])), [map]);
-  const processesOf = useMemo(() => {
-    const out: Record<string, string[]> = {};
-    for (const p of map?.processes ?? []) for (const s of p.steps) (out[s] ??= []).push(p.key);
-    return out;
-  }, [map]);
-  const activeProcess = (map?.processes ?? []).find((p) => p.key === process);
+  const processColor = useMemo(() => Object.fromEntries(shownProcs.map((p, i) => [p.key, PROCESS_COLORS[i % PROCESS_COLORS.length]])), [shownProcs]);
+  const processesOf = useMemo(() => membership(shownProcs), [shownProcs]);
+  const activeProcess = shownProcs.find((p) => p.key === process);
   const steps = useMemo(() => activeProcess?.steps ?? [], [activeProcess]);
   const inProcess = useMemo(() => new Set(steps), [steps]);
 
+  // the sub-process maps: every process, plus a box for function points in none
+  const allProcs = useMemo(() => withLoose(shownProcs, shownNodes), [shownProcs, shownNodes]);
+  const procEdges = useMemo(
+    () => shownEdges.filter((e) => e.source !== e.target && (e.kind === "next" ? showNext : showAuto && e.active !== false)),
+    [shownEdges, showNext, showAuto],
+  );
+  const procLinks = useMemo(() => processLinks(allProcs, procEdges), [allProcs, procEdges]);
+  const procLabel = (key: string) => allProcs.find((p) => p.key === key)?.label ?? key;
+  const procColor = (key: string) => (key === LOOSE ? "#64748b" : processColor[key] ?? "#64748b");
+
+  /** Open a sub-process map (null = the process map), optionally centred on one of its steps. */
+  function drillTo(key: string | null, focusCode?: string) {
+    setDrill(key);
+    setDrillFocus(focusCode ?? null);
+    setSelection(focusCode ? { node: focusCode } : null);
+  }
+
+  // a sub-process that is no longer there (another version on screen, deleted): back to the process map
+  useEffect(() => {
+    if (drill && map && !allProcs.some((p) => p.key === drill)) setDrill(null);
+  }, [drill, map, allProcs]);
+
+  /** A function point, wherever it is: on the sub-process map it belongs to, or on the full map. */
+  function goToStep(code: string) {
+    if (mode === "full") return jumpTo(code);
+    const here = drill ? allProcs.find((p) => p.key === drill) : undefined;
+    const home = here?.steps.includes(code) ? here.key : allProcs.find((p) => p.steps.includes(code))?.key ?? LOOSE;
+    drillTo(home, code);
+  }
+
   function pickProcess(key: string) {
+    if (mode === "processes") return drillTo(key);
     setProcess(key);
     setSelection(null);
-    const p = map?.processes.find((x) => x.key === key);
+    const p = shownProcs.find((x) => x.key === key);
     if (p) setAim({ codes: p.steps.filter((c) => byCode[c]), mode: "fit", maxK: 1 });
+  }
+
+  // ---------- editing the sub-processes (drafts only) ----------
+  function changeProc(key: string, patch: (p: MapProcess) => MapProcess, tag = "") {
+    remember(tag);
+    setProcs((all) => all.map((p) => (p.key === key ? patch(p) : p)));
+  }
+
+  function moveBox(layoutKey: string, id: string, spot: Spot) {
+    if (!editable) return;
+    remember();
+    setLayouts((l) => ({ ...l, [layoutKey]: { ...(l[layoutKey] ?? {}), [id]: spot } }));
+  }
+
+  function resetLayout(layoutKey: string) {
+    remember();
+    setLayouts((l) => {
+      const next = { ...l };
+      delete next[layoutKey];
+      return next;
+    });
+  }
+
+  function newProcess() {
+    const label = window.prompt("Name the new sub-process", "")?.trim();
+    if (!label) return;
+    const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "process";
+    let key = `t_${slug}`;
+    while (procs.some((p) => p.key === key)) key += "_2";
+    remember();
+    setProcs((all) => [...all, { key, label, steps: [], tenant: true }]);
+    drillTo(key);
+    setSelection({ process: key });
+  }
+
+  function deleteProcess(key: string) {
+    const p = procs.find((x) => x.key === key);
+    if (!p || !window.confirm(`Delete the sub-process “${p.label}”? Its function points and links stay on the map.`)) return;
+    remember();
+    setProcs((all) => all.filter((x) => x.key !== key));
+    setLayouts((l) => {
+      const next = { ...l };
+      delete next[key];
+      return next;
+    });
+    drillTo(null);
   }
 
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -539,7 +686,7 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
 
   async function saveDraft() {
     if (typeof showing !== "number") return;
-    const out = await work(() => functionMapSaveVersion(showing, toDraft(nodes, edges)), "Saving the draft failed");
+    const out = await work(() => functionMapSaveVersion(showing, draftNow()), "Saving the draft failed");
     if (out) {
       load(out);
       refreshVersions();
@@ -597,7 +744,7 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
   async function simulate() {
     if (typeof showing !== "number") return;
     if (dirty) {
-      const saved = await work(() => functionMapSaveVersion(showing, toDraft(nodes, edges)), "Saving the draft failed");
+      const saved = await work(() => functionMapSaveVersion(showing, draftNow()), "Saving the draft failed");
       if (!saved) return;
       load(saved);
     }
@@ -608,7 +755,7 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
   /** Shows what activating would change (a draft is saved first). */
   async function review(target: number | "original") {
     if (dirty && typeof showing === "number") {
-      const saved = await work(() => functionMapSaveVersion(showing, toDraft(nodes, edges)), "Saving the draft failed");
+      const saved = await work(() => functionMapSaveVersion(showing, draftNow()), "Saving the draft failed");
       if (!saved) return;
       load(saved);
     }
@@ -644,6 +791,10 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
   const sortedNodes = useMemo(() => [...shownNodes].sort((a, b) => a.label.localeCompare(b.label)), [shownNodes]);
   const visibleEdges = shownEdges.filter((e) => drawn.has(e.source) && drawn.has(e.target) && (e.kind === "next" ? showNext : showAuto && e.active !== false));
   const canEditEdge = (e?: MapEdge) => !!e && editable && !(e.kind === "auto" && e.by_map === false);
+  const selectedProc = selection && "process" in selection ? allProcs.find((p) => p.key === selection.process) : undefined;
+  const selectedLink = selection && "link" in selection ? procLinks.find((l) => `${l.from}>${l.to}` === selection.link) : undefined;
+  const drilled = mode === "processes" && drill ? allProcs.find((p) => p.key === drill) : undefined;
+  const hitSetAll = useMemo(() => new Set(hits.map((n) => n.code)), [hits]);
 
   // keyboard: Esc, Delete, F (fit), + / − / 0 (zoom), arrows (pan), / (find), Ctrl+Z / Ctrl+Y
   useEffect(() => {
@@ -662,6 +813,7 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
       if (e.key === "Escape") {
         if (link) setLink(null);
         else if (selection) setSelection(null);
+        else if (mode === "processes" && drill) drillTo(null);
         else if (process) setProcess("");
         else if (full) setFull(false);
         return;
@@ -831,7 +983,9 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
                 </span>
                 <span className="font-medium text-slate-100">{b.name}</span>
                 <span className="text-slate-500">
-                  {b.placement?.mode === "append"
+                  {b.placement?.mode === "config"
+                    ? "configuration change"
+                    : b.placement?.mode === "append"
                     ? `added to ${map?.processes.find((p) => p.key === b.placement?.process_key)?.label ?? "a process"}`
                     : `a new process “${b.placement?.label ?? b.name}”`}{" "}
                   · {b.pieces.map((p) => p.title).join(" · ")}
@@ -883,6 +1037,28 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
       <div className={full ? "fixed inset-0 z-50 flex flex-col gap-3 bg-slate-950 p-3" : "space-y-3"}>
         {/* ---------- toolbar ---------- */}
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2">
+          <div className="flex rounded-md border border-slate-700 p-0.5 text-[11px] font-semibold" role="group" aria-label="How to show the map">
+            {(
+              [
+                ["processes", "⧉ Process map", "One box per sub-process; open one to see only its steps (like workflows and sub-workflows)"],
+                ["full", "▦ All function points", "Every function point on one canvas, in lanes by business area"],
+              ] as const
+            ).map(([k, label, tip]) => (
+              <button
+                key={k}
+                onClick={() => {
+                  setMode(k);
+                  setSelection(null);
+                  if (k === "full") fitPending.current = true;
+                }}
+                aria-pressed={mode === k}
+                title={tip}
+                className={`rounded px-2 py-1 ${mode === k ? "bg-sky-600 text-white" : "text-slate-400 hover:text-slate-200"}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <button onClick={() => setNavOpen((o) => !o)} className={`${btn} ${navOpen ? "border-sky-500/50 text-sky-300" : ""}`} title="Show or hide the list of processes and areas">
             ☰ Navigator
           </button>
@@ -900,7 +1076,8 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
               onKeyDown={(e) => {
                 if (e.key === "Enter" && hits.length) {
                   setHit((h) => (h + 1) % hits.length);
-                  setSelection({ node: hits[(hit + 1) % hits.length].code });
+                  if (mode === "processes") goToStep(hits[(hit + 1) % hits.length].code);
+                  else setSelection({ node: hits[(hit + 1) % hits.length].code });
                 }
                 if (e.key === "Escape") {
                   setQuery("");
@@ -921,7 +1098,7 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
                       onMouseDown={(e) => {
                         e.preventDefault();
                         setHit(i);
-                        jumpTo(n.code);
+                        goToStep(n.code);
                         setSearchOpen(false);
                       }}
                       className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs ${i === Math.min(hit, hits.length - 1) ? "bg-slate-800 text-white" : "text-slate-300 hover:bg-slate-800"}`}
@@ -935,7 +1112,12 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
               </ul>
             )}
           </div>
-          <div className="flex rounded-md border border-slate-700 p-0.5 text-[11px] font-semibold" role="group" aria-label="Which links to draw" title="Focus: draw links only for the card you point at or pick, or the process you highlight">
+          <div
+            className={`${mode === "full" ? "flex" : "hidden"} rounded-md border border-slate-700 p-0.5 text-[11px] font-semibold`}
+            role="group"
+            aria-label="Which links to draw"
+            title="Focus: draw links only for the card you point at or pick, or the process you highlight"
+          >
             {(
               [
                 ["all", "All links"],
@@ -959,18 +1141,22 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
             </label>
           )}
           <div className="ml-auto flex items-center gap-1 text-xs text-slate-400">
-            <button onClick={() => zoomBy(1 / 1.2)} className="rounded border border-slate-700 px-2 py-1 hover:text-slate-200" title="Zoom out ( − )">
-              −
-            </button>
-            <button onClick={() => zoomBy(1 / view.k)} className="w-12 rounded py-1 text-center hover:text-slate-200" title="Actual size ( 0 )">
-              {Math.round(view.k * 100)}%
-            </button>
-            <button onClick={() => zoomBy(1.2)} className="rounded border border-slate-700 px-2 py-1 hover:text-slate-200" title="Zoom in ( + )">
-              +
-            </button>
-            <button onClick={fitAll} className="rounded border border-slate-700 px-2 py-1 hover:text-slate-200" title="Show the whole map ( F )">
-              Fit
-            </button>
+            {mode === "full" && (
+              <>
+                <button onClick={() => zoomBy(1 / 1.2)} className="rounded border border-slate-700 px-2 py-1 hover:text-slate-200" title="Zoom out ( − )">
+                  −
+                </button>
+                <button onClick={() => zoomBy(1 / view.k)} className="w-12 rounded py-1 text-center hover:text-slate-200" title="Actual size ( 0 )">
+                  {Math.round(view.k * 100)}%
+                </button>
+                <button onClick={() => zoomBy(1.2)} className="rounded border border-slate-700 px-2 py-1 hover:text-slate-200" title="Zoom in ( + )">
+                  +
+                </button>
+                <button onClick={fitAll} className="rounded border border-slate-700 px-2 py-1 hover:text-slate-200" title="Show the whole map ( F )">
+                  Fit
+                </button>
+              </>
+            )}
             <button onClick={() => setFull((f) => !f)} className="rounded border border-slate-700 px-2 py-1 hover:text-slate-200" title={full ? "Exit full screen (Esc)" : "Full screen"}>
               {full ? "⤡" : "⛶"}
             </button>
@@ -983,9 +1169,22 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
               <button onClick={redo} disabled={!future.current.length} className={btn} title="Redo (Ctrl+Y)">
                 ↷ Redo
               </button>
-              <button onClick={tidy} className={btn} title="Line the cards up by the order of the hand-offs, area by area. Undo puts them back.">
+              <button
+                onClick={mode === "processes" ? () => resetLayout(drill ?? TOP) : tidy}
+                className={btn}
+                title={
+                  mode === "processes"
+                    ? "Lay the boxes on this map out along the hand-offs again (forgets where they were dragged). Undo puts them back."
+                    : "Line the cards up by the order of the hand-offs, area by area. Undo puts them back."
+                }
+              >
                 ✨ Tidy up
               </button>
+              {mode === "processes" && (
+                <button onClick={newProcess} className={btn} title="A sub-process of your own - then add its steps">
+                  ＋ New sub-process
+                </button>
+              )}
               <span className="ml-auto text-[11px] text-slate-500">Editing a draft - nothing changes in the engines until it is activated</span>
               {dirty && (
                 <button onClick={() => load()} className={btn}>
@@ -1003,11 +1202,51 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
           )}
         </div>
 
-        {activeProcess && (
+        {mode === "processes" && map && (
+          <nav className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-1.5 text-xs" aria-label="Where you are">
+            <button
+              onClick={() => drillTo(null)}
+              className={`rounded px-1.5 py-0.5 ${drilled ? "text-sky-400 hover:text-sky-300" : "font-semibold text-slate-100"}`}
+              title="All sub-processes and how they hand off to each other"
+            >
+              ⧉ Process map
+            </button>
+            {drilled && (
+              <>
+                <span className="text-slate-600">›</span>
+                <span className="h-2.5 w-2.5 rounded-full" style={{ background: procColor(drilled.key) }} />
+                <span className="font-semibold text-slate-100">{drilled.label}</span>
+                <span className="text-slate-500">· {drilled.steps.length} steps</span>
+                <select
+                  value={drilled.key}
+                  onChange={(e) => drillTo(e.target.value)}
+                  className="ml-2 max-w-[14rem] rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[11px] text-slate-300"
+                  aria-label="Open another sub-process"
+                >
+                  {allProcs.map((p) => (
+                    <option key={p.key} value={p.key}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+                <button onClick={() => drillTo(null)} className="ml-auto text-slate-400 hover:text-slate-200" title="Back to the process map (Esc)">
+                  ↑ Up to the process map
+                </button>
+              </>
+            )}
+            {!drilled && (
+              <span className="text-slate-500">
+                · {shownProcs.length} sub-processes, {procLinks.length} hand-off routes between them - open one to work on its steps
+              </span>
+            )}
+          </nav>
+        )}
+
+        {mode === "full" && activeProcess && (
           <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-1.5 text-xs">
             <span className="h-2.5 w-2.5 rounded-full" style={{ background: processColor[activeProcess.key] }} />
             <span className="font-semibold text-slate-100">{activeProcess.label}</span>
-            <span className="text-slate-400">· {steps.length} steps, numbered on the map</span>
+            <span className="text-slate-400">· {steps.length ? `${steps.length} steps, numbered on the map` : activeProcess.empty_reason ?? "no steps on the map"}</span>
             <button onClick={() => setAim({ codes: steps, mode: "fit", maxK: 1 })} className="ml-auto text-sky-400 hover:text-sky-300">
               Frame it
             </button>
@@ -1021,22 +1260,48 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
           {navOpen && map && (
             <div className={`shrink-0 xl:w-64 ${full ? "h-64 xl:h-full" : "h-64 xl:h-[72vh] xl:min-h-[460px]"}`}>
               <Navigator
-                processes={map.processes}
+                processes={shownProcs}
                 processColor={processColor}
                 bands={bands}
                 nodes={byCode}
-                process={process}
+                process={mode === "processes" ? drill ?? "" : process}
                 selected={selectedNode?.code}
-                onProcess={(k) => (k ? pickProcess(k) : setProcess(""))}
-                onNode={jumpTo}
+                onProcess={(k) => (mode === "processes" ? drillTo(k || null) : k ? pickProcess(k) : setProcess(""))}
+                onNode={goToStep}
                 onToggleLane={toggleLane}
                 onAllLanes={(fold) => setCollapsed(fold ? new Set(bands.map((b) => b.key)) : new Set())}
               />
             </div>
           )}
 
-          {/* ---------- the canvas ---------- */}
+          {/* ---------- the process map / a sub-process map ---------- */}
+          {mode === "processes" &&
+            (map ? (
+              <ProcessCanvas
+                processes={allProcs}
+                links={procLinks}
+                nodes={byCode}
+                edges={procEdges}
+                layouts={shownLayouts}
+                editable={editable}
+                drill={drilled?.key ?? null}
+                focus={drillFocus}
+                processColor={processColor}
+                selection={selection}
+                hits={hitSetAll}
+                heightCls={heightCls}
+                onSelect={setSelection}
+                onDrill={drillTo}
+                onMove={moveBox}
+                onAddEdge={(a, b) => addEdge(a, b)}
+              />
+            ) : (
+              <div className={`min-w-0 flex-1 rounded-xl border border-slate-800 bg-slate-950 p-6 text-sm text-slate-500 ${heightCls}`}>Loading the map…</div>
+            ))}
+
+          {/* ---------- the canvas: every function point ---------- */}
           <div
+            hidden={mode !== "full"}
             ref={viewport}
             onPointerDown={startPan}
             onPointerEnter={() => (overMap.current = true)}
@@ -1305,7 +1570,7 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
                 edges={shownEdges}
                 names={byCode}
                 all={sortedNodes}
-                processes={(map?.processes ?? []).filter((p) => p.steps.includes(selectedNode.code))}
+                processes={shownProcs.filter((p) => p.steps.includes(selectedNode.code))}
                 processColor={processColor}
                 onChange={(patch) => {
                   remember(`node:${selectedNode.code}:${Object.keys(patch).join(",")}`);
@@ -1313,7 +1578,7 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
                 }}
                 onAdd={(target, kind) => addEdge(selectedNode.code, target, kind)}
                 onSelectEdge={(key) => setSelection({ edge: key })}
-                onJump={jumpTo}
+                onJump={goToStep}
                 onProcess={pickProcess}
                 onOpenIntents={onOpenIntents}
               />
@@ -1333,11 +1598,72 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
                 }}
                 onRemove={() => removeEdge(selectedEdge)}
                 siblings={shownEdges.filter((e) => e.source === selectedEdge.source && e.active !== false)}
-                onJump={jumpTo}
+                onJump={goToStep}
                 onOpenFlowStudio={onOpenFlowStudio}
               />
+            ) : mode === "processes" && selectedLink ? (
+              <LinkPanel
+                link={selectedLink}
+                nodes={byCode}
+                labelOf={procLabel}
+                color={procColor}
+                onProcess={(k) => drillTo(k)}
+                onEdge={(e) => {
+                  drillTo(selectedLink.from, e.source);
+                  setSelection({ edge: edgeKey(e) });
+                }}
+              />
+            ) : mode === "processes" && (selectedProc ?? drilled) ? (
+              (() => {
+                const p = (selectedProc ?? drilled)!;
+                const own = procs.some((x) => x.key === p.key) && editable;
+                return (
+                  <ProcessPanel
+                    key={p.key}
+                    proc={p}
+                    opened={drilled?.key === p.key}
+                    editable={own}
+                    nodes={byCode}
+                    all={sortedNodes}
+                    links={procLinks}
+                    labelOf={procLabel}
+                    color={procColor}
+                    onOpen={() => drillTo(p.key)}
+                    onStep={goToStep}
+                    onProcess={(k) => drillTo(k)}
+                    onRename={(label) => changeProc(p.key, (x) => ({ ...x, label }), `proc:${p.key}:label`)}
+                    onOption={(name, value) => changeProc(p.key, (x) => ({ ...x, options: { ...x.options, [name]: value } }), `proc:${p.key}:option:${name}`)}
+                    positions={mine?.org_positions}
+                    onHandoff={(role, position) =>
+                      changeProc(p.key, (x) => ({ ...x, handoffs: { ...x.handoffs, [role]: position }, handoffs_set: true }), `proc:${p.key}:handoff:${role}`)
+                    }
+                    onMoveStep={(code, by) =>
+                      changeProc(p.key, (x) => {
+                        const i = x.steps.indexOf(code);
+                        const j = i + by;
+                        if (i < 0 || j < 0 || j >= x.steps.length) return x;
+                        const s = [...x.steps];
+                        [s[i], s[j]] = [s[j], s[i]];
+                        return { ...x, steps: s };
+                      })
+                    }
+                    onRemoveStep={(code) => changeProc(p.key, (x) => ({ ...x, steps: x.steps.filter((c) => c !== code) }))}
+                    onAddStep={(code) => changeProc(p.key, (x) => (x.steps.includes(code) ? x : { ...x, steps: [...x.steps, code] }))}
+                    onDelete={p.tenant ? () => deleteProcess(p.key) : undefined}
+                    onResetLayout={layouts[p.key] ? () => resetLayout(p.key) : undefined}
+                  />
+                );
+              })()
             ) : (
-              <OverviewPanel map={map} editable={editable} lanes={map?.lanes ?? []} nodes={shownNodes} processColor={processColor} onProcess={pickProcess} onFocus={jumpTo} />
+              <OverviewPanel
+                map={map ? { ...map, processes: shownProcs } : map}
+                editable={editable}
+                lanes={map?.lanes ?? []}
+                nodes={shownNodes}
+                processColor={processColor}
+                onProcess={pickProcess}
+                onFocus={goToStep}
+              />
             )}
           </aside>
         </div>
@@ -1345,15 +1671,33 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
 
       {/* ---------- simulation ---------- */}
       {simulation && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4" onClick={() => setSimulation(null)}>
-          <div className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <h3 className="text-base font-semibold text-slate-100">{simulation.ok ? "✓ The simulation passed" : "The simulation found something to look at"}</h3>
-            <p className="mt-1 text-xs text-slate-400">
-              Every process in this version was built and its automations played through on recent records - then everything was rolled back. Nothing was
-              kept. {simulation.impact?.headline ?? ""}
-            </p>
+        <Modal
+          onClose={() => setSimulation(null)}
+          size="md"
+          title={simulation.ok ? "✓ The simulation passed" : "The simulation found something to look at"}
+          subtitle={<>Every process in this version was built and its automations played through on recent records - then everything was rolled back. Nothing was
+            kept. {simulation.impact?.headline ?? ""}</>}
+          footer={
+            <>
+              <button onClick={() => setSimulation(null)} className="rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-300 hover:border-slate-500">
+                Close
+              </button>
+              {typeof showing === "number" && simulation.ok && (
+                <button
+                  onClick={() => {
+                    setSimulation(null);
+                    void review(showing);
+                  }}
+                  className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-500"
+                >
+                  Activate…
+                </button>
+              )}
+            </>
+          }
+        >
             {simulation.builds.map((b) => (
-              <section key={b.name} className="mt-4">
+              <section key={b.name} className="mb-4 last:mb-0">
                 <h4 className="text-sm font-semibold text-slate-100">
                   {b.ok ? "✓" : "⚠"} {b.name}
                 </h4>
@@ -1374,39 +1718,33 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
                 ))}
               </ul>
             )}
-            <div className="mt-5 flex justify-end gap-2">
-              <button onClick={() => setSimulation(null)} className="rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-300 hover:border-slate-500">
-                Close
-              </button>
-              {typeof showing === "number" && simulation.ok && (
-                <button
-                  onClick={() => {
-                    setSimulation(null);
-                    void review(showing);
-                  }}
-                  className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-500"
-                >
-                  Activate…
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* ---------- consent ---------- */}
       {plan && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4" onClick={() => !busy && setPlan(null)}>
-          <div className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <h3 className="text-base font-semibold text-slate-100">
-              {planFor === "original" ? "Go back to BRT's original map?" : `Activate “${versions?.versions.find((v) => v.id === planFor)?.name ?? "this version"}”?`}
-            </h3>
-            <p className="mt-1 text-xs text-slate-400">
-              {plan.changes.length
-                ? `${plan.changes.length} change(s) will be made in the engines, all together, and the business runs on it from then on. Nothing is deleted - switched-off steps and automations are kept and can be switched back on.`
-                : "Only the layout differs - nothing changes in the engines."}{" "}
-              {versions && !versions.on_original && "The version in use now is retired - kept, to activate again."}
-            </p>
+        <Modal
+          onClose={() => setPlan(null)}
+          busy={busy}
+          size="md"
+          title={planFor === "original" ? "Go back to BRT's original map?" : `Activate “${versions?.versions.find((v) => v.id === planFor)?.name ?? "this version"}”?`}
+          subtitle={<>
+            {plan.changes.length
+              ? `${plan.changes.length} change(s) will be made in the engines, all together, and the business runs on it from then on. Nothing is deleted - switched-off steps and automations are kept and can be switched back on.`
+              : "Only the layout differs - nothing changes in the engines."}{" "}
+            {versions && !versions.on_original && "The version in use now is retired - kept, to activate again."}
+          </>}
+          footer={
+            <>
+              <button onClick={() => setPlan(null)} disabled={busy} className="rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-300 hover:border-slate-500">
+                Not now
+              </button>
+              <button onClick={confirm} disabled={busy} className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-40">
+                {busy ? "Activating…" : plan.changes.length ? `Activate - ${plan.changes.length} change(s)` : "Activate"}
+              </button>
+            </>
+          }
+        >
             {Object.entries(
               plan.changes.reduce<Record<string, MapChange[]>>((g, c) => {
                 (g[c.engine] ??= []).push(c);
@@ -1444,16 +1782,7 @@ export default function AdminFunctionMap({ onOpenFlowStudio, onOpenIntents }: { 
                 </ul>
               </section>
             )}
-            <div className="mt-5 flex justify-end gap-2">
-              <button onClick={() => setPlan(null)} disabled={busy} className="rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-300 hover:border-slate-500">
-                Not now
-              </button>
-              <button onClick={confirm} disabled={busy} className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-40">
-                {busy ? "Activating…" : plan.changes.length ? `Activate - ${plan.changes.length} change(s)` : "Activate"}
-              </button>
-            </div>
-          </div>
-        </div>
+        </Modal>
       )}
     </div>
   );
@@ -1752,7 +2081,7 @@ function OverviewPanel({
               <button onClick={() => onProcess(p.key)} className="flex w-full items-center gap-2 rounded px-1 py-0.5 text-left text-xs text-slate-300 hover:bg-slate-800" title="Highlight this process">
                 <span className="h-2 w-2 rounded-full" style={{ background: processColor[p.key] }} />
                 <span className="flex-1">{p.label}</span>
-                <span className="text-slate-600">{p.steps.length}</span>
+                <span className="text-slate-600" title={p.steps.length ? undefined : p.empty_reason}>{p.steps.length || (p.empty_reason ? "⚠" : 0)}</span>
               </button>
             </li>
           ))}
@@ -1761,6 +2090,10 @@ function OverviewPanel({
       <div className={panel}>
         <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Getting around</p>
         <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs text-slate-400">
+          <li>
+            ⧉ Process map: each box is a sub-process; arrows are the hand-offs between them. Open one to see only its steps - the ⧉ boxes at its edges are the
+            sub-processes it comes from and goes on to; click one to go there. ▦ All function points shows everything on one canvas.
+          </li>
           <li>Drag the background to move; Ctrl + scroll (or pinch) to zoom; Fit or F shows it all.</li>
           <li>Point at a card to light up its links; double-click it to frame it with its hand-offs.</li>
           <li>Pick a process to number its steps and frame them; fold away areas you don't need.</li>

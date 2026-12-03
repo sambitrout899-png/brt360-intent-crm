@@ -37,6 +37,10 @@ class VersionUpdate(BaseModel):
     notes: str | None = Field(default=None, max_length=2000)
     nodes: list[dict[str, Any]] | None = Field(default=None, max_length=2000)
     edges: list[dict[str, Any]] | None = Field(default=None, max_length=5000)
+    # the sub-processes (Siebel-style sub-maps): BRT's with the tenant's steps / names, and the tenant's own
+    processes: list[dict[str, Any]] | None = Field(default=None, max_length=200)
+    # where the boxes sit on the process map and on each sub-process map - layout only
+    layouts: dict[str, Any] | None = None
 
 
 def _run(fn, *args):

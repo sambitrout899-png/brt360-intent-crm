@@ -16,6 +16,8 @@ Responsibilities:
 
 from __future__ import annotations
 
+import contextvars
+import functools
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -76,7 +78,8 @@ BUILT_IN_STATES: dict[str, list[str]] = {
 # deliberately absent - those go through the intents that recompute
 # totals (INT-19 quote revise, INT-21 order revise, INT-08 change).
 UPDATABLE_CORE_FIELDS: dict[str, dict[str, type]] = {
-    "party": {"name": str, "email": str, "phone": str, "party_type": str},
+    # segment = the prospect type (B2B/B2C); it lives on the party profile - record_service handles it
+    "party": {"name": str, "email": str, "phone": str, "party_type": str, "segment": str},
     "lead": {"source": str, "region": str, "interested_offering_name": str},
     "opportunity": {"name": str, "offering_name": str, "quantity": int},
     "quote": {"discount_justification": str},
@@ -211,6 +214,12 @@ DEFAULT_CUSTOM_STATE_MODEL: dict[str, list[dict]] = {
 }
 
 
+# Set only while a business administrator's consented run of one action outside its journey is going on
+# (orchestration/journey_check.override): records aren't locked by their stage, a stage the process has no move to from
+# where the record is may be set, and a move an action owns may be made directly - for that one run. Never set otherwise.
+journey_override: contextvars.ContextVar[dict | None] = contextvars.ContextVar("journey_override", default=None)
+
+
 def is_custom(entity_type: str | None) -> bool:
     return bool(entity_type) and str(entity_type).startswith(CUSTOM_PREFIX)
 
@@ -274,6 +283,18 @@ def normalize_entity_type(raw: Any) -> str | None:
 
 
 def resolve_state_model(db: Session, tenant_id: int, entity_type: str) -> ResolvedStateModel:
+    # asked for every record of a list (its buttons, its state) - read once per session, until a state model is saved
+    return cached(db, ("state_model", tenant_id, entity_type), _state_model_tables(), lambda: _resolve_state_model(db, tenant_id, entity_type))
+
+
+@functools.lru_cache(maxsize=1)
+def _state_model_tables() -> tuple[type, ...]:
+    import app.models.lifecycle as lifecycle_models
+
+    return tuple(m for m in vars(lifecycle_models).values() if isinstance(m, type) and getattr(m, "__tablename__", "").startswith("state_model"))
+
+
+def _resolve_state_model(db: Session, tenant_id: int, entity_type: str) -> ResolvedStateModel:
     configured = (
         db.query(StateModel)
         .filter(StateModel.tenant_id == tenant_id, StateModel.entity_type == entity_type, StateModel.is_active.is_(True))
@@ -400,6 +421,8 @@ def state_def(model: ResolvedStateModel, code: str) -> StateDef:
 
 def is_editable(db: Session, tenant_id: int, entity_type: str, obj) -> tuple[bool, str]:
     state = effective_state(db, tenant_id, entity_type, obj)
+    if journey_override.get() is not None:
+        return True, state
     model = resolve_state_model(db, tenant_id, entity_type)
     return state_def(model, state).editable, state
 
@@ -413,7 +436,19 @@ def _transition_applies(t: TransitionDef, current: str, model: ResolvedStateMode
 def taken_over(db: Session, tenant_id: int, entity_type: str, obj) -> tuple[str, frozenset[str]] | None:
     """A record a later step of the deal has taken over: (why, the moves
     still ahead of it). Its other moves are behind the deal - offered
-    disabled, and refused when asked for anyway."""
+    disabled, and refused when asked for anyway. Read once per record per request (a page of records' buttons
+    asks for each record more than once), until an order / quote / opportunity changes."""
+    from app.db import cached
+    from app.models.crm import Opportunity, Quote
+    from app.models.orders import Order
+
+    if entity_type not in ("quote", "opportunity", "lead") or getattr(obj, "id", None) is None:
+        return None
+    return cached(db, ("taken_over", tenant_id, entity_type, obj.id), (Order, Quote, Opportunity),
+                  lambda: _taken_over(db, tenant_id, entity_type, obj))
+
+
+def _taken_over(db: Session, tenant_id: int, entity_type: str, obj) -> tuple[str, frozenset[str]] | None:
     from app.models.crm import Opportunity, Quote
     from app.models.orders import Order, OrderStatus
 
@@ -481,13 +516,16 @@ def find_transition(
         and (to_norm is None or t.to_state == to_norm)
         and not (entity_type == "party" and state_def(model, t.to_state).built_in and t.to_state != base)
     ]
+    if not candidates and journey_override.get() is not None and to_norm and to_norm in model.states and to_norm != current \
+            and not (entity_type == "party" and state_def(model, to_norm).built_in):
+        return TransitionDef(current, to_norm, action_norm or "journey_override"), ""
     if not candidates:
         allowed = ", ".join(f"{t['action']}->{t['to_state']}" for t in available_transitions(db, tenant_id, entity_type, obj, role, user_id))
         return None, (
             f"No transition {action_norm or ''}{'->' + to_norm if to_norm else ''} from state '{current}' "
             f"in the {entity_type} state model (available: {allowed or 'none'})"
         )
-    over = taken_over(db, tenant_id, entity_type, obj)
+    over = taken_over(db, tenant_id, entity_type, obj) if journey_override.get() is None else None
     if over is not None and not any(t.action in over[1] for t in candidates):
         return None, f"{entity_type.capitalize()} {obj.id} can't '{candidates[0].action.replace('_', ' ')}' any more - {over[0]}"
     candidates = [t for t in candidates if over is None or t.action in over[1]]
@@ -511,7 +549,7 @@ def record_state_history(
 def apply_transition(
     db: Session, tenant_id: int, entity_type: str, obj, transition: TransitionDef, source: str, enforce_intent_binding: bool = True
 ) -> dict[str, Any]:
-    if enforce_intent_binding and transition.intent_type:
+    if enforce_intent_binding and transition.intent_type and journey_override.get() is None:
         raise ValueError(owned_message(transition, entity_type))
     model = resolve_state_model(db, tenant_id, entity_type)
     meta = get_meta(db, tenant_id, entity_type, obj.id)
@@ -770,6 +808,10 @@ def records_in_result(result: dict[str, Any] | None) -> list[tuple[str, int]]:
     return found
 
 
+# records that belong to whoever created them when no assignment rule gives them to someone else
+_CREATOR_OWNS = ("party", "lead", "opportunity")
+
+
 def sync_records(
     db: Session, tenant_id: int, records: list[tuple[str, int]], source: str
 ) -> list[dict[str, Any]]:
@@ -796,6 +838,10 @@ def sync_records(
         state = effective_state(db, tenant_id, entity_type, obj, meta)
         if is_new and meta.owner_user_id is None and meta.owner_position_id is None:
             apply_assignment_rules(db, tenant_id, entity_type, entity_id, None)
+            if meta.owner_user_id is None and meta.owner_position_id is None and meta.owner_department_id is None \
+                    and meta.created_by_user_id and entity_type in _CREATOR_OWNS:
+                # no rule gave it to anyone: whoever created it owns it (CRM-BUG-024)
+                assign(db, tenant_id, entity_type, entity_id, meta.created_by_user_id, None, "Created it", "creation")
         if meta.last_seen_state != state:
             previous = meta.last_seen_state
             record_state_history(db, tenant_id, entity_type, entity_id, previous, state, source)

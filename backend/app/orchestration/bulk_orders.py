@@ -378,7 +378,8 @@ def _place(db: Session, bulk: BulkOrder, row: BulkOrderRow, user, access) -> Non
     if bulk.process == "b2c_new_connect":
         code, entities = "INT-104", {"party_id": party_id, "products": d.get("products"), "order_channel": d.get("order_channel") or "store",
                                      "installation_address": d.get("installation_address"), "payment_method": d.get("payment_method"),
-                                     "channel_reference": d.get("channel_reference") or f"{bulk.number}/{row.row_no}"}
+                                     "channel_reference": d.get("channel_reference") or f"{bulk.number}/{row.row_no}",
+                                     "order_journey": "one_step"}  # a bulk row runs its whole order at once, not step by step
     elif bulk.process == "b2b_quote_order":
         code, entities = "INT-24", {"quote_id": d["quote_id"]}
     elif bulk.process == "mobile_lines":
@@ -457,6 +458,9 @@ def order_progress(db: Session, order_id: int) -> dict[str, Any]:
         waiting = min(tasks, key=lambda t: (t[0].work_order_id is None, rank.get(t[1], 3)))[0] if tasks else None
         return {**out, "stage": "in_fulfillment", "note": (waiting.note or f"waiting at '{waiting.label}'") if waiting else f"{com.number} in progress"}
     detail = db.query(OmOrderDetail).filter(OmOrderDetail.order_id == order.id).first()
+    if detail is not None and detail.hold and str(detail.hold_reason or "").startswith("Waiting for Presales"):
+        # a fixed-line B2C order: the row moves on once Presales marks it feasible (INT-159)
+        return {**out, "stage": "awaiting_presales", "note": f"order {detail.order_number} waits for Presales' feasibility check"}
     if detail is not None and detail.om_status == "awaiting_approval":
         return {**out, "stage": "awaiting_discount_approval", "note": f"order {detail.order_number} waits for its discount approval"}
     if detail is not None and detail.om_status == "pending" and order.status == OrderStatus.created:
@@ -470,7 +474,7 @@ def order_progress(db: Session, order_id: int) -> dict[str, Any]:
     return {**out, "stage": "in_fulfillment", "note": f"order {order.status.value} - field work and acceptance in progress"}
 
 
-_ORDER = ("cancelled", "fallout", "failed", "awaiting_discount_approval", "awaiting_order_approval", "ready_for_approval",
+_ORDER = ("cancelled", "fallout", "failed", "awaiting_presales", "awaiting_discount_approval", "awaiting_order_approval", "ready_for_approval",
           "ready_for_fulfillment", "in_fulfillment", "completed")
 
 

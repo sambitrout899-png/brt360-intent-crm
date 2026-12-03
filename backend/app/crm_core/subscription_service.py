@@ -55,61 +55,90 @@ _CURRENCY = re.compile(r"^[A-Z]{3}$")
 LIMIT_LABELS = {"users": "Users", "ai_tokens_month": "AI tokens / month", "storage_gb": "Storage (GB)", "api_calls_day": "API calls / day",
                 "sandboxes": "Sandboxes"}
 
-# The catalog a fresh platform starts with - every price is the platform admin's to change.
+# The price list (2026-11-27): SaaS only, in USD. Each offer is a per-user subscription; the user licence and the
+# installation (the platform) are free; support is SUPPORT_PCT % of the subscription charges (pricing()).
+# Every price stays the platform admin's to change. An existing platform gets this price list from migration
+# c2e4a6f8d0b3 (licensing_price_list_2026_11); a fresh one from ensure_catalog.
+CURRENCY = "USD"
+SUPPORT_PCT = 15.0
+# the offers - one per contract: applying an edition switches off another offer's line (apply_edition)
+PLAN_PRODUCTS = ("plan_essentials", "plan_professional", "plan_enterprise", "plan_enterprise_cell")
+# products of the earlier catalog the price list replaces - kept (switched off) so older contracts still price
+RETIRED_PRODUCTS = ("telecom_crm", "flow_studio", "page_designer", "custom_development", "premier_support")
+RETIRED_EDITIONS = ("starter",)
+
 DEFAULT_PRODUCTS: list[dict[str, Any]] = [
-    {"code": "core_platform", "name": "BRT 360 Core Platform", "kind": "core", "unit": "org", "unit_label": "organization",
-     "description": "The platform every organization runs on.", "modules": [], "prices": {"INR": 25000, "USD": 300},
-     "annual_discount_pct": 10, "max_quantity": 1, "limits": {"storage_gb": 50, "api_calls_day": 50000},
-     "features": ["Identity, sign-in security & MFA", "Organization structure and access", "Audit trail", "Integration hub (BIM)", "AI assistant"],
+    {"code": "core_platform", "name": "BRT 360 Platform & Installation", "kind": "core", "unit": "org", "unit_label": "organization",
+     "description": "The platform every organization runs on - installation and onboarding included, no fee.", "modules": [],
+     "prices": {"USD": 0}, "annual_discount_pct": 0, "max_quantity": 1, "limits": {"storage_gb": 50, "api_calls_day": 50000},
+     "features": ["Installation & onboarding - free", "Identity, sign-in security & MFA", "Organization structure and access", "Audit trail",
+                  "Integration hub (BIM)", "AI assistant"],
      "trial_days": 14},
-    {"code": "core_user", "name": "Core User Licence", "kind": "core", "unit": "user", "unit_label": "user",
-     "description": "One named user - every active user needs one.", "modules": [], "prices": {"INR": 1200, "USD": 15},
-     "annual_discount_pct": 10, "requires": ["core_platform"], "limits": {"users": 1},
-     "features": ["Sign-in", "Dashboard, My Work and notifications"]},
-    {"code": "telecom_crm", "name": "Telecom CRM", "kind": "service", "unit": "user", "unit_label": "user",
-     "description": "Customers, sales, products, orders, billing, fulfilment, inventory and field service.", "modules": ["telecom_crm"],
-     "prices": {"INR": 2500, "USD": 30}, "annual_discount_pct": 10, "requires": ["core_user"],
-     "features": ["Lead to cash", "Product modeller & CPQ", "Order fulfilment & inventory", "Field service", "Customer 360 & analytics"]},
+    {"code": "core_user", "name": "User Licence", "kind": "core", "unit": "user", "unit_label": "user",
+     "description": "One named user - every active user needs one. Free with every offer.", "modules": [], "prices": {"USD": 0},
+     "annual_discount_pct": 0, "requires": ["core_platform"], "limits": {"users": 1},
+     "features": ["Licence free", "Sign-in", "Dashboard, My Work and notifications"]},
+    {"code": "plan_essentials", "name": "BRT 360 Essentials", "kind": "service", "unit": "user", "unit_label": "user",
+     "description": "Telecom CRM: Customer 360, sales, orders, service, billing view.", "modules": ["telecom_crm"],
+     "prices": {"USD": 98}, "annual_discount_pct": 0, "requires": ["core_user"],
+     "features": ["Customer 360", "Sales: leads, opportunities, quotes", "Orders & fulfilment", "Service & tickets", "Billing view"]},
+    {"code": "plan_professional", "name": "BRT 360 Professional", "kind": "service", "unit": "user", "unit_label": "user",
+     "description": "Essentials + Flow Studio, Page Designer, asset-based ordering, 128 intents.",
+     "modules": ["telecom_crm", "flow_studio", "page_designer"], "prices": {"USD": 126}, "annual_discount_pct": 0, "requires": ["core_user"],
+     "features": ["Everything in Essentials", "Flow Studio", "Page Designer", "Asset-based ordering", "128 intents"]},
+    {"code": "plan_enterprise", "name": "BRT 360 Enterprise (Intent AI)", "kind": "service", "unit": "user", "unit_label": "user",
+     "description": "Professional + Custom Development, Private AI, autonomous assistant, sandbox.",
+     "modules": ["telecom_crm", "flow_studio", "page_designer", "custom_development"], "prices": {"USD": 184}, "annual_discount_pct": 0,
+     "requires": ["core_user"],
+     "features": ["Everything in Professional", "Custom Development", "Private AI", "Autonomous assistant", "Sandbox included"]},
+    {"code": "plan_enterprise_cell", "name": "BRT 360 Enterprise on dedicated cell", "kind": "service", "unit": "user", "unit_label": "user",
+     "description": "Enterprise on a single-tenant cell (own DB, data residency, own maintenance windows).",
+     "modules": ["telecom_crm", "flow_studio", "page_designer", "custom_development"], "prices": {"USD": 224}, "annual_discount_pct": 0,
+     "requires": ["core_user"],
+     "features": ["Everything in Enterprise (Intent AI)", "Single-tenant cell", "Own database", "Data residency", "Own maintenance windows"]},
+    {"code": "enterprise_sandbox", "name": "Sandbox (included with Enterprise)", "kind": "add_on", "unit": "org", "unit_label": "sandbox",
+     "description": "The sandbox the Enterprise offers include - a full copy of the organization to try changes in.", "modules": [],
+     "prices": {"USD": 0}, "max_quantity": 1, "requires": ["core_platform"], "limits": {"sandboxes": 1}},
     {"code": "training_management", "name": "Training & Learning", "kind": "service", "unit": "user", "unit_label": "user",
      "description": "Programs, sessions, assessments, feedback and learning outcomes.", "modules": ["training_management"],
-     "prices": {"INR": 800, "USD": 10}, "annual_discount_pct": 10, "requires": ["core_user"],
+     "prices": {"USD": 10}, "annual_discount_pct": 10, "requires": ["core_user"],
      "features": ["Programs & curriculum", "Sessions & attendance", "Assessments & feedback"]},
-    {"code": "flow_studio", "name": "Flow Studio", "kind": "service", "unit": "org", "unit_label": "organization",
-     "description": "Design and automate reusable workflows.", "modules": ["flow_studio"], "prices": {"INR": 15000, "USD": 180},
-     "annual_discount_pct": 10, "max_quantity": 1, "requires": ["core_platform"], "features": ["Visual flows", "Durable waits & approvals"]},
-    {"code": "page_designer", "name": "Page Designer", "kind": "service", "unit": "org", "unit_label": "organization",
-     "description": "Configure forms, layouts and validation.", "modules": ["page_designer"], "prices": {"INR": 10000, "USD": 120},
-     "annual_discount_pct": 10, "max_quantity": 1, "requires": ["core_platform"], "features": ["Page layouts", "Validation rules"]},
-    {"code": "custom_development", "name": "Custom Development", "kind": "service", "unit": "org", "unit_label": "organization",
-     "description": "Custom fields, record types, intents and process building.", "modules": ["custom_development"],
-     "prices": {"INR": 20000, "USD": 240}, "annual_discount_pct": 10, "max_quantity": 1, "requires": ["core_platform"],
-     "features": ["Custom fields & record types", "Custom intents", "Process builder & functional map"]},
+    {"code": "material_management", "name": "Material Management", "kind": "service", "unit": "user", "unit_label": "user",
+     "description": "Materials, warehouses, stock, serial numbers, purchasing - and the materials of every order journey.",
+     "modules": ["material_management"], "prices": {"USD": 18}, "annual_discount_pct": 10, "requires": ["core_user"],
+     "features": ["Materials & warehouses", "Stock, serials & movements", "Order materials: reserve, issue, install, release",
+                  "Purchase requisitions & goods receipt"]},
+    {"code": "performance_incentives", "name": "Performance & Incentives", "kind": "service", "unit": "user", "unit_label": "user",
+     "description": "One performance index per seller, engineer, partner and vendor - incentive plans, statements and payouts on it.",
+     "modules": ["performance_incentives"], "prices": {"USD": 18}, "annual_discount_pct": 10, "requires": ["core_user"],
+     "features": ["KPIs from the transactions, scored 0-100", "Scorecards by person, team, partner and vendor",
+                  "Incentive plans: slabs, gates, kickers, clawbacks", "Maker-checker approval, payroll / GST invoice / debit note payouts"]},
     {"code": "ai_credits", "name": "AI Credits", "kind": "add_on", "unit": "pack", "unit_label": "1M AI tokens / month",
-     "description": "Monthly AI model allowance.", "modules": [], "prices": {"INR": 2000, "USD": 25}, "requires": ["core_platform"],
+     "description": "Monthly AI model allowance.", "modules": [], "prices": {"USD": 25}, "requires": ["core_platform"],
      "limits": {"ai_tokens_month": 1000000}},
     {"code": "extra_storage", "name": "Additional Storage", "kind": "add_on", "unit": "pack", "unit_label": "10 GB",
-     "description": "More file and data storage.", "modules": [], "prices": {"INR": 500, "USD": 6}, "requires": ["core_platform"],
+     "description": "More file and data storage.", "modules": [], "prices": {"USD": 6}, "requires": ["core_platform"],
      "limits": {"storage_gb": 10}},
-    {"code": "sandbox", "name": "Sandbox", "kind": "add_on", "unit": "pack", "unit_label": "sandbox",
-     "description": "A full copy of the organization to try changes in.", "modules": [], "prices": {"INR": 8000, "USD": 100},
+    {"code": "sandbox", "name": "Additional Sandbox", "kind": "add_on", "unit": "pack", "unit_label": "sandbox",
+     "description": "Another full copy of the organization to try changes in.", "modules": [], "prices": {"USD": 100},
      "requires": ["core_platform"], "limits": {"sandboxes": 1}},
-    {"code": "premier_support", "name": "Premier Support", "kind": "add_on", "unit": "org", "unit_label": "organization",
-     "description": "24x7 support, 1-hour response on critical issues, a named success manager.", "modules": [],
-     "prices": {"INR": 12000, "USD": 150}, "max_quantity": 1, "requires": ["core_platform"]},
 ]
+
+
+def _offer(code: str, name: str, plan: str, description: str, extra: list[dict[str, Any]] | None = None, highlight: bool = False) -> dict[str, Any]:
+    return {"code": code, "name": name, "description": description, "discount_pct": 0, "trial_days": 14, "highlight": highlight,
+            "items": [{"product": "core_platform", "quantity": 1}, {"product": "core_user", "quantity": 10}, {"product": plan, "quantity": 10},
+                      *(extra or [])]}
+
+
 DEFAULT_EDITIONS: list[dict[str, Any]] = [
-    {"code": "starter", "name": "Starter", "description": "For a small team getting started with Telecom CRM.", "discount_pct": 0, "trial_days": 14,
-     "items": [{"product": "core_platform", "quantity": 1}, {"product": "core_user", "quantity": 10}, {"product": "telecom_crm", "quantity": 10},
-               {"product": "ai_credits", "quantity": 1}]},
-    {"code": "professional", "name": "Professional", "description": "Telecom CRM with workflow automation and page design.", "discount_pct": 5,
-     "highlight": True, "trial_days": 14,
-     "items": [{"product": "core_platform", "quantity": 1}, {"product": "core_user", "quantity": 50}, {"product": "telecom_crm", "quantity": 50},
-               {"product": "flow_studio", "quantity": 1}, {"product": "page_designer", "quantity": 1}, {"product": "ai_credits", "quantity": 5}]},
-    {"code": "enterprise", "name": "Enterprise", "description": "Everything, at scale - with a sandbox and premier support.", "discount_pct": 12,
-     "items": [{"product": "core_platform", "quantity": 1}, {"product": "core_user", "quantity": 200}, {"product": "telecom_crm", "quantity": 200},
-               {"product": "training_management", "quantity": 200}, {"product": "flow_studio", "quantity": 1},
-               {"product": "page_designer", "quantity": 1}, {"product": "custom_development", "quantity": 1},
-               {"product": "ai_credits", "quantity": 20}, {"product": "sandbox", "quantity": 1}, {"product": "premier_support", "quantity": 1}]},
+    _offer("essentials", "BRT 360 Essentials", "plan_essentials", "Telecom CRM: Customer 360, sales, orders, service, billing view."),
+    _offer("professional", "BRT 360 Professional", "plan_professional",
+           "Essentials + Flow Studio, Page Designer, asset-based ordering, 128 intents.", highlight=True),
+    _offer("enterprise", "BRT 360 Enterprise (Intent AI)", "plan_enterprise",
+           "Professional + Custom Development, Private AI, autonomous assistant, sandbox.", [{"product": "enterprise_sandbox", "quantity": 1}]),
+    _offer("enterprise_cell", "BRT 360 Enterprise on dedicated cell", "plan_enterprise_cell",
+           "Enterprise on a single-tenant cell (own DB, data residency, own maintenance windows).", [{"product": "enterprise_sandbox", "quantity": 1}]),
     {"code": "learning", "name": "Learning", "description": "Training & Learning on its own.", "discount_pct": 0, "trial_days": 14,
      "items": [{"product": "core_platform", "quantity": 1}, {"product": "core_user", "quantity": 25}, {"product": "training_management", "quantity": 25}]},
 ]
@@ -163,7 +192,7 @@ def log(db: Session, tenant_id: int | None, action: str, summary: str, actor: st
 def settings(db: Session) -> LicensingSettings:
     row = db.query(LicensingSettings).order_by(LicensingSettings.id).first()
     if row is None:
-        row = LicensingSettings(currencies=["INR", "USD"], default_currency="INR")
+        row = LicensingSettings(currencies=[CURRENCY], default_currency=CURRENCY, support_pct=SUPPORT_PCT)
         db.add(row)
         db.flush()
     return row
@@ -173,7 +202,11 @@ def settings_out(row: LicensingSettings) -> dict[str, Any]:
     return {"currencies": row.currencies or [row.default_currency], "default_currency": row.default_currency, "tax_name": row.tax_name,
             "tax_pct": row.tax_pct, "grace_days": row.grace_days, "invoice_prefix": row.invoice_prefix, "next_invoice_no": row.next_invoice_no,
             "seller_name": row.seller_name, "seller_address": row.seller_address, "seller_tax_id": row.seller_tax_id,
-            "payment_terms_days": row.payment_terms_days}
+            "payment_terms_days": row.payment_terms_days, "support_pct": _support_pct(row)}
+
+
+def _support_pct(row: LicensingSettings) -> float:
+    return SUPPORT_PCT if row.support_pct is None else float(row.support_pct)
 
 
 def save_settings(db: Session, data: dict[str, Any], actor: str) -> LicensingSettings:
@@ -193,6 +226,8 @@ def save_settings(db: Session, data: dict[str, Any], actor: str) -> LicensingSet
             setattr(row, field, str(data[field] or "").strip())
     if "tax_pct" in data:
         row.tax_pct = _pct(data["tax_pct"], "Tax")
+    if "support_pct" in data:
+        row.support_pct = _pct(data["support_pct"], "Support")
     for field in ("grace_days", "payment_terms_days", "next_invoice_no"):
         if field in data:
             value = int(data[field])
@@ -332,9 +367,14 @@ def edition_out(db: Session, e: LicenseEdition, currency: str | None = None) -> 
     priced = _price_lines(catalog, [(i["product"], int(i.get("quantity") or 0), None, 0.0) for i in e.items or [] if i.get("product") in catalog],
                           currency, "monthly")
     net = sum(line["monthly"] for line in priced) * (1 - (e.discount_pct or 0) / 100)
+    support_pct = _support_pct(settings(db))
+    support = net * support_pct / 100
+    # the per-user price of the edition: its per-user products, as listed (an offer's $/user/month)
+    per_user = sum(line["unit_price"] or 0 for line in priced if line["unit"] == "user")
     return {"id": e.id, "code": e.code, "name": e.name, "description": e.description, "items": e.items or [], "discount_pct": e.discount_pct,
             "trial_days": e.trial_days, "highlight": e.highlight, "is_active": e.is_active, "sort_order": e.sort_order,
-            "monthly_estimate": _money(net), "currency": currency,
+            "monthly_estimate": _money(net), "currency": currency, "per_user_monthly": _money(per_user),
+            "support_pct": support_pct, "support_estimate": _money(support), "total_estimate": _money(net + support),
             "modules": sorted({m for i in e.items or [] for m in (catalog[i["product"]].modules or []) if i.get("product") in catalog})}
 
 
@@ -447,16 +487,26 @@ def pricing(db: Session, sub: TenantSubscription, lines: list[SubscriptionLine] 
         row.update(line_id=ln.id, start_date=ln.start_date, end_date=ln.end_date, notes=ln.notes)
     subtotal = sum(r["monthly"] for r in priced)
     discount = subtotal * (sub.discount_pct or 0) / 100
-    net = subtotal - discount
+    subscription_net = subtotal - discount
+    # support: a share of the subscription charges (after the contract discount) - the contract's own % or the platform's
+    support_pct = support_pct_of(db, sub)
+    support = _money(subscription_net * support_pct / 100)
+    net = subscription_net + support
     tax_pct = sub.tax_pct if sub.tax_pct is not None else settings(db).tax_pct
     tax = net * tax_pct / 100
     months = CYCLE_MONTHS.get(sub.billing_cycle, 1)
     return {"currency": sub.currency, "billing_cycle": sub.billing_cycle, "lines": priced,
             "unpriced": [r["name"] for r in priced if not r["priced"]],
             "subtotal_monthly": _money(subtotal), "discount_pct": sub.discount_pct, "discount_monthly": _money(discount),
+            "subscription_monthly": _money(subscription_net), "support_pct": support_pct, "support_monthly": support,
+            "support_annual": _money(support * 12),
             "net_monthly": _money(net), "tax_name": settings(db).tax_name, "tax_pct": tax_pct, "tax_monthly": _money(tax),
             "total_monthly": _money(net + tax), "mrr": _money(net), "arr": _money(net * 12),
             "per_period": _money((net + tax) * months), "period_months": months, "term_value": _money(net * (sub.term_months or 12))}
+
+
+def support_pct_of(db: Session, sub: TenantSubscription) -> float:
+    return float(sub.support_pct) if sub.support_pct is not None else _support_pct(settings(db))
 
 
 # ================================================================== entitlements
@@ -601,6 +651,8 @@ def save_subscription(db: Session, tenant_id: int, data: dict[str, Any], actor: 
         sub.discount_pct = _pct(data["discount_pct"], "The contract discount")
     if "tax_pct" in data:
         sub.tax_pct = None if data["tax_pct"] in (None, "") else _pct(data["tax_pct"], "Tax")
+    if "support_pct" in data:  # None = the platform's (15%)
+        sub.support_pct = None if data["support_pct"] in (None, "") else _pct(data["support_pct"], "Support")
     if "grace_days" in data:
         sub.grace_days = None if data["grace_days"] in (None, "") else max(0, int(data["grace_days"]))
     for field in ("auto_renew", "auto_assign_seats"):
@@ -628,6 +680,11 @@ def apply_edition(db: Session, sub: TenantSubscription, code: str, actor: str, s
     if edition is None:
         raise ValueError(f"No edition '{code}'")
     existing = {ln.product_code: ln for ln in lines_of(db, sub)}
+    # one offer per contract: moving to another offer switches the old offer's seats off (they are not charged twice)
+    wanted = {item["product"] for item in edition.items or []}
+    for code_, ln in existing.items():
+        if code_ in PLAN_PRODUCTS and code_ not in wanted and ln.is_active:
+            ln.is_active = False
     for item in edition.items or []:
         ln = existing.get(item["product"])
         if ln is None:
@@ -917,8 +974,14 @@ def generate_invoice(db: Session, sub: TenantSubscription, actor: str, period_st
     lines = [{"product": r["product"], "description": f"{r['name']} - {r['quantity']} x {r['unit_label']} x {months} month{'s' if months > 1 else ''}",
               "quantity": r["quantity"], "unit_price": r["effective_unit_price"], "months": months, "amount": _money(r["monthly"] * months)}
              for r in price["lines"] if r["monthly"]]
+    discount = sum(line["amount"] for line in lines) * (sub.discount_pct or 0) / 100
+    if price["support_pct"]:
+        # support: its % of the period's subscription charges after the contract discount
+        base = sum(line["amount"] for line in lines) - discount
+        lines.append({"product": "support", "description": f"Support - {price['support_pct']:g}% of subscription charges x {months} month{'s' if months > 1 else ''}",
+                      "quantity": 1, "unit_price": _money(base * price["support_pct"] / 100), "months": months,
+                      "amount": _money(base * price["support_pct"] / 100)})
     subtotal = sum(line["amount"] for line in lines)
-    discount = subtotal * (sub.discount_pct or 0) / 100
     tax = (subtotal - discount) * price["tax_pct"] / 100
     tenant = db.get(Tenant, sub.tenant_id)
     number = f"{conf.invoice_prefix}{conf.next_invoice_no:06d}"
@@ -1071,7 +1134,8 @@ def subscription_out(db: Session, sub: TenantSubscription, internal: bool = True
            "status": sub.status, "status_reason": sub.status_reason, "granting": ent["granting"], "currency": sub.currency,
            "billing_cycle": sub.billing_cycle, "term_months": sub.term_months, "term_start": sub.term_start, "term_end": sub.term_end,
            "trial_ends": sub.trial_ends, "days_left": days_left, "auto_renew": sub.auto_renew, "discount_pct": sub.discount_pct,
-           "tax_pct": sub.tax_pct, "grace_days": sub.grace_days, "effective_grace_days": grace_days(db, sub),
+           "tax_pct": sub.tax_pct, "support_pct": sub.support_pct, "effective_support_pct": support_pct_of(db, sub),
+           "grace_days": sub.grace_days, "effective_grace_days": grace_days(db, sub),
            "auto_assign_seats": sub.auto_assign_seats, "contract_ref": sub.contract_ref, "po_number": sub.po_number,
            "billing_contact": sub.billing_contact, "billing_email": sub.billing_email, "billing_address": sub.billing_address, "tax_id": sub.tax_id,
            "modules": ent["modules"], "limits": ent["limits"], "pricing": pricing(db, sub), "seats": seat_summary(db, sub.tenant_id),

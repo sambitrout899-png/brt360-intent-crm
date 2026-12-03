@@ -67,10 +67,34 @@ def cached(db: Session, key: tuple, models: type | tuple[type, ...], load):
     return store[key]
 
 
+def prime(db: Session, key: tuple, models: type | tuple[type, ...], value) -> None:
+    """Puts an answer read for many records at once (one query for a whole list) where cached() will find it -
+    dropped by the same changes as one cached() loaded itself."""
+    cached(db, key, models, lambda: value)
+
+
+_NONE = object()
+
+
+def primed(db: Session, key: tuple, default=_NONE):
+    """An answer prime() put in (and no change has dropped since) - else `default`. For lookups that must not cache
+    on their own (a write path creates the row, then asks again before a flush) but may take what a list read at once."""
+    return db.info.get("brt_cache", {}).get(key, default)
+
+
 def forget(db: Session, key: tuple) -> None:
     """Drops one cached answer - for a cache (models=()) whose source changes in a way
     a model can't tell apart (a new row of one kind among many of the same model)."""
     db.info.get("brt_cache", {}).pop(key, None)
+
+
+DURABLE = "durable_rows"
+
+
+def keep_durable(db: Session, model: type, values: dict) -> None:
+    """A row that has to survive whatever happens to the action that wrote it (a credit check's decision is a
+    fact, not a side effect): the saga runner writes it again when it rolls the action back (orchestrator.run_saga)."""
+    db.info.setdefault(DURABLE, []).append((model, dict(values)))
 
 
 @event.listens_for(Session, "after_flush")

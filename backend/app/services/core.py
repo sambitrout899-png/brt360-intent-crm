@@ -18,21 +18,33 @@ def routers() -> list[APIRouter]:
     from app.experience import (
         routes_admin,
         routes_analytics,
+        routes_architecture,
         routes_auth,
         routes_c360,
+        routes_campaigns,
         routes_comms,
         routes_crm,
+        routes_csr,
+        routes_field_app,
         routes_field_service,
         routes_fulfillment,
+        routes_gis,
+        routes_kyc,
+        routes_lead_tracking,
+        routes_performance,
         routes_inventory,
         routes_inventory_sync,
         routes_licensing,
+        routes_master_data,
         routes_mobile,
         routes_modules,
         routes_order_mgmt,
         routes_org,
+        routes_portal,
         routes_report_design,
         routes_security_tests,
+        routes_svcops,
+        routes_revisions,
         routes_tenants,
     )
 
@@ -43,5 +55,9 @@ def routers() -> list[APIRouter]:
         routes_fulfillment.router, routes_fulfillment.admin_router, routes_inventory.router, routes_inventory.presales_router,
         routes_comms.router, routes_comms.admin_router, routes_analytics.router, routes_inventory_sync.router, routes_modules.router,
         routes_licensing.platform_router, routes_licensing.router, routes_mobile.router, routes_report_design.router,
-        routes_security_tests.router,
+        routes_security_tests.router, routes_master_data.router, routes_campaigns.router, routes_architecture.router,
+        routes_portal.router, routes_portal.admin_router, routes_csr.router, routes_svcops.router, routes_revisions.router,
+        routes_gis.router, routes_lead_tracking.router, routes_performance.router,  # Performance & Incentives: its own licence, served by the core container
+        routes_kyc.router,  # KYC from the provider: Add a prospect / Add a consumer filled from a KYC lookup
+        routes_field_app.router,  # the mobile app (/m) for sales executives and field delivery agents
     ]

@@ -1,8 +1,9 @@
 import { humanizeCodes } from "../../intentLabels";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { assistIntent, assistantUnderstand } from "../../api/client";
-import type { AssistantInsight, IntentAssist, IntentContext, IntentDef } from "../../api/types";
+import type { AssistantInsight, AutopilotTask, IntentAssist, IntentContext, IntentDef } from "../../api/types";
 import InsightAnswer from "./InsightAnswer";
+import TaskPanel, { savedAutonomous } from "./TaskPanel";
 
 /** "Say it in your own words": live understanding while typing (the same
  * classifier a submission uses), the matched action as a card, and other
@@ -30,15 +31,17 @@ export default function AskBox({
   const [lastAssist, setAssist] = useState<IntentAssist | null>(null);
   const [thinking, setThinking] = useState(false);
   // a question is answered right here (the same analyst as Ask anything): from the data, KPIs, predictions, knowledge
-  const [answer, setAnswer] = useState<{ q: string; insight: AssistantInsight | null } | null>(null);
+  const [answer, setAnswer] = useState<{ q: string; insight: AssistantInsight | null; task?: AutopilotTask; journalId?: number } | null>(null);
   const [answering, setAnswering] = useState(false);
-  const asking = QUESTION.test(text.trim());
+  // a question to act on ("customers at risk of churning: log a complaint for each") is answered and acted on here too
+  const acting = !context?.entity_id && TASK.test(text.trim());
+  const asking = QUESTION.test(text.trim()) || acting;
   const answerIt = (q = text) => {
     if (q.trim().length < 3 || answering) return;
     setText(q);
     setAnswering(true);
     assistantUnderstand(q.trim(), context)
-      .then((out) => setAnswer({ q, insight: out.insight ?? null }))
+      .then((out) => setAnswer({ q, insight: out.insight ?? null, task: out.route === "task" ? out.task : undefined, journalId: out.journal_id }))
       .catch(() => setAnswer({ q, insight: null }))
       .finally(() => setAnswering(false));
   };
@@ -109,16 +112,23 @@ export default function AskBox({
           className="flex w-full items-center gap-3 rounded-xl border border-teal-500/40 bg-teal-500/10 p-3 text-left transition hover:bg-teal-500/20 disabled:opacity-60">
           <span className="text-2xl">💬</span>
           <span className="min-w-0 flex-1">
-            <span className="block text-[10px] font-bold uppercase tracking-wide text-teal-300">A question</span>
-            <span className="block text-sm font-semibold text-slate-100">{answering ? "Working it out from your data…" : "Answer it from your data"}</span>
-            <span className="block truncate text-xs text-slate-400">Counts, totals, trends, KPIs, predictions, any record - computed with what you may see</span>
+            <span className="block text-[10px] font-bold uppercase tracking-wide text-teal-300">{acting ? "A question to act on" : "A question"}</span>
+            <span className="block text-sm font-semibold text-slate-100">
+              {answering ? "Working it out from your data…" : acting ? "Find the records and do it for each one" : "Answer it from your data"}
+            </span>
+            <span className="block truncate text-xs text-slate-400">
+              {acting ? "Safe steps run by themselves. Money, endings, decisions and customer contact wait for your OK." : "Counts, totals, trends, KPIs, predictions, any record - computed with what you may see"}
+            </span>
           </span>
-          <span className="rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-bold text-white">Answer ↵</span>
+          <span className="rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-bold text-white">{acting ? "Go ↵" : "Answer ↵"}</span>
         </button>
       )}
       {answer && answer.q === text && (answer.insight
         ? <InsightAnswer insight={answer.insight} onAsk={(q) => answerIt(q)} />
         : <p className="text-xs text-slate-400">I couldn't answer that from your data - try naming what to count (“open tickets this week”), or pick an action below.</p>)}
+      {answer && answer.q === text && answer.task && answer.journalId !== undefined && (
+        <TaskPanel key={answer.journalId} task={answer.task} journalId={answer.journalId} autonomous={savedAutonomous()} />
+      )}
 
       {onProcess && PROCESS.test(text) && (
         <button
@@ -185,6 +195,9 @@ const PROCESS =
 // a question about the business (not "how do I ..." - that is an action to pick)
 const QUESTION =
   /^(?!how\s+(?:do|can|should|to)\b)(?:how\s+(?:many|much)|what|what's|which|who|whose|where|when|is|are|was|were|do|does|did|show|list|give\s+me|tell\s+me|top\s+\d+|total|average|any)\b|\?$/i;
+
+// a set of records and something to do to each ("... for each", "... to all customers who ...", "<question>: <do this>")
+const TASK = /\b(?:for|to|on)\s+(?:each|every|all)\b|\beach\s+of\s+them\b|\b(?:for|to)\s+them\b|^[^:?]{6,}[:?]\s*(?:please\s+)?(?:send|open|raise|log|create|add|assign|generate|offer|notify|remind|schedule|book|escalate|call|run|check)\b/i;
 
 const STOP = new Set(["a", "an", "the", "to", "for", "of", "on", "in", "and", "or", "with", "this", "that", "it", "is", "my", "me", "i", "please", "new"]);
 

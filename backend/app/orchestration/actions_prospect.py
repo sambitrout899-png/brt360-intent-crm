@@ -55,6 +55,9 @@ def build_int15_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         return {"segment": segment, "page_checked": True}
 
     def step1() -> dict[str, Any]:
+        from app.crm_core import contact_format
+
+        contact_format.clean({"name": name, "phone": phone, "email": email}, segment=segment)
         party = party_adapter.get_or_create_party(db, tenant_id, name, party_type="prospect")
         if email:
             party.email = email
@@ -66,8 +69,14 @@ def build_int15_steps(db: Session, tenant_id: int, execution_id: int, entities: 
             profile.segment = segment or profile.segment
             profile.account_status = profile.account_status or "prospect"
             page_service.save_values(db, tenant_id, "party", party, {k: v for k, v in details.items() if k not in ("name", "segment")})
+        # filled from the KYC provider: the verified details not typed over are kept, and the identity check is recorded
+        from app.crm_core import kyc_service
+
+        kyc = kyc_service.attach(db, tenant_id, party, entities.get("kyc_token"), typed=details)
         event_bus.publish(db, execution_id, "prospect.added", {"party_id": party.id, "name": party.name})
         out = {"party_id": party.id, "name": party.name, "party_type": party.party_type}
+        if kyc:
+            out["kyc"] = kyc
         if segment:
             out["segment"] = segment
         started = page_service.fire_event(db, tenant_id, execution_id, "party", party, "after_save", details.get("_page_key"), segment,
@@ -153,10 +162,22 @@ def check_products(db: Session, tenant_id: int, party: Party, products: list[tup
     return out
 
 
+# For now a lead carries one product of interest (a lead with several showed
+# only one of them on the lead). Set to False when multi-product leads return.
+LEAD_SINGLE_PRODUCT = True
+
+
+def one_lead_product(products: list[tuple[str, int]]) -> list[tuple[str, int]]:
+    if LEAD_SINGLE_PRODUCT and len(products) > 1:
+        raise ValueError("A lead can have only one product of interest - select a single product")
+    return products
+
+
 def select_lead_products(db: Session, tenant_id: int, products: list[tuple[str, int]]) -> list[tuple[str, int]]:
     """Record interest in catalog products without applying sales eligibility."""
     from app.models.catalog import OfferingStatus, ProductOffering
 
+    one_lead_product(products)
     rows = db.query(ProductOffering).filter(
         ProductOffering.tenant_id == tenant_id, ProductOffering.status != OfferingStatus.retired
     ).all()
@@ -170,6 +191,10 @@ def select_lead_products(db: Session, tenant_id: int, products: list[tuple[str, 
 
 
 def add_lead_products(db: Session, lead: Lead, products: list[tuple[str, int]]) -> list[dict[str, Any]]:
+    if LEAD_SINGLE_PRODUCT and products:
+        # the lead's product is replaced, not added to
+        db.query(LeadProduct).filter(LeadProduct.lead_id == lead.id, LeadProduct.offering_name != products[0][0]).delete(synchronize_session=False)
+        lead.interested_offering_name = products[0][0]
     existing = {p.offering_name.lower(): p for p in db.query(LeadProduct).filter(LeadProduct.lead_id == lead.id)}
     position = len(existing)
     for name, qty in products:
@@ -184,6 +209,20 @@ def add_lead_products(db: Session, lead: Lead, products: list[tuple[str, int]]) 
     if rows and not lead.interested_offering_name:
         lead.interested_offering_name = rows[0].offering_name
     return [{"offering_name": r.offering_name, "quantity": r.quantity} for r in rows]
+
+
+def party_region(db: Session, tenant_id: int, party: Party) -> str | None:
+    """Where the customer is - its own region, else its address's state, else its city - for a lead raised without one
+    (a lead page can make Region mandatory; a plan's "generate a lead for the new prospect" step never names it)."""
+    try:
+        values = page_service.record_values(db, tenant_id, "party", party)
+    except Exception:  # noqa: BLE001 - only a default
+        return None
+    for key in ("region", "state", "city"):
+        value = values.get(key)
+        if isinstance(value, str) and value.strip() and value.strip().upper() != "ALL":
+            return value.strip()
+    return None
 
 
 def build_int46_steps(db: Session, tenant_id: int, execution_id: int, entities: dict[str, Any]) -> list[SagaStep]:
@@ -201,16 +240,17 @@ def build_int46_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         b2c_order_service.guard(db, tenant_id, party, "lead")
         products = select_lead_products(db, tenant_id, normalize_products(entities.get("products")))
         segment = process_service.party_segment(party)
-        values = {**details, "source": entities.get("source") or details.get("source"), "region": entities.get("region") or details.get("region")}
+        region = entities.get("region") or details.get("region") or party_region(db, tenant_id, party)
+        values = {**details, "source": entities.get("source") or details.get("source"), "region": region}
         problems = page_service.validate(db, tenant_id, "lead", segment, values, execution_id=execution_id)
         if problems:
             raise ValueError("; ".join(problems))
-        state.update(party=party, products=products, segment=segment)
+        state.update(party=party, products=products, segment=segment, region=region)
         return {"party_id": party.id, "segment": segment, "products": [n for n, _ in products]}
 
     def step2() -> dict[str, Any]:
         party = state["party"]
-        region = entities.get("region") or details.get("region") or "ALL"
+        region = state.get("region") or "ALL"
         enrichment = lead_service.enrich_lead(party.name)
         lead = Lead(
             tenant_id=tenant_id, party_id=party.id, source=entities.get("source") or details.get("source") or "direct", region=region,

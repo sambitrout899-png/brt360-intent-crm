@@ -154,8 +154,12 @@ _CORE_TO_OM = {
 }
 
 
-def order_detail(db: Session, tenant_id: int, order: Order) -> OmOrderDetail:
-    d = db.query(OmOrderDetail).filter(OmOrderDetail.order_id == order.id).first()
+_UNREAD = object()
+
+
+def order_detail(db: Session, tenant_id: int, order: Order, known: Any = _UNREAD) -> OmOrderDetail:
+    """known: the detail already read (None: it has none yet) - a list of orders reads them all at once."""
+    d = db.query(OmOrderDetail).filter(OmOrderDetail.order_id == order.id).first() if known is _UNREAD else known
     if d is None:
         profile = db.query(OmCreditProfile).filter(OmCreditProfile.party_id == order.party_id).first()
         d = OmOrderDetail(tenant_id=tenant_id, order_id=order.id, order_number=f"SO-{order.id:06d}",
@@ -183,9 +187,11 @@ def _offering_name(db: Session, offering_id: int) -> str:
     return o.name if o else f"Product {offering_id}"
 
 
-def lines(db: Session, tenant_id: int, ctx_type: str, rec: Any, include_deleted: bool = True) -> list[OmLine]:
-    """Every line of the quote/order - the main product mirrored from the record itself."""
-    rows = db.query(OmLine).filter(OmLine.tenant_id == tenant_id, OmLine.context_type == ctx_type, OmLine.context_id == rec.id) \
+def lines(db: Session, tenant_id: int, ctx_type: str, rec: Any, include_deleted: bool = True, known: list[OmLine] | None = None) -> list[OmLine]:
+    """Every line of the quote/order - the main product mirrored from the record itself.
+    known: its lines already read (a list of orders reads them all at once), in line order."""
+    rows = list(known) if known is not None else \
+        db.query(OmLine).filter(OmLine.tenant_id == tenant_id, OmLine.context_type == ctx_type, OmLine.context_id == rec.id) \
         .order_by(OmLine.line_number, OmLine.id).all()
     fresh = not rows
     core_items = list(rec.items)
@@ -220,8 +226,46 @@ def lines(db: Session, tenant_id: int, ctx_type: str, rec: Any, include_deleted:
         for q in db.query(OmLine).filter(OmLine.context_type == "quote", OmLine.context_id == rec.quote_id,
                                          OmLine.core_item_id.is_(None), OmLine.action_code != "Delete").order_by(OmLine.line_number).all():
             rows.append(_copy_line(db, q, "order", rec.id, len(rows) + 1))
+    if (ctx_type == "quote" and known is None) or (fresh and ctx_type == "order" and rec.quote_id):
+        _one_time_lines(db, tenant_id, ctx_type, rec, rows)
     db.flush()
     return [r for r in rows if include_deleted or r.action_code != "Delete"]
+
+
+def _one_time_lines(db: Session, tenant_id: int, ctx_type: str, rec: Any, rows: list[OmLine]) -> None:
+    """What a quoted product's configuration charges once (a router, an installation - priced in the Product Modeller's
+    price sheet) as its own one-time line - on the quote, kept in step with each re-pricing, and on the order made from it.
+    Without it the one-time charges the configurator showed never reached the quote's totals or the order."""
+    from app.crm_core import product_config_service as pc
+    from app.models.product_config import QuoteItemConfig
+
+    quote_id = rec.id if ctx_type == "quote" else rec.quote_id
+    items = list(rec.items) if ctx_type == "quote" else db.query(QuoteItem).filter(QuoteItem.quote_id == quote_id).all()
+    if not items:
+        return
+    configs = {c.quote_item_id: c for c in db.query(QuoteItemConfig).filter(QuoteItemConfig.quote_item_id.in_([i.id for i in items]))}
+    for item in items:
+        config = configs.get(item.id)
+        amount = _r(float(pc.loads(config.price_breakdown_json).get("one_time") or 0)) if config is not None else 0.0
+        ref = f"OTC-{item.id}"
+        line = next((r for r in rows if r.integration_id == ref), None)
+        if amount <= 0:
+            if line is not None and ctx_type == "quote" and line.action_code != "Delete":
+                line.action_code = "Delete"  # re-priced without one-time charges
+            continue
+        qty = item.quantity or 1
+        if line is None:
+            line = OmLine(tenant_id=tenant_id, context_type=ctx_type, context_id=rec.id, line_number=len(rows) + 1,
+                          product_name=f"{_offering_name(db, item.product_offering_id)} - one-time charges",
+                          product_offering_id=item.product_offering_id, kind="one_time", price_type="one_time",
+                          quantity=qty, list_price=amount, net_price=amount, discount_pct=0.0, action_code="Add",
+                          status="open" if ctx_type == "order" else "pending", integration_id=ref)
+            db.add(line)
+            rows.append(line)
+        elif ctx_type == "quote":
+            line.quantity, line.list_price, line.net_price = qty, amount, amount
+            if line.action_code == "Delete":
+                line.action_code = "Add"
 
 
 def _copy_line(db: Session, src: OmLine, ctx_type: str, ctx_id: int, number: int, action: str | None = None) -> OmLine:
@@ -385,7 +429,7 @@ def discount_line(db: Session, tenant_id: int, ctx_type: str, rec: Any, ref: Any
 
 
 def line_out(line: OmLine) -> dict[str, Any]:
-    return {"id": line.id, "line_number": line.line_number, "product_name": line.product_name, "kind": line.kind,
+    return {"id": line.id, "line_number": line.line_number, "parent_id": line.parent_id, "product_name": line.product_name, "kind": line.kind,
             "price_type": line.price_type, "quantity": line.quantity, "list_price": line.list_price, "discount_pct": line.discount_pct,
             "discount_amount": line.discount_amount, "discount_reason": line.discount_reason, "net_price": line.net_price,
             "extended": _r(line.net_price * line.quantity), "action_code": line.action_code, "status": line.status,
@@ -395,15 +439,16 @@ def line_out(line: OmLine) -> dict[str, Any]:
             "note": line.note, "revised_line_id": line.revised_line_id}
 
 
-def totals(db: Session, tenant_id: int, ctx_type: str, rec: Any) -> dict[str, Any]:
-    rows = lines(db, tenant_id, ctx_type, rec, include_deleted=False)
+def totals(db: Session, tenant_id: int, ctx_type: str, rec: Any, known_lines: list[OmLine] | None = None,
+           detail: OmOrderDetail | None = None) -> dict[str, Any]:
+    rows = lines(db, tenant_id, ctx_type, rec, include_deleted=False, known=known_lines)
     recurring = _r(sum(r.net_price * r.quantity for r in rows if r.price_type == "recurring"))
     one_time = _r(sum(r.net_price * r.quantity for r in rows if r.price_type == "one_time"))
     usage = _r(sum(r.net_price * r.quantity for r in rows if r.price_type == "usage"))
     discount = _r(sum((r.list_price - r.net_price) * r.quantity for r in rows if not r.core_item_id))
     freight = tax = tax_recurring = 0.0
     if ctx_type == "order":
-        d = order_detail(db, tenant_id, rec)
+        d = detail if detail is not None else order_detail(db, tenant_id, rec)
         freight, tax, tax_recurring = d.freight, d.tax_amount, d.tax_recurring
     return {"recurring": recurring, "one_time": one_time, "usage": usage, "line_discounts": discount, "freight": _r(freight),
             "tax": _r(tax), "tax_recurring": _r(tax_recurring), "due_now": _r(one_time + freight + tax),
@@ -621,9 +666,24 @@ def exposure(db: Session, tenant_id: int, party_id: int, exclude_order: int | No
 
 
 def credit_check(db: Session, tenant_id: int, party_id: int, amount: float, ctx_type: str = "order", ctx_id: int | None = None) -> OmCreditCheck:
+    """The credit decision - kept for good: an order's decision stands (whenever it is asked again) until what
+    it rested on changes - the limit, a hold, the exposure or a larger amount - and it is never lost with an
+    action that fails after it (orchestrator.keep_durable)."""
     profile = credit_profile(db, tenant_id, party_id)
     exp = exposure(db, tenant_id, party_id, ctx_id if ctx_type == "order" else None)
     limit = profile.credit_limit if profile else 0.0
+    if ctx_type == "order" and ctx_id:
+        # one check per order: its feasibility and its on-account / PO payment ask the same question - the answer
+        # stands, unless what it rested on changed (limit, hold, exposure, amount) (CRM-FEAT-001)
+        recent = (db.query(OmCreditCheck).filter(OmCreditCheck.tenant_id == tenant_id, OmCreditCheck.party_id == party_id,
+                                                 OmCreditCheck.context_type == "order", OmCreditCheck.context_id == ctx_id)
+                  .order_by(OmCreditCheck.id.desc()).first())
+        held = bool(profile is not None and profile.on_hold)
+        if (recent is not None and (recent.amount or 0) >= _r(amount) - 0.01
+                and abs((recent.credit_limit or 0) - limit) < 0.01 and abs((recent.exposure or 0) - exp) < 0.01
+                and held == (recent.result == "declined" and "on hold" in (recent.reason or ""))
+                and (profile is not None or recent.result == "review")):
+            return recent
     total = _r(exp + amount)
     if profile is None:
         result, reason = "review", "No credit line on file for this customer - a credit manager must review"
@@ -635,10 +695,14 @@ def credit_check(db: Session, tenant_id: int, party_id: int, amount: float, ctx_
         result, reason = "review", f"Exposure {total:,.2f} is just over the {limit:,.2f} limit"
     else:
         result, reason = "declined", f"Exposure {total:,.2f} is over the {limit:,.2f} credit limit"
-    row = OmCreditCheck(tenant_id=tenant_id, party_id=party_id, context_type=ctx_type, context_id=ctx_id, amount=_r(amount), exposure=exp,
-                        credit_limit=limit, result=result, reason=reason)
+    values = {"tenant_id": tenant_id, "party_id": party_id, "context_type": ctx_type, "context_id": ctx_id, "amount": _r(amount),
+              "exposure": exp, "credit_limit": limit, "result": result, "reason": reason, "created_at": utcnow()}
+    row = OmCreditCheck(**values)
     db.add(row)
     db.flush()
+    from app.db import keep_durable
+
+    keep_durable(db, OmCreditCheck, values)  # the decision outlives an action that fails after it (orchestrator.run_saga)
     return row
 
 
@@ -798,6 +862,7 @@ def submit(
     actor_user_id: int | None = None, reasoning: str = "",
 ) -> dict[str, Any]:
     from app.crm_core import approval_service
+    from app.models.approval import ApprovalChainTemplate
 
     d = order_detail(db, tenant_id, order)
     rows = lines(db, tenant_id, "order", order, include_deleted=False)
@@ -847,7 +912,12 @@ def submit(
                 "waiting_for": approval_service.waiting_for(instance),
                 "why": f"the approval rule '{instance.template.name}' covers a {top:g}% discount",
                 "warnings": [i["text"] for i in result["issues"]]}
-    if any(not r.core_item_id and r.discount_pct > APPROVAL_DISCOUNT_PCT for r in rows) and actor_role not in ("admin",):
+    # BRT's built-in limit - only for a tenant with no order-discount rule of its own. With rules, they decide alone:
+    # a discount no rule covers is within authority (before, it was parked "awaiting approval" with no approval to decide)
+    own_rules = db.query(ApprovalChainTemplate.id).filter(ApprovalChainTemplate.tenant_id == tenant_id,
+                                                          ApprovalChainTemplate.entity_type == "om_order",
+                                                          ApprovalChainTemplate.is_active.is_(True)).first() is not None
+    if not own_rules and any(not r.core_item_id and r.discount_pct > APPROVAL_DISCOUNT_PCT for r in rows) and actor_role not in ("admin",):
         d.om_status = "awaiting_approval"
         for r in rows:
             r.status = "awaiting_approval"
@@ -949,8 +1019,12 @@ def cancel(db: Session, tenant_id: int, order: Order, reason: str) -> dict[str, 
     if order.status in (OrderStatus.created, OrderStatus.pending_approval):
         order.status = OrderStatus.cancelled
     db.flush()
+    from app import capabilities
+
+    # Material Management: the order's reservations go back, what went out and wasn't installed is returned
+    materials = capabilities.service("materials.order_event")(db, tenant_id, order, "cancelled", source="order cancelled")
     return {"order_number": d.order_number, "revision": d.revision, "om_status": d.om_status, "cancel_reason": d.cancel_reason,
-            "payments_voided": voided}
+            "payments_voided": voided, **({"materials": materials["note"]} if materials else {})}
 
 
 _CHANGE = re.compile(
@@ -1181,7 +1255,7 @@ def deliver(db: Session, tenant_id: int, order: Order, shipment_number: str = ""
         t = totals(db, tenant_id, "order", order)
         already = any(r.kind == "deliver_bill" for r in db.query(OmOrderRevision).filter(OmOrderRevision.order_id == order.id).all())
         if t["due_now"] > 0 and not already:
-            account = order_adapter.get_or_create_billing_account(db, tenant_id, order.party_id)
+            account = order_adapter.billing_account_of(db, order)
             order_adapter.apply_billing_adjustment(db, account.id, order.id, t["due_now"],
                                                    f"{d.order_number}: equipment and one-time charges (incl. freight and tax)")
             for p in payments(db, tenant_id, order):
@@ -1233,7 +1307,7 @@ def return_items(db: Session, tenant_id: int, order: Order, product: str, quanti
     credit = 0.0
     if refund:
         credit = _r(line.net_price * qty)
-        account = order_adapter.get_or_create_billing_account(db, tenant_id, order.party_id)
+        account = order_adapter.billing_account_of(db, order)
         order_adapter.apply_billing_adjustment(db, account.id, order.id, -credit, f"Return of {qty:g} x {line.product_name} on {d.order_number}")
     _history(db, line, d.revision, "returned", "", f"{qty:g} returned ({reason})")
     line.status = "returned" if qty >= line.shipped_qty else line.status
@@ -1341,7 +1415,7 @@ def resume(db: Session, tenant_id: int, order: Order) -> dict[str, Any]:
     if order.status != OrderStatus.suspended:
         raise ValueError(f"Order {order.id} is {order.status.value} - only a suspended service resumes")
     order_adapter.set_order_status(db, order.id, OrderStatus.active)
-    account = order_adapter.get_or_create_billing_account(db, tenant_id, order.party_id)
+    account = order_adapter.billing_account_of(db, order)
     order_adapter.set_billing_account_status(db, account.id, "active")
     sla_service.complete_clock(db, tenant_id, "suspension_grace", "order", order.id)
     d = order_detail(db, tenant_id, order)
@@ -1368,6 +1442,7 @@ def order_view(db: Session, tenant_id: int, order: Order) -> dict[str, Any]:
     return {
         "order_id": order.id, "order_number": d.order_number, "revision": d.revision, "order_class": d.order_class, "om_status": d.om_status,
         "status": order.status.value, "order_type": order.order_type.value, "party_id": order.party_id, "party_name": party.name if party else None,
+        **_abo_of(db, tenant_id, order),
         "quote_id": order.quote_id, "requested_date": d.requested_date, "ship_to_name": d.ship_to_name, "ship_to_address": d.ship_to_address,
         "ship_region": d.ship_region, "shipping_method": method.name if method else None, "carrier": d.carrier, "shipping_terms": d.shipping_terms,
         "payment_terms": d.payment_terms, "hold": d.hold, "hold_reason": d.hold_reason, "cancel_reason": d.cancel_reason,
@@ -1391,14 +1466,26 @@ def order_view(db: Session, tenant_id: int, order: Order) -> dict[str, Any]:
     }
 
 
+def _abo_of(db: Session, tenant_id: int, order: Order) -> dict[str, Any]:
+    """O -> A: an asset-based order's action (Modify, Suspend, ...) and the asset it changes."""
+    from app.crm_core import abo_service
+
+    found = abo_service.order_actions(db, tenant_id, [order.id]).get(order.id)
+    return {"order_action": found[0], "asset_id": found[1]} if found else {}
+
+
 def _b2c_view(db: Session, tenant_id: int, order: Order, d: OmOrderDetail) -> dict[str, Any]:
     from app.crm_core import b2c_order_service as b2c
     from app.models.feasibility import FeasibilityAssessment
 
     assessment = db.query(FeasibilityAssessment).filter(FeasibilityAssessment.tenant_id == tenant_id, FeasibilityAssessment.order_id == order.id) \
         .order_by(FeasibilityAssessment.id.desc()).first()
+    from app.crm_core import b2c_journey
+
     return {"channel": d.channel, "channel_label": b2c.CHANNELS.get(d.channel or "", d.channel), "channel_reference": d.channel_reference,
             "installation_address": d.installation_address, "channel_timeline": b2c.timeline(db, tenant_id, order_id=order.id),
+            # the consumer order journey (eTOM), when the order is on it - its stages, the next step, what was reserved
+            "journey": b2c_journey.view(db, tenant_id, order),
             "feasibility": None if assessment is None else {
                 "outcome": assessment.outcome.value, "checked_at": assessment.created_at,
                 "checks": [{"check": r.check_type_name, "outcome": r.outcome.value, "detail": r.detail} for r in assessment.results]}}

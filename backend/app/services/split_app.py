@@ -19,7 +19,7 @@ from app import service
 
 # name -> title; each has app/services/<name>.py with PREFIXES and routers()
 SERVICES = {"training": "Training", "bim": "BIM", "product": "Products", "metadata": "Metadata", "intent": "Intents",
-            "flow": "Flow Studio", "notification": "Notifications"}
+            "flow": "Flow Studio", "notification": "Notifications", "materials": "Materials"}
 CORE = "core"  # app/services/core.py: routers() only - it answers every /api path the others don't claim
 
 

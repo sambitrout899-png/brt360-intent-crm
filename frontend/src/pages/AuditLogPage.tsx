@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { auditFeed, auditStory, downloadFile, intentCatalog, type AuditFeed, type AuditItem, type AuditStory } from "../api/client";
+import { auditFeed, auditStory, downloadFile, flowRunEntry, intentCatalog, type AuditFeed, type AuditItem, type AuditStory, type FlowRunStory } from "../api/client";
+import { FlowRunStoryView } from "../components/FlowRunHistory";
 import type { EntityType } from "../api/types";
 import { humanizeCodes } from "../intentLabels";
 import { useIntentRefresh, useWorkspace } from "../workspace";
@@ -8,7 +9,11 @@ const STATUS: Record<string, { label: string; dot: string; chip: string; icon: s
   done: { label: "Done", dot: "bg-emerald-400", chip: "bg-emerald-500/15 text-emerald-300", icon: "✓" },
   review: { label: "Needs review", dot: "bg-amber-400", chip: "bg-amber-500/15 text-amber-300", icon: "!" },
   failed: { label: "Failed", dot: "bg-red-500", chip: "bg-red-500/15 text-red-300", icon: "✕" },
+  waiting: { label: "Waiting", dot: "bg-sky-400", chip: "bg-sky-500/15 text-sky-300", icon: "⏳" },
+  undone: { label: "Undone", dot: "bg-amber-400", chip: "bg-amber-500/15 text-amber-300", icon: "↶" },
+  skipped: { label: "Did not apply", dot: "bg-slate-500", chip: "bg-slate-700/60 text-slate-300", icon: "–" },
 };
+const KINDS: [string, string][] = [["", "Actions and flows"], ["actions", "Actions only"], ["flows", "Flow runs only"]];
 const PERIODS: [number, string][] = [[1, "24 hours"], [7, "7 days"], [30, "30 days"], [90, "90 days"], [0, "All time"]];
 const OPENABLE = new Set(["party", "lead", "opportunity", "quote", "order"]);
 const SELECT = "rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-sky-500";
@@ -51,7 +56,8 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   );
 }
 
-function Story({ s, onRecord, onRerun, onFilterRecord }: { s: AuditStory; onRecord: (t: string, id: number) => void; onRerun: () => void; onFilterRecord: (r: string) => void }) {
+function Story({ s, onRecord, onRerun, onFilterRecord, onOpenFlowRun }: { s: AuditStory; onRecord: (t: string, id: number) => void; onRerun: () => void; onFilterRecord: (r: string) => void;
+  onOpenFlowRun: (key: string) => void }) {
   const st = STATUS[s.status] ?? STATUS.review;
   const [raw, setRaw] = useState(false);
   return (
@@ -166,6 +172,24 @@ function Story({ s, onRecord, onRerun, onFilterRecord }: { s: AuditStory; onReco
         )}
       </Section>
 
+      {(s.flow_runs?.length ?? 0) > 0 && (
+        <Section title={`Flows it set off · ${s.flow_runs!.length}`}>
+          <ul className="space-y-1">
+            {s.flow_runs!.map((f) => (
+              <li key={f.key}>
+                <button type="button" onClick={() => onOpenFlowRun(f.key)} className="flex w-full items-start gap-2 rounded-md px-2 py-1 text-left text-xs hover:bg-slate-800">
+                  <span className={`mt-1 h-2 w-2 shrink-0 rounded-full ${(STATUS[f.status] ?? STATUS.done).dot}`} />
+                  <span className="min-w-0">
+                    <span className="font-semibold text-slate-200">🔀 {f.flow_name}</span> <span className="text-slate-500">· {f.trigger}</span>
+                    <span className="block truncate text-slate-400">{f.summary}</span>
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
+
       {s.records.length > 0 && (
         <Section title="Records it touched">
           <div className="flex flex-wrap gap-1.5">
@@ -229,13 +253,16 @@ export default function AuditLogPage() {
   const [userId, setUserId] = useState("");
   const [channel, setChannel] = useState("");
   const [record, setRecord] = useState("");
+  const [kind, setKind] = useState("");
   const [feed, setFeed] = useState<AuditFeed | null>(null);
   const [items, setItems] = useState<AuditItem[]>([]);
-  const [selected, setSelected] = useState<number | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
   const [story, setStory] = useState<AuditStory | null>(null);
+  const [flowStory, setFlowStory] = useState<FlowRunStory | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const filters = { q: q || undefined, days: days || undefined, status: status || undefined, code: code || undefined, user_id: userId ? Number(userId) : undefined, channel: channel || undefined, record: record || undefined };
+  const filters = { q: q || undefined, days: days || undefined, status: status || undefined, code: code || undefined, user_id: userId ? Number(userId) : undefined,
+    channel: channel || undefined, record: record || undefined, kind: kind || undefined };
   const key = JSON.stringify(filters);
 
   const load = useCallback(() => {
@@ -244,7 +271,7 @@ export default function AuditLogPage() {
       .then((f) => {
         setFeed(f);
         setItems(f.items);
-        setSelected((cur) => (cur && f.items.some((i) => i.id === cur) ? cur : f.items[0]?.id ?? null));
+        setSelected((cur) => (cur && f.items.some((i) => i.key === cur) ? cur : f.items[0]?.key ?? null));
       })
       .finally(() => setLoading(false));
   }, [key]);
@@ -258,12 +285,17 @@ export default function AuditLogPage() {
   }, [load, q]);
   useIntentRefresh(load);
   useEffect(() => {
-    if (selected !== null) auditStory(selected).then(setStory).catch(() => setStory(null));
+    setStory(null);
+    setFlowStory(null);
+    if (selected === null) return;
+    // a flow run ("f7") or an intent run ("12")
+    if (selected.startsWith("f")) flowRunEntry(Number(selected.slice(1)), true).then(setFlowStory).catch(() => setFlowStory(null));
+    else auditStory(Number(selected)).then(setStory).catch(() => setStory(null));
   }, [selected]);
 
   const more = () => auditFeed({ ...filters, limit: 60, offset: items.length }).then((f) => setItems((cur) => [...cur, ...f.items]));
-  const clear = () => (setQ(""), setStatus(""), setCode(""), setUserId(""), setChannel(""), setRecord(""));
-  const anyFilter = q || status || code || userId || channel || record;
+  const clear = () => (setQ(""), setStatus(""), setCode(""), setUserId(""), setChannel(""), setRecord(""), setKind(""));
+  const anyFilter = q || status || code || userId || channel || record || kind;
   const openRecord = (t: string, id: number) => OPENABLE.has(t) && ws.openRecord(t as EntityType, id);
 
   const exportCsv = () => {
@@ -299,7 +331,7 @@ export default function AuditLogPage() {
       <div className="flex flex-wrap items-end gap-3">
         <div className="flex-1">
           <h1 className="text-2xl font-bold text-slate-100">Audit trail</h1>
-          <p className="mt-1 text-sm text-slate-400">Everything anyone asked the CRM to do - who, when, what it understood, every step it took and what it changed.</p>
+          <p className="mt-1 text-sm text-slate-400">Everything anyone asked the CRM to do - who, when, what it understood, every step it took and what it changed - and every run of every flow, however it ended.</p>
         </div>
         <button type="button" onClick={() => exportFile("pdf")} disabled={!items.length} className="rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-40">
           📄 PDF report
@@ -316,13 +348,15 @@ export default function AuditLogPage() {
       </div>
 
       {s && (
-        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-7">
           <Stat label="Actions" value={s.total.toLocaleString()} onClick={() => setStatus("")} active={!status} />
           <Stat label="Done" value={s.done.toLocaleString()} tone="text-emerald-300" onClick={() => setStatus("done")} active={status === "done"} />
           <Stat label="Needs review" value={s.review.toLocaleString()} tone={s.review ? "text-amber-300" : undefined} onClick={() => setStatus("review")} active={status === "review"} />
           <Stat label="Failed" value={s.failed.toLocaleString()} tone={s.failed ? "text-red-300" : undefined} onClick={() => setStatus("failed")} active={status === "failed"} />
           <Stat label="Straight through" value={s.automation === null ? "—" : `${s.automation}%`} />
           <Stat label="Average time" value={ms(s.avg_ms)} />
+          <Stat label="Flow runs" value={`${(s.flows ?? 0).toLocaleString()}${s.flows_failed ? ` · ${s.flows_failed} failed` : ""}`}
+            tone={s.flows_failed ? "text-red-300" : undefined} onClick={() => setKind(kind === "flows" ? "" : "flows")} active={kind === "flows"} />
         </div>
       )}
 
@@ -336,13 +370,23 @@ export default function AuditLogPage() {
             </option>
           ))}
         </select>
+        <select value={kind} onChange={(e) => setKind(e.target.value)} className={SELECT}>
+          {KINDS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+        </select>
         <select value={code} onChange={(e) => setCode(e.target.value)} className={SELECT}>
-          <option value="">All actions</option>
-          {feed?.facets.actions.filter((a) => a.code).map((a) => (
-            <option key={a.code} value={a.code ?? ""}>
-              {a.icon} {a.label} ({a.count})
-            </option>
-          ))}
+          <option value="">All actions and flows</option>
+          <optgroup label="Actions">
+            {feed?.facets.actions.filter((a) => a.code).map((a) => (
+              <option key={a.code} value={a.code ?? ""}>
+                {a.icon} {a.label} ({a.count})
+              </option>
+            ))}
+          </optgroup>
+          {(feed?.facets.flows?.length ?? 0) > 0 && (
+            <optgroup label="Flows">
+              {feed!.facets.flows!.map((f) => <option key={f.code} value={f.code}>🔀 {f.label.replace(/^Flow: /, "")} ({f.count})</option>)}
+            </optgroup>
+          )}
         </select>
         <select value={userId} onChange={(e) => setUserId(e.target.value)} className={SELECT}>
           <option value="">Everyone</option>
@@ -391,8 +435,8 @@ export default function AuditLogPage() {
                 {list.map((i) => {
                   const st = STATUS[i.status] ?? STATUS.review;
                   return (
-                    <button key={i.id} type="button" onClick={() => setSelected(i.id)}
-                      className={`flex w-full gap-3 rounded-xl border px-3 py-2.5 text-left transition ${selected === i.id ? "border-sky-500/60 bg-sky-500/10" : "border-slate-800 bg-slate-900/50 hover:border-slate-700"}`}>
+                    <button key={i.key} type="button" onClick={() => setSelected(i.key)}
+                      className={`flex w-full gap-3 rounded-xl border px-3 py-2.5 text-left transition ${selected === i.key ? "border-sky-500/60 bg-sky-500/10" : "border-slate-800 bg-slate-900/50 hover:border-slate-700"}`}>
                       <span className="relative mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-800 text-sm">
                         {i.icon}
                         <span className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-slate-950 ${st.dot}`} />
@@ -400,6 +444,7 @@ export default function AuditLogPage() {
                       <span className="min-w-0 flex-1">
                         <span className="flex items-center gap-2">
                           <span className="truncate text-sm font-semibold text-slate-100">{i.label}</span>
+                          {i.kind === "flow" && <span className="rounded bg-violet-500/15 px-1.5 text-[10px] font-semibold text-violet-300">flow</span>}
                           {i.status !== "done" && <span className={`rounded px-1.5 text-[10px] font-semibold ${st.chip}`}>{st.label}</span>}
                           <span className="ml-auto shrink-0 text-[11px] text-slate-500">{time(i.at)}</span>
                         </span>
@@ -436,8 +481,11 @@ export default function AuditLogPage() {
         {/* ---------------- the story */}
         <div className="lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:self-start lg:overflow-y-auto">
           <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-            {story ? (
-              <Story s={story} onRecord={openRecord} onFilterRecord={setRecord} onRerun={() => story.rerun && ws.runIntent(story.rerun.code, story.rerun.entities)} />
+            {flowStory ? (
+              <FlowRunStoryView s={flowStory} onOpenRun={(id) => setSelected(`f${id}`)} />
+            ) : story ? (
+              <Story s={story} onRecord={openRecord} onFilterRecord={setRecord} onOpenFlowRun={setSelected}
+                onRerun={() => story.rerun && ws.runIntent(story.rerun.code, story.rerun.entities)} />
             ) : (
               <p className="text-sm text-slate-500">Pick an action to see its full story.</p>
             )}

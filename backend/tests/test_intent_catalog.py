@@ -165,8 +165,8 @@ def test_prepare_prechecks_blockers_and_offers_the_fix(client):
     # INT-06's quote: the only quote awaiting approval is guessed
     body, fields = _prepare(client, "INT-06")
     assert fields["quote_id"]["value"] == quote_id and fields["quote_id"]["origin"] == "guess"
-    assert fields["decision"]["value"] == "approve"
-    assert body["ready"], body
+    assert fields["decision"]["value"] in (None, "")  # the approver chooses - nothing pre-selected (CRM-BUG-012)
+    assert not body["ready"] and "decision" in body["missing"] and not body["blockers"], body  # only the decision is left
 
 
 def test_results_show_records_and_next_steps(client):

@@ -3,6 +3,7 @@ import { agentAnnotate, agentPlan, agentRun } from "../../api/client";
 import type { Conflict } from "../../api/conflictTypes";
 import type { AgentPlan, AgentRun, AgentStep, IntentDef } from "../../api/types";
 import { notifyIntentExecuted } from "../../workspace";
+import { Modal } from "../ui/Overlay";
 import BuildFromScratch from "./BuildFromScratch";
 import ConflictsPanel from "./ConflictsPanel";
 import { ImpactDetails } from "./ImpactPreview";
@@ -50,6 +51,8 @@ export default function AgentPanel({
   const [steps, setSteps] = useState<AgentStep[]>(initialPlan?.steps ?? []);
   const [planner, setPlanner] = useState<AgentPlan["planner"] | null>(initialPlan?.planner ?? null);
   const [notes, setNotes] = useState<string[]>(initialPlan?.notes ?? []);
+  // what the goal planner read (the customer's stage) and added; a plan with added steps waits for "Accept & run"
+  const [agentInfo, setAgentInfo] = useState<AgentPlan["agent"]>(initialPlan?.agent ?? null);
   const [outcome, setOutcome] = useState<{ key: string; run: AgentRun } | null>(null);
   const [busy, setBusy] = useState<"" | "plan" | "rehearse" | "execute">("");
   const [error, setError] = useState("");
@@ -76,7 +79,9 @@ export default function AgentPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const stepsIn = (list: AgentStep[] = steps) => list.map((s) => ({ intent_type: s.intent_type, entities: s.entities, text: s.text }));
+  const stepsIn = (list: AgentStep[] = steps) => list.map((s) => ({ intent_type: s.intent_type, entities: s.entities, text: s.text,
+    ...(s.added ? { added: true, why: s.why } : {}) }));
+  const addedSteps = steps.filter((s) => s.added);
   const planKey = JSON.stringify(stepsIn());
   const rehearsed = outcome?.key === planKey && outcome.run.status === "rehearsed";
   const run = outcome?.key === planKey ? outcome.run : null;
@@ -103,6 +108,7 @@ export default function AgentPanel({
       setSteps(plan.steps);
       setPlanner(plan.planner);
       setNotes(plan.notes ?? []);
+      setAgentInfo(plan.agent ?? null);
       setPlanScan({ conflicts: plan.conflicts ?? [], can_settle: !!plan.can_settle });
       setOutcome(null);
     }
@@ -139,7 +145,9 @@ export default function AgentPanel({
       }
       if (!mounted.current) return;
       if (autonomous && mode === "rehearse" && result.status === "rehearsed") {
-        await go("execute", list);
+        // the autonomy policy: only a plan of safe steps runs on its own - the rest waits for the Run click;
+        // a plan the agent added steps to waits too: you see the chain it worked out, then accept it
+        if (list.every((s) => s.risk !== "confirm") && !list.some((s) => s.added)) await go("execute", list);
       } else if (autonomous && mode === "rehearse" && result.stopped?.repairs?.length === 1 && repairsUsed.current < 2) {
         repairsUsed.current += 1;
         const repair = result.stopped.repairs[0];
@@ -243,8 +251,25 @@ export default function AgentPanel({
       {steps.length > 0 && (
         <div className="space-y-2">
           <p className="text-xs font-bold uppercase tracking-wide text-slate-500">
-            The plan · {steps.length} step{steps.length > 1 ? "s" : ""} · planned by {planner === "ai" ? "your AI model" : planner === "memory" ? "memory - the plan that worked last time" : "the built-in rules"}
+            The plan · {steps.length} step{steps.length > 1 ? "s" : ""} · planned by {planner === "ai" ? "your AI model" : planner === "memory" ? "memory - the plan that worked last time" : planner === "goal" ? "the agent, from where the customer stands" : "the built-in rules"}
           </p>
+          {agentInfo && (agentInfo.customer || addedSteps.length > 0 || agentInfo.found.length > 0 || (agentInfo.notes ?? []).length > 0) && (
+            <div className="rounded-lg border border-sky-500/30 bg-sky-500/[0.06] px-3 py-2 text-xs text-sky-100">
+              {agentInfo.customer && (
+                <p>
+                  🧭 <b>{agentInfo.customer}</b>
+                  {Object.keys(agentInfo.stages).length > 0 && <> - {Object.entries(agentInfo.stages).map(([k, v]) => `${k} ${v.replace(/_/g, " ")}`).join(" · ")}</>}
+                </p>
+              )}
+              {agentInfo.found.length > 0 && <p className="text-sky-200/80">Uses {agentInfo.found.join(", ")}.</p>}
+              {(agentInfo.notes ?? []).map((n) => <p key={n} className="text-amber-200">❓ {n}.</p>)}
+              {addedSteps.length > 0 && (
+                <p className="mt-0.5 text-amber-200">
+                  ✚ I added {addedSteps.length} step{addedSteps.length > 1 ? "s" : ""} you didn't name ({addedSteps.map((s) => s.n).join(", ")}) so the request can go through - check them, then rehearse and run.
+                </p>
+              )}
+            </div>
+          )}
           {notes.length > 0 && (
             <ul className="space-y-1 rounded-lg border border-slate-800 bg-slate-950/40 px-3 py-2 text-xs text-slate-400">
               {notes.map((n) => (
@@ -261,7 +286,10 @@ export default function AgentPanel({
                   <span className="text-xl">{s.icon}</span>
                   <div className="min-w-0 flex-1">
                     {s.intent_type ? (
-                      <p className="text-sm font-semibold text-slate-100">{s.label}</p>
+                      <p className="text-sm font-semibold text-slate-100">
+                        {s.label}
+                        {s.added && <span className="ml-2 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-300" title={s.why}>✚ added by the agent</span>}
+                      </p>
                     ) : (
                       <select
                         value=""
@@ -276,7 +304,8 @@ export default function AgentPanel({
                         ))}
                       </select>
                     )}
-                    <p className="text-xs text-slate-500">“{s.text}”</p>
+                    {s.added ? <p className="text-xs text-amber-200/80">{s.why}</p> : <p className="text-xs text-slate-500">“{s.text}”</p>}
+                    {s.found && s.found.length > 0 && <p className="text-[11px] text-sky-300">↳ uses the customer's {s.found.join(", ")}</p>}
                     {Object.values(s.entities).some((v) => v !== "" && v !== null) && (
                       <div className="mt-1.5 flex flex-wrap gap-1.5">
                         {Object.entries(s.entities).filter(([, v]) => v !== "" && v !== null).map(([k, v]) => (
@@ -388,6 +417,14 @@ export default function AgentPanel({
               </span>
             )}
             {!rehearsed && run?.status !== "done" && <span className="text-xs text-slate-500">Rehearse first - then you can run it.</span>}
+            {autonomous && rehearsed && addedSteps.length > 0 && !steps.some((s) => s.risk === "confirm") && (
+              <span className="text-xs text-amber-300">Waiting for you to accept the {addedSteps.length} step{addedSteps.length > 1 ? "s" : ""} I added.</span>
+            )}
+            {autonomous && rehearsed && steps.some((s) => s.risk === "confirm") && (
+              <span className="text-xs text-amber-300" title={steps.filter((s) => s.risk === "confirm").map((s) => `Step ${s.n}: ${s.risk_reason}`).join("\n")}>
+                Waiting for your OK - {steps.filter((s) => s.risk === "confirm").map((s) => `step ${s.n} ${s.risk_reason}`).join("; ")}.
+              </span>
+            )}
             <button
               type="button"
               onClick={() => go("rehearse")}
@@ -402,7 +439,7 @@ export default function AgentPanel({
               disabled={!rehearsed || busy !== ""}
               className="rounded-lg bg-emerald-600 px-5 py-2 text-sm font-bold text-white shadow-lg shadow-emerald-900/40 hover:bg-emerald-500 disabled:opacity-40"
             >
-              {busy === "execute" ? "Working…" : "▶ Run all steps"}
+              {busy === "execute" ? "Working…" : addedSteps.length > 0 ? "✓ Accept & run all steps" : "▶ Run all steps"}
             </button>
           </div>
         </div>
@@ -414,46 +451,47 @@ export default function AgentPanel({
       {asking && (() => {
         const s = steps.find((x) => x.n === asking.n);
         if (!s?.intent_type) return null;
+        const fromEarlier = s.needs.filter((x) => x.from_step !== null);
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setAsking(null)}>
-            <div className="max-h-[92vh] w-full max-w-3xl space-y-3 overflow-y-auto" onClick={(e) => e.stopPropagation()}>
-              <div className="rounded-xl border border-violet-500/30 bg-slate-900 px-4 py-3 text-sm text-slate-200">
-                <b>Step {s.n} of {steps.length}</b> - {asking.note ?? "a few details before I go on. I filled in what I could; anything marked red is still needed."}
-                <span className="block text-xs text-slate-400">
-                  {asking.then === "execute" ? "Then the run carries on." : "Then the rehearsal carries on - nothing is kept."}
-                  {s.needs.some((x) => x.from_step !== null) &&
-                    ` ${s.needs.filter((x) => x.from_step !== null).map((x) => nice(x.field)).join(", ")} come${s.needs.filter((x) => x.from_step !== null).length > 1 ? "" : "s"} from an earlier step.`}
-                </span>
-              </div>
-              <IntentForm
-                key={`${s.n}-${s.intent_type}`}
-                code={s.intent_type}
-                initialEntities={s.entities}
-                text={s.text}
-                supplied={s.needs.filter((x) => x.from_step !== null).map((x) => x.field)}
-                onDone={() => setAsking(null)}
-                onCancel={() => setAsking(null)}
-                onUse={(entities, complete) => applyValues(s.n, entities, complete)}
-              />
-            </div>
-          </div>
+          <Modal
+            onClose={() => setAsking(null)}
+            icon={s.icon}
+            title={<>Step {s.n} of {steps.length} · {s.label}</>}
+            subtitle={
+              <>
+                {asking.note ?? "A few details before I go on. I filled in what I could; anything marked red is still needed."}{" "}
+                {asking.then === "execute" ? "Then the run carries on." : "Then the rehearsal carries on - nothing is kept."}
+                {fromEarlier.length > 0 && ` ${fromEarlier.map((x) => nice(x.field)).join(", ")} come${fromEarlier.length > 1 ? "" : "s"} from an earlier step.`}
+              </>
+            }
+          >
+            <IntentForm
+              key={`${s.n}-${s.intent_type}`}
+              code={s.intent_type}
+              initialEntities={s.entities}
+              text={s.text}
+              supplied={fromEarlier.map((x) => x.field)}
+              inModal
+              onDone={() => setAsking(null)}
+              onCancel={() => setAsking(null)}
+              onUse={(entities, complete) => applyValues(s.n, entities, complete)}
+            />
+          </Modal>
         );
       })()}
 
       {building !== null && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setBuilding(null)}>
-          <div className="max-h-[92vh] w-full max-w-2xl overflow-y-auto" onClick={(e) => e.stopPropagation()}>
-            <BuildFromScratch
-              request={steps.find((x) => x.n === building)?.text ?? ""}
-              onCancel={() => setBuilding(null)}
-              onBuilt={(built) => {
-                const n = building;
-                setBuilding(null);
-                reannotate(steps.map((x) => (x.n === n ? { ...x, intent_type: built.code, entities: {} } : x)));
-              }}
-            />
-          </div>
-        </div>
+        <Modal onClose={() => setBuilding(null)} size="md" flush>
+          <BuildFromScratch
+            request={steps.find((x) => x.n === building)?.text ?? ""}
+            onCancel={() => setBuilding(null)}
+            onBuilt={(built) => {
+              const n = building;
+              setBuilding(null);
+              reannotate(steps.map((x) => (x.n === n ? { ...x, intent_type: built.code, entities: {} } : x)));
+            }}
+          />
+        </Modal>
       )}
     </section>
   );

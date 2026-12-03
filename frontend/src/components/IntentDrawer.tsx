@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { intentCatalog } from "../api/client";
 import { EdgeHandle } from "./Resizable";
+import { Drawer } from "./ui/Overlay";
 import { useStoredSize } from "./useStoredSize";
 import type { IntentCatalog, IntentContext, IntentResponse } from "../api/types";
 import { notifyIntentExecuted } from "../workspace";
@@ -39,7 +40,10 @@ export default function IntentDrawer({
   const [useCtx, setUseCtx] = useState(true);
   const [techView] = useTechView();
   // the drawer's width - drag its left edge (remembered)
-  const panel = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLDivElement | null>(null);
+  const grabPanel = useCallback((el: HTMLDivElement | null) => {
+    panel.current = el?.closest<HTMLDivElement>('[role="dialog"]') ?? null;
+  }, []);
   const [width, setWidth] = useStoredSize("intentDrawer", null);
 
   const activeContext = useCtx && context?.entity_type ? context : context?.page ? { page: context.page } : undefined;
@@ -56,12 +60,10 @@ export default function IntentDrawer({
     if (open && !catalog) intentCatalog().then(setCatalog).catch(() => setCatalog({ intents: [], categories: [] }));
   }, [open, catalog]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  // the drag handle resizes the Drawer's panel itself; the remembered width is applied to it
+  useLayoutEffect(() => {
+    if (panel.current) panel.current.style.width = width ? `${width}px` : "";
+  }, [open, width]);
 
   if (!open) return null;
 
@@ -71,26 +73,24 @@ export default function IntentDrawer({
   const intents = catalog?.intents ?? [];
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-[1px]" onClick={onClose}>
-      <div
-        ref={panel}
-        style={width ? { width } : undefined}
-        className={`relative flex h-full max-w-[calc(100vw-40px)] flex-col border-l border-slate-700 bg-slate-900 shadow-2xl ${width ? "" : "w-full sm:w-[576px]"}`}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <EdgeHandle panel={panel} width={width} onWidth={setWidth} />
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
-        <div className="flex items-center gap-2">
+    <Drawer
+      onClose={onClose}
+      width="sm:w-[576px] max-w-[calc(100vw-40px)]"
+      flush
+      icon="⚡"
+      title={
+        <span className="flex items-center gap-2">
           {stage.kind !== "ask" && (
-            <button onClick={() => setStage({ kind: "ask" })} className="rounded-md px-2 py-1 text-sm text-slate-400 hover:bg-slate-800 hover:text-slate-200">
+            <button onClick={() => setStage({ kind: "ask" })} aria-label="Back" className="rounded-md px-1.5 text-sm text-slate-400 hover:bg-slate-800 hover:text-slate-200">
               ←
             </button>
           )}
-          <h2 className="text-lg font-bold text-slate-100">⚡ What do you want to do?</h2>
-          <button onClick={onClose} className="ml-auto rounded-md px-2 py-1 text-sm text-slate-400 hover:bg-slate-800 hover:text-slate-200">
-            ✕
-          </button>
-        </div>
+          What do you want to do?
+        </span>
+      }
+    >
+      <div ref={grabPanel} className="relative flex min-h-full flex-col gap-4 p-5">
+        <EdgeHandle panel={panel} width={width} onWidth={setWidth} />
 
         {context?.entity_type && context.entity_id && (
           <div className="flex items-center gap-2 text-xs">
@@ -141,8 +141,7 @@ export default function IntentDrawer({
             </button>
           </>
         )}
-        </div>
       </div>
-    </div>
+    </Drawer>
   );
 }

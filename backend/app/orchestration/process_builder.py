@@ -121,6 +121,19 @@ _APPROVAL = re.compile(r"\b(?:approv(?:al|e|es|ed|er|ers)|sign[- ]?off)\b", re.I
 _NEEDS = re.compile(r"\b(?:needs?|requires?|required|must|should|has\s+to|have\s+to|goes?\s+(?:to|for)|waits?|get|gets|subject\s+to|only\s+(?:after|once|with))\b", re.I)
 _FLOW_START = re.compile(r"^\s*(?:when|whenever|once|after|as\s+soon\s+as|if)\b", re.I)
 _FLOW_ACTION = re.compile(r"\b(?:notify|email|e-mail|alert|inform|sms|text|message|assign\w*|hand\s+over|route|set|move|mark|reject|block)\b", re.I)
+_POPUP = re.compile(r"\bmessage\s*box\b|\bpop-?\s?up\b|\bdialog(?:ue)?\s*box\b|\balert\b|\bnotif\w*|\bemail\b|\bsms\b|\b(?:on|to)\s+(?:the\s+|their\s+|my\s+)?screen\b",
+                    re.I)
+_PAGE_THINGS = re.compile(r"\b(?:fields?|buttons?|sections?|mandatory|required|read[- ]only|layout)\b", re.I)
+
+
+def _automation_on_save(text: str) -> bool:
+    """"I want a message box on the screen saying 'Hello' every time a prospect gets saved" - a message (box, email, SMS)
+    when a record is saved, wherever the sentence says when: a Flow Studio flow, not a change to the page."""
+    from app.orchestration import flow_ai
+
+    return bool(_POPUP.search(text) and not _PAGE_THINGS.search(text) and flow_ai.detect_after_intent(text)[0])
+
+
 _PAGE = re.compile(r"\b(?:page|form|screen)\b|\b(?:add|capture|collect|record)\s+(?:a\s+|an\s+|the\s+)?(?:new\s+|mandatory\s+|required\s+)?(?:\w+\s+){0,3}"
                    r"(?:fields?|buttons?|sections?)\b|\bmake\s+(?:the\s+)?(?:\w+\s+){1,3}(?:mandatory|required|optional|read[- ]only)\b", re.I)
 _ASSIGN = re.compile(r"^\s*(?:assign|route|send|give|allocate|distribute)\s+(?:all\s+|every\s+|each\s+|any\s+)?(?:the\s+)?(?:new\s+|incoming\s+|fresh\s+)?"
@@ -136,6 +149,19 @@ _ENTITY = [(re.compile(r"\bleads?\b", re.I), "lead"), (re.compile(r"\b(?:opportu
 
 def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(text).lower()).strip()
+
+
+# a standing discount on quotes: "apply (for) a discount of 10 percent for all quotes (for the product X)", "10% discount on quotes for X"
+_DISCOUNT_RULE = re.compile(r"\bdiscount\s+of\s+(?P<pct>\d+(?:\.\d+)?)\s*(?:%|percent|per\s*cent|pc)\b|"
+                            r"(?P<pct2>\d+(?:\.\d+)?)\s*(?:%|percent|per\s*cent|pc)\s+(?:off|discount)\b", re.I)
+_DISCOUNT_ON_QUOTES = re.compile(r"\b(?:all\s+|every\s+|each\s+|any\s+|the\s+)?quot(?:e|es|ation|ations)\b", re.I)
+_DISCOUNT_PRODUCT = re.compile(r"\b(?:for|on)\s+(?:the\s+)?(?:product|offering|plan|bundle)\s+(?:called\s+|named\s+)?(?P<product>.+?)\s*\.?$", re.I)
+# ... and not an approval rule ("quotes with a discount above 20% need approval") or a condition of another automation
+_DISCOUNT_NOT = re.compile(r"\b(?:approv\w*|above|over|more\s+than|below|under|less\s+than|exceed\w*|when|whenever|if)\b", re.I)
+
+
+def _discount_rule(text: str) -> bool:
+    return bool(_DISCOUNT_RULE.search(text) and _DISCOUNT_ON_QUOTES.search(text) and not _DISCOUNT_NOT.search(text))
 
 
 _VARIANT = re.compile(r"^Variant:\s+after\s+(?P<trigger_label>.+?)\s+\((?P<trigger>INT-\d+)\),\s+when\s+the\s+(?P<entity>\w+)'s\s+(?P<field>.+?)\s+"
@@ -252,6 +278,63 @@ def _money(value: str, unit: str | None) -> float:
     return round(amount * factor, 2)
 
 
+# ---------------------------------------------------------------- new fields: type and rules
+
+FIELD_TYPES = [("text", "Text (one line)"), ("textarea", "Long text"), ("number", "Number"), ("date", "Date"),
+               ("boolean", "Yes / No"), ("picklist", "Picklist (choose from a list)"), ("email", "Email"), ("phone", "Phone")]
+RULE_PRESETS = {
+    "text": [("none", "No rules"), ("mandatory", "Mandatory"), ("read-only", "Read-only"), ("mandatory, up to 50 characters", "Mandatory, up to 50 characters"),
+             ("letters only", "Letters only"), ("digits only", "Digits only"), ("alphanumeric", "Letters and digits only")],
+    "textarea": [("none", "No rules"), ("mandatory", "Mandatory"), ("up to 500 characters", "Up to 500 characters"), ("read-only", "Read-only")],
+    "number": [("none", "No rules"), ("mandatory", "Mandatory"), ("at least 0", "Not negative"), ("between 0 and 100", "Between 0 and 100"),
+               ("read-only", "Read-only")],
+    "other": [("none", "No rules"), ("mandatory", "Mandatory"), ("read-only", "Read-only"), ("mandatory, read-only", "Mandatory and read-only")],
+}
+RULE_HINTS = {"text": "Pick one or type them: mandatory, read-only, up to 20 characters, letters / digits / alphanumeric only",
+              "textarea": "Pick one or type them: mandatory, read-only, up to 500 characters",
+              "number": "Pick one or type them: mandatory, read-only, at least 0, at most 999, between 1 and 10"}
+
+
+def parse_rules(text: str, data_type: str) -> dict[str, Any]:
+    """'mandatory, read-only, up to 20 characters, digits only' / 'between 1 and 10' -> the add_field op's rules."""
+    low = text.lower().strip()
+    out: dict[str, Any] = {"mandatory": False, "readonly": False}
+    if low in ("", "none", "no rules", "no", "nothing"):
+        return out
+    out["mandatory"] = bool(re.search(r"\b(mandatory|required|compulsory|must)\b", low)) and not re.search(r"\b(not|non)[- ]?(mandatory|required)\b", low)
+    out["readonly"] = bool(re.search(r"\bread[- ]?only\b|\bnot editable\b|\blocked\b", low))
+    if data_type in ("text", "textarea"):
+        if m := re.search(r"(?:up to|max(?:imum)?|at most|no more than|<=?)\s*(\d+)\s*(?:char|letter|digit)?", low) \
+                or re.search(r"(\d+)\s*(?:characters?|chars?)\s*(?:max|maximum)?", low):
+            out["max_length"] = int(m.group(1))
+        if re.search(r"\balpha[- ]?numeric\b|letters and (?:digits|numbers)", low):
+            out["char_type"] = "alphanumeric"
+        elif re.search(r"\b(digits?|numbers?|numeric)\s*only\b|\bonly\s+(digits|numbers)\b", low):
+            out["char_type"] = "digits"
+        elif re.search(r"\b(letters?|alphabets?|alphabetic)\s*only\b|\bonly\s+letters\b", low):
+            out["char_type"] = "letters"
+    if data_type == "number":
+        if m := re.search(r"between\s*(-?\d+(?:\.\d+)?)\s*(?:and|to|-)\s*(-?\d+(?:\.\d+)?)", low):
+            out["min_value"], out["max_value"] = float(m.group(1)), float(m.group(2))
+        else:
+            if m := re.search(r"(?:at least|min(?:imum)?|>=?|from)\s*(-?\d+(?:\.\d+)?)", low):
+                out["min_value"] = float(m.group(1))
+            if m := re.search(r"(?:at most|max(?:imum)?|up to|<=?)\s*(-?\d+(?:\.\d+)?)", low):
+                out["max_value"] = float(m.group(1))
+            if re.search(r"\bnot negative\b|\bpositive\b", low) and "min_value" not in out:
+                out["min_value"] = 0.0
+    return out
+
+
+def page_service_rules_text(o: dict[str, Any], instruction: str) -> str:
+    """The rules the request itself states for a new field ('add a mandatory field X') - the suggested answer."""
+    stated = parse_rules(instruction, o.get("data_type") or "text")
+    stated["mandatory"] = stated["mandatory"] or bool(o.get("mandatory"))
+    from app.crm_core.page_service import describe_rules
+
+    return describe_rules(stated)
+
+
 # ---------------------------------------------------------------- the design
 
 
@@ -271,11 +354,13 @@ class _Design:
         self.recommendations: list[str] = []  # what already exists and is reused instead of built
 
     # -- questions -------------------------------------------------------
-    def ask(self, qid: str, prompt: str, options: list[tuple[str, str]], *, text: bool = False, hint: str = "", default: str | None = None) -> Any:
+    def ask(self, qid: str, prompt: str, options: list[tuple[str, str]], *, text: bool = False, hint: str = "", default: str | None = None,
+            confirm: bool = False) -> Any:
+        """confirm: the suggestion is only pre-selected - the screen always asks (a new field's type and rules)."""
         if qid in self.answers:
             return self.answers[qid]
         self.questions.append({"id": qid, "prompt": prompt, "hint": hint, "allow_text": text, "default": default,
-                               "options": [{"value": v, "label": label} for v, label in options]})
+                               "options": [{"value": v, "label": label} for v, label in options], **({"confirm": True} if confirm else {})})
         return None
 
     def position(self, qid: str, name: str, role: str) -> tuple[str, bool] | None:
@@ -359,8 +444,11 @@ class _Design:
         if not kind_hint and process_fit._NOTE.match(text):  # "this is not related to any particular product" - a remark, not a step
             self.skipped.append(text)
             return
-        if _ONCE_APPROVED.match(text) or kind_hint == "flow" or (_FLOW_START.match(text) and (_FLOW_ACTION.search(text) or _business_action(text))
-                                                                 and not _APPROVAL_RULE(text)):
+        if kind_hint in (None, "", "flow", "page") and _discount_rule(text):
+            self.discount_rule(cid, text)
+        elif _ONCE_APPROVED.match(text) or kind_hint == "flow" or (_FLOW_START.match(text) and (_FLOW_ACTION.search(text) or _business_action(text))
+                                                                 and not _APPROVAL_RULE(text)) \
+                or (kind_hint in (None, "", "page") and _automation_on_save(text)):
             self.flow(cid, text)
         elif kind_hint == "approval" or _APPROVAL_RULE(text):
             before, skipped = len(self.components), len(self.skipped)
@@ -459,7 +547,8 @@ class _Design:
                 above = round(lo * 100) % 100 == 1
                 cond.append(f"discount {_pct(lo, above)}-{hi:g}%" if hi < 100 else f"discount {'above' if above else 'from'} {_pct(lo, above)}")
             if amount:
-                cond.append(f"value ≥ ₹{amount[0]:,.0f}" if amount[1] is None else f"value ₹{amount[0]:,.0f}-₹{amount[1]:,.0f}")
+                sym = _currency_symbol(text)
+                cond.append(f"value ≥ {sym}{amount[0]:,.0f}" if amount[1] is None else f"value {sym}{amount[0]:,.0f}-{sym}{amount[1]:,.0f}")
             if segment:
                 cond.append(f"segment {segment}")
             # rules already covering part of this band - the narrowest one wins, so ask which should apply
@@ -550,6 +639,10 @@ class _Design:
                 trigger, rest = found, after
         if trigger is None:
             found, after = _trigger_phrase(text, all_states)
+            if found:
+                trigger, rest = found, after
+        if trigger is None:  # "... every time a prospect gets saved" - after that action, said anywhere in the sentence
+            found, after = flow_ai.detect_after_intent(text)
             if found:
                 trigger, rest = found, after
         chosen = self.answers.get(f"{cid}.trigger")
@@ -674,10 +767,42 @@ class _Design:
         if not plan["ops"]:
             self.unclear(cid, text, f"I couldn't tell what to change on the {found['name']} page.")
             return
+        if not self.new_fields(cid, instruction, plan["ops"]):
+            return
+        plan["preview"] = page_service.describe_page_ops(plan["ops"], page_service.catalog(self.db, self.tenant_id, found["entity_type"], found["segment"]))
         page_name = re.sub(r"\s+page$", "", found["name"], flags=re.I)
         self.add("page", text, f"{page_name} page", plan["preview"],
                  {"_cid": cid, "page_key": found["page_key"], "entity_type": found["entity_type"], "segment": found["segment"], "ops": plan["ops"],
                   "page": found["name"]})
+
+    def new_fields(self, cid: str, instruction: str, ops: list[dict[str, Any]]) -> bool:
+        """Every field being added: its type and its business rules are asked (a type or a rule
+        the request already states is the suggested answer). False while any is unanswered."""
+        ready = True
+        for o in ops:
+            if o.get("op") != "add_field" or not o.get("key"):
+                continue
+            fid, label = f"{cid}.field.{o['key']}", o.get("label") or o["key"]
+            suggested = o.get("data_type") if o.get("data_type") in dict(FIELD_TYPES) else "text"
+            kind = self.ask(f"{fid}.type", f"What type of field is “{label}”?", FIELD_TYPES,
+                            hint="What the field holds decides how it is entered and checked", confirm=True, default=suggested)
+            if kind is None:  # the rules are asked with it - for the suggested type until it is chosen
+                ready = False
+            o["data_type"] = str(kind or suggested)
+            if kind is not None and o["data_type"] == "picklist" and not o.get("values"):
+                values = self.ask(f"{fid}.values", f"Which values can “{label}” take?", [], text=True, hint="Separate them with commas")
+                if values is None:
+                    ready = False
+                    continue
+                o["values"] = [v.strip() for v in re.split(r",|/|\s+or\s+", str(values)) if v.strip()]
+            stated = page_service_rules_text(o, instruction)
+            rules = self.ask(f"{fid}.rules", f"Which rules apply to “{label}”?", RULE_PRESETS.get(o["data_type"], RULE_PRESETS["other"]), text=True,
+                             hint=RULE_HINTS.get(o["data_type"], "e.g. mandatory, read-only"), default=stated or "none", confirm=True)
+            if rules is None:
+                ready = False
+                continue
+            o.update(parse_rules(str(rules), o["data_type"]))
+        return ready
 
     # -- process variants (process_fit) -----------------------------------
     def variant(self, cid: str, text: str) -> None:
@@ -725,6 +850,52 @@ class _Design:
                   "trigger": {"trigger_type": "intent", "trigger_intent_type": trigger, "timing": "after", "entity_type": entity_type,
                               "summary": f"After “{trigger_label}”"}},
                  [f"Saved switched off until fixed in Flow Studio: {'; '.join(errors)}"] if errors else [])
+
+    # -- a standing discount on quotes ------------------------------------
+    def discount_rule(self, cid: str, text: str) -> None:
+        """"Apply a discount of 10 percent for all quotes for the product Vi Business Broadband": after a quote is created
+        (INT-05) - for that product, when one is named - the quote is revised to that discount (INT-19), by itself."""
+        from app.models.catalog import OfferingStatus, ProductOffering
+        from app.orchestration import flow_ai, flow_engine
+
+        m = _DISCOUNT_RULE.search(text)
+        pct = float(m.group("pct") or m.group("pct2"))
+        if not 0 < pct <= 100:
+            self.unclear(cid, text, "A discount must be more than 0% and at most 100%.")
+            return
+        pct = int(pct) if pct.is_integer() else pct
+        product = None
+        said = _DISCOUNT_PRODUCT.search(text)
+        if said:
+            wanted = said.group("product").strip(" .'\"“”")
+            offerings = self.db.query(ProductOffering).filter(ProductOffering.tenant_id == self.tenant_id,
+                                                               ProductOffering.status != OfferingStatus.retired).all()
+            product = next((o.name for o in offerings if o.name.lower() == wanted.lower()), None) \
+                or next((o.name for o in offerings if wanted.lower() in o.name.lower()), None)
+            if product is None:
+                self.unclear(cid, text, f"There is no product called “{wanted}” in the catalog.")
+                return
+        nodes = [{"id": "start", "type": "start", "label": "Start", "config": {}}]
+        if product:
+            nodes.append({"id": "check", "type": "condition", "label": f"Product is {product}"[:120],
+                          "config": {"field": "entities.offering_name", "operator": "eq", "value": product}})
+        nodes += [{"id": "discount", "type": "action", "label": f"Revise the quote to {pct}% discount",
+                   "config": {"intent": "INT-19", "entities": {"quote_id": "{{result.quote_id}}", "requested_discount_pct": pct}}},
+                  {"id": "end", "type": "end", "label": "End", "config": {}}]
+        chain = [n["id"] for n in nodes]
+        edges = [{"id": f"e{i}", "source": a, "target": b, "label": "true" if a == "check" else ""} for i, (a, b) in enumerate(zip(chain, chain[1:]))]
+        if product:
+            edges.append({"id": "e_false", "source": "check", "target": "end", "label": "false"})
+        graph = flow_ai.layout({"nodes": nodes, "edges": edges})
+        errors = flow_engine.validate_graph(graph)
+        name = _flow_name(f"{pct}% discount on quotes" + (f" for {product}" if product else ""))
+        self.add("flow", text, name,
+                 ["After “Create a quote”" + (f", only for {product}" if product else ", for every quote"), f"The quote is revised to {pct}% discount"],
+                 {"_cid": cid, "name": name, "entity_type": "quote", "graph": graph, "valid": not errors, "source": "rules", "phrases": None,
+                  "trigger": {"trigger_type": "intent", "trigger_intent_type": "INT-05", "timing": "after", "entity_type": "quote",
+                              "summary": "After “Create a quote” (INT-05)"}},
+                 ([f"Saved switched off until fixed in Flow Studio: {'; '.join(errors)}"] if errors else [])
+                 + ([f"Discounts above 10% still go through the discount approval rules."] if pct > 10 else []))
 
     # -- automations reasoned out (reasoner) ------------------------------
     def goal(self, cid: str, text: str) -> None:
@@ -968,11 +1139,31 @@ def _discount_band(text: str) -> tuple[float, float] | None:
     return lo if lo is not None else 0.0, hi if hi is not None else 100.0
 
 
+_CUR = r"(?:₹|rs\.?|inr|us\$|\$|usd|€|eur|£|gbp|aed|sar)"
+_CUR_AFTER = r"(?:usd|dollars?|inr|rupees?|eur|euros?|gbp|pounds?|aed|dirhams?|sar|riyals?)"
+_UNIT = r"(lakhs?|lac|l|k|thousand|crores?|cr|m|mn|million)"
+_ABOVE_WORDS = r"above|over|more\s+than|greater\s+than|exceeding|exceeds|beyond|>"
+_ABOVE = rf"(?:{_ABOVE_WORDS})"
+
+
+def _currency_symbol(text: str) -> str:
+    """The currency the admin wrote the amount in - shown back as they said it."""
+    for pattern, sym in ((r"us\$|\$|\busd\b|dollars?", "$"), (r"€|\beur\b|euros?", "€"), (r"£|\bgbp\b|pounds?", "£"),
+                         (r"₹|\brs\.?|\binr\b|rupees?|lakhs?|\blac\b|crores?", "₹"), (r"\baed\b|dirhams?", "AED "), (r"\bsar\b|riyals?", "SAR ")):
+        if re.search(pattern, text, re.I):
+            return sym
+    return ""
+
+
 def _amount_band(text: str) -> tuple[float, float | None] | None:
-    num = r"(?:₹|rs\.?|inr)?\s*([\d][\d,]*(?:\.\d+)?)\s*(lakhs?|lac|l|k|thousand|crores?|cr|m|mn|million)?\b"
-    if m := re.search(rf"(?:worth|valued?\s+at|value|amount|total|deal\s+size|size)\s+(?:of\s+|is\s+)?(?:above|over|more\s+than|greater\s+than|exceeding|at\s+least)\s*{num}",
-                      text, re.I) or re.search(rf"(?:above|over|more\s+than|exceeding)\s*(?:₹|rs\.?|inr)\s*([\d][\d,]*(?:\.\d+)?)\s*(lakhs?|lac|l|k|thousand|crores?|cr|m|mn|million)?\b",
-                                               text, re.I):
+    """The amount a rule starts from: "worth over ₹5 lakh", "orders above $10k", "above 10,000 USD", "deals over 2m".
+    A bare number with no currency or size word is not an amount ("discount above 20%" stays a discount)."""
+    num = rf"{_CUR}?\s*([\d][\d,]*(?:\.\d+)?)\s*{_UNIT}?\b"
+    m = (re.search(rf"(?:worth|valued?\s+at|value|amount|total|deal\s+size|size)\s+(?:of\s+|is\s+)?(?:{_ABOVE_WORDS}|at\s+least)\s*{num}", text, re.I)
+         or re.search(rf"{_ABOVE}\s*{_CUR}\s*([\d][\d,]*(?:\.\d+)?)\s*{_UNIT}?\b(?!\s*%)", text, re.I)
+         or re.search(rf"{_ABOVE}\s*([\d][\d,]*(?:\.\d+)?)\s*{_UNIT}?\s*{_CUR_AFTER}\b", text, re.I)
+         or re.search(rf"{_ABOVE}\s*([\d][\d,]*(?:\.\d+)?)\s*{_UNIT}\b(?!\s*%)", text, re.I))
+    if m:
         return _money(m.group(1), m.group(2)), None
     return None
 
@@ -1028,7 +1219,9 @@ _AI_PROMPT = (
     "- flow: automation on a trigger - notify (email/SMS), assign to a position, set a field, change the stage, reject. "
     "Write it starting with its trigger, e.g. 'When an order becomes active, notify the account manager that the service is live'. "
     "After an approval sentence you may write 'Once approved, ...'.\n"
-    "- page: Page Designer changes - add a field / button / section, make a field mandatory, run a flow when a page is saved. "
+    "A message box on the screen, an email or an SMS when something happens (e.g. every time a prospect is saved) is a flow, "
+    "never a page change - keep the exact message text the user gave.\n"
+    "- page: Page Designer changes - add a field / button / section, make a field mandatory, run an EXISTING Flow Studio flow by name when a page is saved. "
     "Write e.g. 'On the quote page add a mandatory field Discount reason'.\n"
     "- assignment: 'Assign all new leads to Inside Sales round robin'.\n"
     "- journey: for an ordered business lifecycle with no specified automation triggers, retain every stage as "
@@ -1296,6 +1489,8 @@ def switch(db: Session, tenant_id: int, made: list[dict[str, Any]], on: bool) ->
 
 # the step that makes a record - where a page change on it or an assignment rule for it is felt
 CREATES = {"party": "INT-15", "lead": "INT-46", "opportunity": "INT-17", "quote": "INT-05", "order": "INT-24"}
+# a money approval (an amount or a discount) holds back the step that commits the money - where it sits on the map
+MONEY_STEP = {"quote": "INT-05", "order": "INT-104", "om_order": "INT-59", "adjustment": "INT-86", "arrangement": "INT-87"}
 
 
 def _entering(db: Session | None, tenant_id: int | None, entity_type: str | None, state: str | None) -> list[str]:
@@ -1304,6 +1499,60 @@ def _entering(db: Session | None, tenant_id: int | None, entity_type: str | None
         return []
     model = lifecycle_service.resolve_state_model(db, tenant_id, entity_type)
     return list(dict.fromkeys(t.intent_type for t in model.transitions if t.to_state == state and t.intent_type))
+
+
+def _leaving(db: Session | None, tenant_id: int | None, entity_type: str | None, state: str | None) -> list[str]:
+    """The intents that move a record of this type on from this state."""
+    if db is None or not entity_type or not state or entity_type not in lifecycle_service.ENTITY_MODELS:
+        return []
+    model = lifecycle_service.resolve_state_model(db, tenant_id, entity_type)
+    return list(dict.fromkeys(t.intent_type for t in model.transitions if t.from_state == state and t.intent_type))
+
+
+def _gate(db: Session | None, tenant_id: int | None, entity_type: str | None, state: str | None) -> list[str]:
+    """Where a piece that acts at a stage is felt on the map: the step that moves the record INTO the stage; when the
+    lifecycle has none (an order reaches "created" or "activating" through order capture and fulfilment, not through a
+    lifecycle step), the step that moves it ON from that stage; failing that, the step that makes the record. A process
+    is never put on the map with no steps because its stage is reached some other way."""
+    found = _entering(db, tenant_id, entity_type, state) or _leaving(db, tenant_id, entity_type, state)
+    if not found and db is not None and entity_type in CREATES:
+        found = [CREATES[entity_type]]
+    return found
+
+
+def steps_of_made(db: Session, tenant_id: int, made: list[dict[str, Any]]) -> list[str]:
+    """The map steps of pieces already built (from the records themselves) - for a process put on the map before its
+    steps could be found."""
+    from app.models.approval import ApprovalChainTemplate
+    from app.models.flows import FlowDefinition
+
+    codes: list[str] = []
+    for m in made or []:
+        if not isinstance(m, dict) or not isinstance(m.get("id"), int):
+            continue
+        if m.get("kind") == "approval":
+            rule = db.get(ApprovalChainTemplate, m["id"])
+            if rule is not None and rule.tenant_id == tenant_id:
+                if approval_service.kind_of(rule) == approval_service.MONETARY and rule.entity_type in MONEY_STEP:
+                    codes.append(MONEY_STEP[rule.entity_type])
+                else:
+                    codes += _gate(db, tenant_id, rule.entity_type, rule.trigger_state or "pending_approval")
+        elif m.get("kind") == "flow":
+            flow = db.get(FlowDefinition, m["id"])
+            if flow is None or flow.tenant_id != tenant_id:
+                continue
+            if flow.trigger_type == "state_enter":
+                codes += _gate(db, tenant_id, flow.entity_type, flow.trigger_state)
+            if flow.trigger_intent_type:
+                codes.append(flow.trigger_intent_type)
+            try:
+                nodes = (json.loads(flow.graph_json or "{}") or {}).get("nodes") or []
+            except (TypeError, ValueError):
+                nodes = []
+            codes += [str((n.get("config") or {}).get("intent")) for n in nodes if n.get("type") == "action" and (n.get("config") or {}).get("intent")]
+            if flow.trigger_type == "custom_intent":
+                codes.append(f"FLOW-{flow.id}")
+    return list(dict.fromkeys(codes))
 
 
 def process_steps(blueprint: dict[str, Any], made: list[dict[str, Any]] | None = None, db: Session | None = None,
@@ -1319,15 +1568,19 @@ def process_steps(blueprint: dict[str, Any], made: list[dict[str, Any]] | None =
         spec = c["spec"]
         if c["kind"] == "approval":
             entity = spec.get("entity_type")
-            codes += _entering(db, tenant_id, entity, spec.get("trigger_state")) if spec.get("trigger_state") else \
-                _entering(db, tenant_id, entity, "pending_approval") or _entering(db, tenant_id, entity, "approved")
+            if spec.get("kind") == approval_service.MONETARY and entity in MONEY_STEP:
+                codes.append(MONEY_STEP[entity])
+                continue
+            codes += _gate(db, tenant_id, entity, spec.get("trigger_state")) if spec.get("trigger_state") else \
+                _entering(db, tenant_id, entity, "pending_approval") or _entering(db, tenant_id, entity, "approved") \
+                or _gate(db, tenant_id, entity, "pending_approval")
         elif c["kind"] in ("page", "assignment") and spec.get("entity_type") in CREATES and db is not None:
             codes.append(CREATES[spec["entity_type"]])
         if c["kind"] != "flow":
             continue
         trigger = spec.get("trigger") or {}
         if trigger.get("trigger_type") == "state_enter":
-            codes += _entering(db, tenant_id, trigger.get("entity_type"), trigger.get("trigger_state"))
+            codes += _gate(db, tenant_id, trigger.get("entity_type"), trigger.get("trigger_state"))
         if trigger.get("trigger_intent_type"):
             codes.append(trigger["trigger_intent_type"])
         for n in (c["spec"].get("graph") or {}).get("nodes", []):

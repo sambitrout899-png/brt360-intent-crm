@@ -7,6 +7,7 @@ the asset's history shows its revisions, what it was on a date and what it
 will be once its open orders are fulfilled."""
 
 import datetime as dt
+from test_post_order_scenarios import _changes_held  # noqa: F401 - change orders stay in flight until INT-108
 import json
 
 from test_offering_order_intent import invoke
@@ -60,27 +61,23 @@ def test_every_change_is_a_delta_order(client):
     assert view.status_code == 200 and view.json()["totals"]["recurring"] == 0, view.text  # its charge stops
 
 
-def test_a_later_dated_change_queues_behind_the_open_one(client):
+def test_one_asset_based_order_at_a_time(client):
+    """No second change on an asset - not even a later-dated one - until the order in progress is done."""
     asset_id, _, _ = _installed(client)
     first = invoke(client, "INT-107", asset_id=asset_id, asset_operation="modify", pricing_attributes={"Bandwidth": "500 Mbps"})
     assert first["status"] == "executed", first
-    undated = invoke(client, "INT-107", asset_id=asset_id, asset_operation="modify", quantity=2)
-    assert undated["status"] == "failed" and "due date" in undated["rationale"], undated
-
     later = (dt.date.today() + dt.timedelta(days=10)).isoformat()
-    second = invoke(client, "INT-107", asset_id=asset_id, asset_operation="modify", quantity=2, due_date=later)
-    assert second["status"] == "executed", second
-    result = second["result"]
-    assert result["change_status"] == "queued" and result["queued_behind_order_id"] == first["result"]["order_id"]
-    assert result["due_date"] == later and result["current_monthly"] == 700 and result["new_monthly"] == 1400  # built on the 500 Mbps one
+    for extra in ({}, {"due_date": later}):
+        second = invoke(client, "INT-107", asset_id=asset_id, asset_operation="modify", quantity=2, **extra)
+        assert second["status"] == "failed" and "in progress" in second["rationale"], second
 
     history = invoke(client, "INT-113", asset_id=asset_id)["result"]
-    assert history["current"]["monthly"] == 500 and history["requested"]["monthly"] == 1400  # Siebel's requested asset
-    assert [c["status"] for c in history["changes"]] == ["submitted", "queued"]
+    assert history["current"]["monthly"] == 500 and history["requested"]["monthly"] == 700  # Siebel's requested asset
+    assert [c["status"] for c in history["changes"]] == ["submitted"]
 
-    early = invoke(client, "INT-108", order_id=second["result"]["order_id"])
-    assert early["status"] == "failed" and "queued behind order" in early["rationale"], early
     _confirm(client, first)
+    second = invoke(client, "INT-107", asset_id=asset_id, asset_operation="modify", quantity=2, due_date=later)
+    assert second["status"] == "executed" and second["result"]["current_monthly"] == 700 and second["result"]["new_monthly"] == 1400, second
     _confirm(client, second)
     status, data, _ = _asset(client, asset_id)
     assert data["quantity"] == 2 and data["configuration"]["pricing"]["Bandwidth"] == "500 Mbps"
@@ -136,14 +133,13 @@ def test_quote_a_change_then_order_it(client):
     assert q["quote_number"].startswith("AQ-") and q["new_monthly"] == 700 and q["order_lines"][0]["action"] == "Update"
     with client.TestSessionLocal() as db:  # nothing ordered yet
         assert db.query(Order).filter(Order.order_type == "change").count() == 0
+    stale = invoke(client, "INT-114", asset_id=asset_id, asset_operation="suspend", due_date=(dt.date.today() + dt.timedelta(days=5)).isoformat())
+    assert stale["status"] == "executed", stale  # a second option, quoted while the service is free
     ordered = say(client, f"Order change quote {q['quote_number']}")
     assert ordered["intent_type"] == "INT-115" and ordered["status"] == "executed", ordered
     assert ordered["result"]["new_monthly"] == 700 and ordered["result"]["quote_number"] == q["quote_number"]
     assert invoke(client, "INT-115", quote_number=q["quote_number"])["status"] == "failed"  # ordered already
-
-    stale = invoke(client, "INT-114", asset_id=asset_id, asset_operation="suspend", due_date=(dt.date.today() + dt.timedelta(days=5)).isoformat())
-    assert stale["status"] == "executed", stale
-    _confirm(client, ordered)  # the service changes before the quote is ordered
+    _confirm(client, ordered)  # the service changes before the other quote is ordered
     late = invoke(client, "INT-115", quote_number=stale["result"]["quote_number"])
     assert late["status"] == "failed" and "quote the change again" in late["rationale"], late
 

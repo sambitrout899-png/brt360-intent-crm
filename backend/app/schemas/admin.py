@@ -15,6 +15,9 @@ AppTheme = Literal["dark", "light", "dim", "system"]
 # The accent palettes (frontend/src/theme.ts ACCENTS): Tailwind colour families, or "brand" = the nearest to brand_color.
 APP_ACCENTS = ("sky", "blue", "indigo", "violet", "teal", "emerald", "rose", "amber", "brand")
 AppAccent = Literal["sky", "blue", "indigo", "violet", "teal", "emerald", "rose", "amber", "brand"]
+# What an organization gets until its platform admin picks otherwise (the Classic look: light, cobalt blue).
+DEFAULT_THEME = "light"
+DEFAULT_ACCENT = "blue"
 
 
 class TenantCreate(BaseModel):
@@ -25,12 +28,19 @@ class TenantCreate(BaseModel):
     # The tenant's first admin user - created in the same call, so the
     # tenant is actually loggable-into the moment it's created, not an
     # account-less shell someone has to provision separately.
-    admin_email: str = Field(pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    admin_email: str = Field(max_length=254)
     admin_password: str = Field(min_length=1)
     admin_name: str = Field(default="Admin", max_length=200)
-    theme: AppTheme = "dark"
+    theme: AppTheme = DEFAULT_THEME
     theme_user_choice: bool = False
-    accent: AppAccent = "sky"
+    accent: AppAccent = DEFAULT_ACCENT
+
+    @field_validator("admin_email")
+    @classmethod
+    def _admin_email(cls, value: str) -> str:
+        from app.schemas.auth import valid_email
+
+        return valid_email(value)
 
     @model_validator(mode="after")
     def _strong(self):
@@ -52,9 +62,9 @@ class TenantOut(BaseModel):
     display_name: str | None = None
     logo_data_url: str | None = None
     brand_color: str | None = None
-    theme: AppTheme = "dark"
+    theme: AppTheme = DEFAULT_THEME
     theme_user_choice: bool = False
-    accent: AppAccent = "sky"
+    accent: AppAccent = DEFAULT_ACCENT
     created_at: dt.datetime
 
     model_config = {"from_attributes": True}
@@ -62,12 +72,12 @@ class TenantOut(BaseModel):
     @field_validator("theme", mode="before")
     @classmethod
     def _default_theme(cls, value):
-        return value if value in APP_THEMES else "dark"
+        return value if value in APP_THEMES else DEFAULT_THEME
 
     @field_validator("accent", mode="before")
     @classmethod
     def _default_accent(cls, value):
-        return value if value in APP_ACCENTS else "sky"
+        return value if value in APP_ACCENTS else DEFAULT_ACCENT
 
     @field_validator("theme_user_choice", mode="before")
     @classmethod
@@ -94,9 +104,9 @@ class BrandingOut(BaseModel):
     display_name: str
     logo_data_url: str | None = None
     brand_color: str | None = None
-    theme: AppTheme = "dark"
+    theme: AppTheme = DEFAULT_THEME
     theme_user_choice: bool = False
-    accent: AppAccent = "sky"
+    accent: AppAccent = DEFAULT_ACCENT
 
 
 class ApprovalChainTierIn(BaseModel):
@@ -306,6 +316,7 @@ class AiSettingsUpdate(BaseModel):
     provider: str | None = None
     local_model: str | None = Field(default=None, max_length=100)
     local_live_assist: bool | None = None
+    escalate_external: bool | None = None
 
 
 class AiSettingsOut(BaseModel):
@@ -320,6 +331,8 @@ class AiSettingsOut(BaseModel):
     platform_key_available: bool
     local_model: str
     local_live_assist: bool
+    escalate_external: bool = True
+    escalation_label: str | None = None  # the stronger model hard requests go to, or None (no external key)
 
 
 class AiTestIn(BaseModel):

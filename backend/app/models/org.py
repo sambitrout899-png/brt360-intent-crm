@@ -47,6 +47,8 @@ class AppRole(Base):
     name: Mapped[str] = mapped_column(String(150))
     description: Mapped[str] = mapped_column(Text, default="")
     pages: Mapped[str] = mapped_column(Text, default="")  # comma-separated page keys
+    # the dashboard its users land on (crm_core/role_dashboards.KINDS) - blank: worked out from the names
+    dashboard: Mapped[str] = mapped_column(String(20), default="", server_default="")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[dt.datetime] = mapped_column(default=utcnow)
 

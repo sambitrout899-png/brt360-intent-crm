@@ -33,6 +33,8 @@ CATEGORIES: list[tuple[str, str]] = [
     ("sales", "Sales"),
     ("customers", "Customers"),
     ("orders", "Orders & Delivery"),
+    ("materials", "Materials & stock"),
+    ("performance", "Performance & incentives"),
     ("service", "Service & Support"),
     ("billing", "Billing & Credit"),
     ("mobile", "Mobile subscribers"),
@@ -88,11 +90,21 @@ _LIB: dict[str, dict[str, Any]] = {
     "source": {"label": "Lead source", "type": "picklist", "values": ["referral", "website", "event", "partner", "cold_call", "campaign"]},
     "opportunity_id": {"label": "Opportunity", "type": "record", "record_type": "opportunity"},
     "quantity": {"label": "Quantity", "type": "number", "default": 1},
+    "service_term_months": {"label": "Requested service duration (months)", "type": "number", "placeholder": "e.g. 36",
+                            "help": "How long the customer wants the service - shown on the proposal and agreement, and the order's contract term"},
     "discount_justification": {"label": "Why this discount?", "type": "textarea", "help": "Needed when the discount is above 10%"},
     "quote_id": {"label": "Quote", "type": "record", "record_type": "quote"},
-    "decision": {"label": "Decision", "type": "picklist", "values": ["approve", "reject"], "default": "approve"},
+    # an approver chooses - nothing is pre-selected (CRM-BUG-012); a button or "approve this lead" still fills it in
+    "decision": {"label": "Decision", "type": "picklist", "values": ["approve", "reject"], "default": None},
     "reasoning": {"label": "Comment", "type": "textarea"},
     "service_account_name": {"label": "Service account name", "help": "Defaults to the product name"},
+    # the account hierarchy (crm_core/account_hierarchy.py): where the service is installed, who pays, which billing profile
+    "service_account_party_id": {"label": "Service account", "type": "picklist", "source": "@service_accounts",
+                                 "help": "Where the service is installed - the customer's service accounts (the customer itself when it has none)"},
+    "billing_account_party_id": {"label": "Billing account", "type": "picklist", "source": "@billing_accounts",
+                                 "help": "Who pays - a billing account in the customer's hierarchy (central billing can sit above the site)"},
+    "billing_profile_id": {"label": "Billing profile", "type": "picklist", "source": "@billing_profiles",
+                           "help": "How it is billed - payment method, bill cycle and media of the billing account"},
     "sites": {"label": "Sites", "type": "list", "help": "For multi-site circuits, e.g. A-End, Z-End", "placeholder": "A-End, Z-End"},
     "order_id": {"label": "Order", "type": "record", "record_type": "order"},
     "new_monthly_price": {"label": "New monthly price", "type": "money"},
@@ -109,9 +121,11 @@ _LIB: dict[str, dict[str, Any]] = {
     "provider": {"label": "Verification provider", "type": "picklist", "source": "@id_providers"},
     "site_label": {"label": "Site", "type": "picklist", "source": "@order_sites"},
     "email": {"label": "Email"},
-    "phone": {"label": "Phone"},
+    "phone": {"label": "Phone", "placeholder": "e.g. +91 98450 12345", "help": "7 to 15 digits; spaces, dashes, brackets and a leading + are fine"},
     "lead_id": {"label": "Lead", "type": "record", "record_type": "lead"},
     "address": {"label": "Site address", "placeholder": "e.g. 12 King Fahd Road, Riyadh"},
+    "site_address": {"label": "New site address", "placeholder": "e.g. 3rd floor, 12 King Fahd Road",
+                     "help": "Only when the service moves - blank keeps the site; a new site goes to Presales"},
     "new_quantity": {"label": "New quantity", "type": "number"},
     "proposal_id": {"label": "Proposal", "type": "record", "record_type": "proposal"},
     "work_order_id": {"label": "Work order", "type": "record", "record_type": "work_order"},
@@ -186,14 +200,15 @@ BUILTIN: dict[str, IntentMeta] = {m.code: m for m in [
     _B("INT-04", "Qualify a lead", "Register a company as a qualified lead - an opportunity is opened for it, with the product they want.", "sales", "🎯", "lead",
        ["company_name", "source", "region", "offering_name", "quantity"], ["New lead Acme Telecom from a referral in the North, interested in Fiber 800"]),
     _B("INT-05", "Create a quote", "Price a product for an opportunity, with discount if needed.", "sales", "🧾", "quote",
-       ["opportunity_id", "offering_name", "quantity", "requested_discount_pct", "discount_justification", "pricing_attributes", "price_list"],
+       ["opportunity_id", "offering_name", "quantity", "service_term_months", "requested_discount_pct", "discount_justification",
+        "pricing_attributes", "price_list"],
        ["Quote Fiber 800 for this opportunity with 5% off"]),
     _B("INT-06", "Approve a quote", "Check feasibility and approve or reject a quote.", "sales", "✅", "quote",
        ["quote_id", "decision", "reasoning"], ["Approve this quote - strategic account"]),
     _B("INT-07", "Activate an order", "Turn an approved quote into a live service, end to end - or place a consumer's order for a product.",
        "orders", "⚡", "order",
        ["quote_id", "service_account_name", "sites", "party_id", "offering_name", "quantity", "requested_discount_pct",
-        "pricing_attributes", "technical_attributes"],
+        "pricing_attributes", "technical_attributes", "service_account_party_id", "billing_account_party_id", "billing_profile_id"],
        ["Activate the order for this quote"]),
     _B("INT-08", "Change a live service", "Upgrade or downgrade an active service with a new monthly price.", "orders", "🔁", "order",
        ["order_id", "new_monthly_price"], ["Upgrade this service to 1500 a month"]),
@@ -204,7 +219,8 @@ BUILTIN: dict[str, IntentMeta] = {m.code: m for m in [
     _B("INT-11", "Diagnose a ticket", "Find the probable root cause of a ticket.", "service", "🩺", "ticket",
        ["ticket_id"], ["Diagnose this ticket"]),
     _B("INT-12", "Send a technician", "Dispatch a field technician for a ticket or an order.", "service", "🧰", "work_order",
-       ["ticket_id", "order_id", "required_skill", "region", "scheduled_window"], ["Send a fiber technician for this ticket"]),
+       ["ticket_id", "order_id", "technician", "start", "force", "required_skill", "region", "scheduled_window"],
+       ["Send a fiber technician for this ticket", "Send Ravi to ticket 12 tomorrow 10:00"]),
     _B("INT-13", "Verify customer identity", "Check a customer's ID with a verification provider.", "customers", "🪪", "party",
        ["party_id", "id_number", "id_type", "provider"], ["Verify ID 1012345678 for this customer"]),
     _B("INT-14", "Provision a site", "Bring one site of a multi-site order live.", "orders", "📍", "order",
@@ -243,8 +259,13 @@ BUILTIN: dict[str, IntentMeta] = {m.code: m for m in [
        ["work_order_id", "document_ref"], ["Acceptance letter received"]),
     _B("INT-29", "Update a record", "Edit the details of a customer, lead, opportunity, quote or order.", "records", "📝", "@entity_type",
        ["entity_type", "entity_id", "fields"], ["Update this opportunity's name"]),
-    _B("INT-30", "New quote revision", "Create a new editable revision of a locked quote.", "sales", "🗂️", "quote",
-       ["quote_id", "requested_discount_pct", "quantity"], ["Make a new revision of this quote"]),
+    _B("INT-30", "Revise a quote (new version)",
+       "Copy the quote into its next version under the same quote number and change anything - product, options, quantity, "
+       "discount, term, site. A change to how the service is built goes to Presales on a change opportunity; then the new "
+       "version is approved and its revised proposal sent, by itself.", "sales", "🗂️", "quote",
+       ["quote_id", "offering_name", "quantity", "pricing_attributes", "technical_attributes", "requested_discount_pct",
+        "discount_justification", "service_term_months", "site_address", "reason"],
+       ["Make a new revision of this quote", "Revise quote 12: bandwidth 200 Mbps, 36 months"]),
     _B("INT-31", "Move to another stage", "Close won, close lost, reopen, or move to any configured state.", "records", "➡️", "@entity_type",
        ["entity_type", "entity_id", "to_state", "reasoning"], ["Close this deal as won"]),
     _B("INT-32", "Assign / hand over", "Give a record to another person, team or department - its deal comes along.", "records", "🤝",
@@ -259,7 +280,7 @@ BUILTIN: dict[str, IntentMeta] = {m.code: m for m in [
     _B("INT-36", "Approve or reject", "Decide an approval a record is waiting for - a discount, a lead, an order or a stage.",
        "records", "⚖️", "@entity_type", ["entity_type", "entity_id", "decision", "reasoning"], ["Approve order 12"]),
     _B("INT-37", "Configure the product", "Set the product, quantity and pricing attributes on an opportunity.", "sales", "🧩", "opportunity",
-       ["opportunity_id", "offering_name", "quantity", "pricing_attributes", "technical_attributes"],
+       ["opportunity_id", "offering_name", "quantity", "service_term_months", "pricing_attributes", "technical_attributes"],
        ["Configure this opportunity: Fiber 800, bandwidth 100 Mbps, 36 months"], "B2B"),
     _B("INT-38", "Send to Presales", "Hand a configured opportunity to Presales for the feasibility check, with the site and technical parameters.",
        "sales", "📐", "opportunity", ["opportunity_id", "address", "technical_parameters", "technical_attributes", "to_user"],
@@ -309,6 +330,9 @@ _FIELD_OVERRIDES: dict[tuple[str, str], dict[str, Any]] = {
     ("INT-23", "decision"): {"label": "Customer's answer"},
     ("INT-12", "order_id"): {"help": "Or pick a ticket"},
     ("INT-12", "ticket_id"): {"help": "Or pick an order"},
+    ("INT-12", "technician"): {"label": "Engineer", "placeholder": "e.g. Ravi Kumar", "help": "Blank = the best-matching engineer is picked for you"},
+    ("INT-12", "start"): {"label": "Visit at", "placeholder": "e.g. 2026-11-25T10:00 (UTC)", "help": "Blank = the engineer's first free slot"},
+    ("INT-12", "force"): {"label": "Book even if they lack a skill, are busy or off shift", "type": "boolean", "default": False},
     ("INT-10", "company_name"): {"label": "Customer"},
     ("INT-04", "offering_name"): {"label": "Product / bundle they want", "help": "Carried onto the opportunity and its quote"},
     ("INT-05", "offering_name"): {"help": "Taken from the opportunity when it has one"},
@@ -440,6 +464,12 @@ _LIB.update({k: v for k, v in _mobile.LIB.items() if k not in _LIB})
 for _code, (_label, _desc, _cat, _icon, _target, _fields, _examples) in _mobile.SPECS.items():
     BUILTIN[_code] = _B(_code, _label, _desc, _cat, _icon, _target, _fields, _examples)
 _FIELD_OVERRIDES.update(_mobile.OVERRIDES)
+# a mobile action works on a line the customer already has: its number is typed or filled in for them - never the
+# free-number picker of a new consumer order (b2c_intents' "msisdn", which the shared library keeps for INT-104)
+for _code, _spec in _mobile.SPECS.items():
+    if "msisdn" in _spec[5] and _code != "INT-136":
+        _FIELD_OVERRIDES[(_code, "msisdn")] = {**_mobile.LIB["msisdn"], "type": "text", "source": "",
+                                                **_FIELD_OVERRIDES.get((_code, "msisdn"), {})}
 
 # Bulk orders (INT-149..150) - see bulk_intents.py.
 from app.intent_engine import bulk_intents as _bulk  # noqa: E402
@@ -456,6 +486,51 @@ _LIB.update({k: v for k, v in _records.LIB.items() if k not in _LIB})
 for _code, (_label, _desc, _cat, _icon, _target, _fields, _examples) in _records.SPECS.items():
     BUILTIN[_code] = _B(_code, _label, _desc, _cat, _icon, _target, _fields, _examples)
 _FIELD_OVERRIDES.update(_records.OVERRIDES)
+
+# The Product Master - SID records, service catalog, lifecycle, publication, AI enrichment (INT-166..172) - see catalog_intents.py.
+from app.intent_engine import catalog_intents as _pmaster  # noqa: E402
+
+_LIB.update({k: v for k, v in _pmaster.LIB.items() if k not in _LIB})
+for _code, (_label, _desc, _cat, _icon, _target, _fields, _examples) in _pmaster.SPECS.items():
+    BUILTIN[_code] = _B(_code, _label, _desc, _cat, _icon, _target, _fields, _examples)
+_FIELD_OVERRIDES.update(_pmaster.OVERRIDES)
+# the Product Master's own meaning of fields other intents share
+for _code, _spec in _pmaster.SPECS.items():
+    for _key in ("products", "notes", "note", "code", "description", "condition", "role", "channels"):
+        if _key in _spec[5] and _key in _pmaster.LIB:
+            _FIELD_OVERRIDES[(_code, _key)] = {**_pmaster.LIB[_key], **_FIELD_OVERRIDES.get((_code, _key), {})}
+
+# Service Management - network alarms, incidents, planned maintenance, customer notifications (INT-176..179) - see svcops_intents.py.
+from app.intent_engine import svcops_intents as _svcops  # noqa: E402
+
+_LIB.update({k: v for k, v in _svcops.LIB.items() if k not in _LIB})
+for _code, (_label, _desc, _cat, _icon, _target, _fields, _examples) in _svcops.SPECS.items():
+    BUILTIN[_code] = _B(_code, _label, _desc, _cat, _icon, _target, _fields, _examples)
+_FIELD_OVERRIDES.update(_svcops.OVERRIDES)
+
+# Order revisions - a change found on site / on the order, withdrawing one (INT-180, INT-181) - see revision_intents.py.
+from app.intent_engine import revision_intents as _revisions  # noqa: E402
+
+_LIB.update({k: v for k, v in _revisions.LIB.items() if k not in _LIB})
+for _code, (_label, _desc, _cat, _icon, _target, _fields, _examples) in _revisions.SPECS.items():
+    BUILTIN[_code] = _B(_code, _label, _desc, _cat, _icon, _target, _fields, _examples)
+_FIELD_OVERRIDES.update(_revisions.OVERRIDES)
+
+# Material Management - an order's materials, goods in, purchase requisitions (INT-182..186) - see material_intents.py.
+from app.intent_engine import material_intents as _materials  # noqa: E402
+
+_LIB.update({k: v for k, v in _materials.LIB.items() if k not in _LIB})
+for _code, (_label, _desc, _cat, _icon, _target, _fields, _examples) in _materials.SPECS.items():
+    BUILTIN[_code] = _B(_code, _label, _desc, _cat, _icon, _target, _fields, _examples)
+_FIELD_OVERRIDES.update(_materials.OVERRIDES)
+
+# Performance & Incentives - compute the index, dispute, approve, close, pay out (INT-187..191) - see performance_intents.py.
+from app.intent_engine import performance_intents as _performance  # noqa: E402
+
+_LIB.update({k: v for k, v in _performance.LIB.items() if k not in _LIB})
+for _code, (_label, _desc, _cat, _icon, _target, _fields, _examples) in _performance.SPECS.items():
+    BUILTIN[_code] = _B(_code, _label, _desc, _cat, _icon, _target, _fields, _examples)
+_FIELD_OVERRIDES.update(_performance.OVERRIDES)
 
 # "At least one of" groups the form should explain (reasoning enforces them).
 ONE_OF: dict[str, list[list[str]]] = {
@@ -496,6 +571,10 @@ def _split(raw: str | None) -> list[str]:
 
 def role_ids_of(setting: IntentSetting | None) -> list[int]:
     return [int(r) for r in _split(setting.role_ids if setting else "") if r.isdigit()]
+
+
+def position_ids_of(setting: IntentSetting | None) -> list[int]:
+    return [int(r) for r in _split(getattr(setting, "position_ids", "") if setting else "") if r.isdigit()]
 
 
 def defaults_of(setting: IntentSetting | None) -> dict[str, Any]:
@@ -550,6 +629,7 @@ def _builtin_entry(meta: IntentMeta, setting: IntentSetting | None) -> dict[str,
         "phrases": _split(setting.phrases if setting else ""),
         "is_active": setting.is_active if setting else True,
         "role_ids": role_ids_of(setting),
+        "position_ids": position_ids_of(setting),
         "flow_id": None,
         "segment": meta.segment,
     }
@@ -580,6 +660,7 @@ def _custom_entry(flow: FlowDefinition, setting: IntentSetting | None) -> dict[s
         "phrases": phrases,
         "is_active": bool(flow.is_active) and (setting.is_active if setting else True),
         "role_ids": role_ids_of(setting),
+        "position_ids": position_ids_of(setting),
         "flow_id": flow.id,
         "segment": process_journey.scope(flow_engine.load_graph(flow), flow.name),
     }
@@ -622,14 +703,46 @@ def _has_assigned_roles(db: Session, user: User) -> bool:
     return access_service.has_assigned_roles(db, user)
 
 
-def allowed_for(entry: dict[str, Any], user_role_ids: list[int], has_roles: bool | None = None) -> bool:
-    """has_roles: the user holds roles, switched-off ones included - a user
-    whose roles are all switched off is not "a user without roles"."""
-    if not entry["role_ids"]:
+def _user_position_ids(db: Session, user: User) -> set[int]:
+    """The positions a user holds and every position below them - an intent given to a position is also
+    open to whoever manages it. Departments play no part in who may run an intent."""
+    from app.models.lifecycle import Position, PositionMember
+
+    def load() -> set[int]:
+        held = {pid for (pid,) in db.query(PositionMember.position_id).filter(PositionMember.user_id == user.id).all()}
+        if not held:
+            return set()
+        children: dict[int, list[int]] = {}
+        for pid, parent in db.query(Position.id, Position.parent_position_id).filter(Position.tenant_id == user.tenant_id).all():
+            if parent:
+                children.setdefault(parent, []).append(pid)
+        out, todo = set(held), list(held)
+        while todo:
+            for c in children.get(todo.pop(), []):
+                if c not in out:
+                    out.add(c)
+                    todo.append(c)
+        return out
+
+    # asked for every button on a page of records - once per request (a change to positions drops it)
+    return set(cached(db, ("intent_positions", user.id), (Position, PositionMember), load))
+
+
+def allowed_for(entry: dict[str, Any], user_role_ids: list[int], has_roles: bool | None = None,
+                user_position_ids: set[int] | None = None) -> bool:
+    """Given to roles and/or positions: a user with one of the roles, or holding (or managing) one of the
+    positions, may run it; neither given = everyone. has_roles: the user holds roles, switched-off ones
+    included - a user whose roles are all switched off is not "a user without roles"."""
+    roles, positions = entry["role_ids"], entry.get("position_ids") or []
+    if not roles and not positions:
         return True
+    if positions and set(positions) & (user_position_ids or set()):
+        return True
+    if not roles:
+        return False
     if not user_role_ids:
-        return not (has_roles if has_roles is not None else False)
-    return bool(set(entry["role_ids"]) & set(user_role_ids))
+        return not (has_roles if has_roles is not None else False) and not positions
+    return bool(set(roles) & set(user_role_ids))
 
 
 # Change the workspace for the whole tenant - administrators only, whatever roles say.
@@ -657,12 +770,13 @@ def intents_for_user(db: Session, tenant_id: int, user: User) -> list[dict[str, 
         return []
     role_ids = _user_role_ids(db, user)
     has_roles = bool(role_ids) or _has_assigned_roles(db, user)
+    positions = _user_position_ids(db, user)
     served = served_segments(db, tenant_id)
     # a record of the tenant's own types is offered once it has a type - until then only "Design a record type" (INT-158)
     hide = set() if _has_record_types(db, tenant_id) else _RECORD_ACTIONS
     return [
         e for e in all_intents(db, tenant_id)
-        if e["is_active"] and e["code"] not in hide and allowed_for(e, role_ids, has_roles) and (e["code"] not in ADMIN_ONLY or _is_admin(user))
+        if e["is_active"] and e["code"] not in hide and allowed_for(e, role_ids, has_roles, positions) and (e["code"] not in ADMIN_ONLY or _is_admin(user))
         and (e.get("segment") is None or e["segment"] in served)
         and availability(db, tenant_id, user, e["code"]) is None
     ]
@@ -711,9 +825,13 @@ def availability(db: Session, tenant_id: int, user: User, code: str | None, enti
         reason = "You don't have a role yet - ask your administrator for access."
     else:
         role_ids = _user_role_ids(db, user)
-        if allowed_for(found, role_ids, bool(role_ids) or _has_assigned_roles(db, user)):
+        if allowed_for(found, role_ids, bool(role_ids) or _has_assigned_roles(db, user), _user_position_ids(db, user)):
+            if entities:
+                from app.crm_core import record_actions  # an opportunity is worked by whoever it is assigned to
+
+                return record_actions.work_problem(db, tenant_id, user, found["code"], entities)
             return None
-        reason = f"\"{found['label']}\" is not available to your roles - ask your administrator for access."
+        reason = f"\"{found['label']}\" is not available to your roles or positions - ask your administrator for access."
     if entities:
         from app.crm_core import approval_service
 

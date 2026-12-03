@@ -21,7 +21,7 @@ from app.crm_core import login_security
 from app.db import get_db
 from app.models.auth import User
 from app.models.tenant import Tenant
-from app.schemas.admin import BrandingOut
+from app.schemas.admin import DEFAULT_ACCENT, DEFAULT_THEME, BrandingOut
 from app.schemas.auth import (
     ChangePasswordRequest,
     CurrentUserOut,
@@ -200,9 +200,9 @@ def branding(user: User = Depends(get_current_user), db: Session = Depends(get_d
         display_name=tenant.display_name or tenant.name,
         logo_data_url=tenant.logo_data_url,
         brand_color=tenant.brand_color,
-        theme=tenant.theme or "dark",
+        theme=tenant.theme or DEFAULT_THEME,
         theme_user_choice=bool(tenant.theme_user_choice),
-        accent=tenant.accent or "sky",
+        accent=tenant.accent or DEFAULT_ACCENT,
     )
 
 

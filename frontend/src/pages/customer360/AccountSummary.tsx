@@ -12,15 +12,17 @@ export function AccountOrders({ detail, compact = false, onViewAll }: { detail: 
   const { openRecord } = useWorkspace();
   const [query, setQuery] = useState("");
   const orders = [...detail.orders].sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id);
-  const filtered = orders.filter(o => `${o.id} ${o.order_type} ${o.status} ${o.service_account_name}`.toLowerCase().includes(query.toLowerCase()));
+  // an asset-based order reads as what it does to its asset (Modify, Suspend, ...), and names that asset
+  const typeOf = (o: Party360["orders"][number]) => o.order_action ? `${o.order_action}${o.asset_id ? ` · asset #${o.asset_id}` : ""}` : typeLabel(o.order_type);
+  const filtered = orders.filter(o => `${o.id} ${typeOf(o)} ${o.status} ${o.service_account_name}`.toLowerCase().includes(query.toLowerCase()));
   const shown = compact ? orders.slice(0, 5) : filtered;
-  const typeLabel = (t: string) => ({ new: "New connection", change: "Change order", cancel: "Cancellation", suspend: "Suspension" } as Record<string, string>)[t] ?? String(formatCell(t, "text"));
+  function typeLabel(t: string) { return ({ new: "New connection", change: "Change order", cancel: "Cancellation", suspend: "Suspension" } as Record<string, string>)[t] ?? String(formatCell(t, "text")); }
   if (compact) {
     // on the summary: one line per order - what, when, where it stands
     return <section className="account-applet" aria-label="Orders">
       <header className="account-applet-heading"><h3>Orders <span>{orders.length}</span></h3>{orders.length > 0 && <button onClick={onViewAll}>View all →</button>}</header>
       {shown.length ? <ul className="account-row-list">{shown.map(o => <li key={o.id}><button type="button" onClick={() => openRecord("order", o.id)}>
-        <span><strong>#{o.id} · {typeLabel(o.order_type)}</strong><small>{formatCell(o.created_at, "date")}{o.monthly_price ? ` · ${formatValue(o.monthly_price, "money")}/mo` : ""}</small></span>
+        <span><strong>#{o.id} · {typeOf(o)}</strong><small>{formatCell(o.created_at, "date")}{o.monthly_price ? ` · ${formatValue(o.monthly_price, "money")}/mo` : ""}</small></span>
         <StatusChip value={o.status} /></button></li>)}</ul>
         : <p className="account-empty">No orders have been placed.</p>}
     </section>;
@@ -28,7 +30,7 @@ export function AccountOrders({ detail, compact = false, onViewAll }: { detail: 
   return <section className="account-applet" aria-label="Orders">
     <header className="account-applet-heading"><h3>Orders <span>{orders.length}</span></h3>{compact && <button onClick={onViewAll}>View all →</button>}</header>
     {!compact && <div className="account-list-tools"><input aria-label="Search orders" placeholder="Search order, type, status or service account…" value={query} onChange={e => setQuery(e.target.value)} /></div>}
-    <div className="account-table-scroll"><table className="account-table"><thead><tr><th>Order</th><th>Type</th><th>Status</th><th>Created</th>{!compact && <><th>Service account</th><th>Monthly price</th></>}</tr></thead><tbody>{shown.map(o => <tr key={o.id}><td><button onClick={() => openRecord("order", o.id)}>#{o.id}</button></td><td>{({ new: "New connection", change: "Change order", cancel: "Cancellation", suspend: "Suspension" })[o.order_type] ?? formatCell(o.order_type, "text")}</td><td><StatusChip value={o.status} /></td><td>{formatCell(o.created_at, "date")}</td>{!compact && <><td>{o.service_account_name || `#${o.service_account_id}`}</td><td>{formatValue(o.monthly_price, "money")}</td></>}</tr>)}</tbody></table></div>
+    <div className="account-table-scroll"><table className="account-table"><thead><tr><th>Order</th><th>Type</th><th>Status</th><th>Created</th>{!compact && <><th>Service account</th><th>Monthly price</th></>}</tr></thead><tbody>{shown.map(o => <tr key={o.id}><td><button onClick={() => openRecord("order", o.id)}>#{o.id}</button></td><td>{typeOf(o)}</td><td><StatusChip value={o.status} /></td><td>{formatCell(o.created_at, "date")}</td>{!compact && <><td>{o.service_account_name || `#${o.service_account_id}`}</td><td>{formatValue(o.monthly_price, "money")}</td></>}</tr>)}</tbody></table></div>
     {!shown.length && <p className="account-empty">{orders.length ? "No orders match your search." : "No orders have been placed."}</p>}
   </section>;
 }

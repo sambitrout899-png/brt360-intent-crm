@@ -26,7 +26,11 @@ from pathlib import Path
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--data", required=True, help="chat JSONL from the BRT 360 exporter")
+    p.add_argument("--data", help="chat JSONL from the BRT 360 exporter (not needed with --export-only)")
+    p.add_argument("--export-only", action="store_true",
+                   help="skip training and testing: export the adapter a run already saved (<out>-lora) to GGUF")
+    p.add_argument("--eval-limit", type=int, default=60,
+                   help="held-out examples answered right after training (one by one, slow) - evaluate.py does the full set")
     p.add_argument("--base", default="unsloth/Qwen2.5-3B-Instruct", help="e.g. unsloth/Qwen2.5-7B-Instruct, unsloth/Qwen2.5-1.5B-Instruct")
     p.add_argument("--epochs", type=float, default=2.0)
     p.add_argument("--max-seq", type=int, default=8192, help="must fit the CRM's long system prompt")
@@ -51,10 +55,22 @@ def main() -> None:
     # Imported here so --help works without a GPU stack installed - unsloth first, so it can patch trl/transformers.
     from unsloth import FastLanguageModel, is_bfloat16_supported
     from unsloth.chat_templates import get_chat_template, train_on_responses_only
+
+    if args.export_only:
+        # the adapter a run saved before its test (or before a failed / stopped export) - no training again
+        lora = Path(f"{args.out}-lora")
+        if not (lora / "adapter_config.json").exists():
+            raise SystemExit(f"No saved adapter at {lora.resolve()} - train first")
+        print(f"Exporting the saved adapter {lora} (no training, no test)")
+        model, tokenizer = FastLanguageModel.from_pretrained(model_name=str(lora), max_seq_length=args.max_seq, load_in_4bit=True)
+        export(model, tokenizer, args)
+        return
+    if not args.data:
+        raise SystemExit("--data is needed to train")
     from datasets import Dataset
     from trl import SFTConfig, SFTTrainer
 
-    rows = [{"messages": json.loads(line)["messages"]} for line in Path(args.data).read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows =[{"messages": json.loads(line)["messages"]} for line in Path(args.data).read_text(encoding="utf-8").splitlines() if line.strip()]
     random.Random(7).shuffle(rows)
     # held out from every kind of example, so the scorecard covers the hard ones too
     by_kind: dict[str, list] = {}
@@ -112,12 +128,23 @@ def main() -> None:
 
     model.save_pretrained(f"{args.out}-lora")
     tokenizer.save_pretrained(f"{args.out}-lora")
-    print(f"Intent accuracy on held-out requests (by kind): {intent_accuracy(model, tokenizer, eval_rows)}")
+    if args.eval_limit > 0:
+        print(f"Testing on {min(args.eval_limit, len(eval_rows))} held-out examples (evaluate.py scores them all later)")
+        print(f"Intent accuracy on held-out requests (by kind): {intent_accuracy(model, tokenizer, eval_rows[:args.eval_limit])}")
+    else:
+        print("Intent accuracy on held-out requests (by kind): not tested here - run evaluate.py on the server")
+    export(model, tokenizer, args)
 
+
+def export(model, tokenizer, args) -> None:
+    """The model as one GGUF file for Ollama (merged into the base, then quantized)."""
     model.save_pretrained_gguf(f"{args.out}-gguf", tokenizer, quantization_method=args.quant)
-    ggufs = sorted(Path(".").glob(f"{args.out}-gguf*/*.gguf")) + sorted(Path(".").glob("*.gguf"))
-    biggest = max((g for g in ggufs if g.name != f"{args.out}.gguf"), key=lambda g: g.stat().st_size)
-    shutil.copy(biggest, f"{args.out}.gguf")
+    ggufs = [g for g in sorted(Path(".").glob(f"{args.out}-gguf*/*.gguf")) + sorted(Path(".").glob("*.gguf")) if g.name != f"{args.out}.gguf"]
+    # the QUANTIZED file - newer Unsloth keeps the full-size BF16/F16 one next to it, and that is the bigger one
+    quantized = [g for g in ggufs if args.quant.lower().replace("_", "") in g.name.lower().replace("_", "")]
+    chosen = max(quantized or ggufs, key=lambda g: g.stat().st_size)
+    print(f"Model file: {chosen} ({chosen.stat().st_size / 1e9:.1f} GB)")
+    shutil.copy(chosen, f"{args.out}.gguf")
     print(f"GGUF written to {args.out}.gguf - copy it to the server and run:")
     print(f"  bash /opt/brt360/deploy/local_llm.sh import /tmp/{args.out}.gguf")
 

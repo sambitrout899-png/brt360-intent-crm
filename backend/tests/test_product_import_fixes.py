@@ -11,13 +11,25 @@ from app.crm_core import product_model_service as pm
 
 
 def test_comma_separated_price_impacts():
+    m = "recurring"
     assert pm.parse_impacts("100 Mbps:1499 each, 200 Mbps:2,499 each, 1 Gbps:7499 each") == [
-        {"value": "100 Mbps", "type": "per_unit", "amount": 1499.0},
-        {"value": "200 Mbps", "type": "per_unit", "amount": 2499.0},
-        {"value": "1 Gbps", "type": "per_unit", "amount": 7499.0}]
-    assert pm.parse_impacts("Silver 99.5%:0 each, Gold 99.9%:5000 each")[1] == {"value": "Gold 99.9%", "type": "per_unit", "amount": 5000.0}
-    assert pm.parse_impacts("Fiber: +500; DSL: -10%") == [{"value": "Fiber", "type": "flat", "amount": 500.0},
-                                                         {"value": "DSL", "type": "percent", "amount": -10.0}]
+        {"value": "100 Mbps", "type": "per_unit", "amount": 1499.0, "charge": m},
+        {"value": "200 Mbps", "type": "per_unit", "amount": 2499.0, "charge": m},
+        {"value": "1 Gbps", "type": "per_unit", "amount": 7499.0, "charge": m}]
+    assert pm.parse_impacts("Silver 99.5%:0 each, Gold 99.9%:5000 each")[1] == {"value": "Gold 99.9%", "type": "per_unit", "amount": 5000.0, "charge": m}
+    assert pm.parse_impacts("Fiber: +500; DSL: -10%") == [{"value": "Fiber", "type": "flat", "amount": 500.0, "charge": m},
+                                                         {"value": "DSL", "type": "percent", "amount": -10.0, "charge": m}]
+
+
+def test_an_options_each_price_is_its_price_never_times_its_number():
+    """'100 Mbps: 1499 each' on a list of speeds is what 100 Mbps costs - it was charged 100 x 1499."""
+    from app.crm_core import product_config_service as pc
+
+    design = {"components": [], "price_rules": [], "attributes": [{
+        "name": "Speed", "kind": "pricing", "values": ["Up to 100 Mbps", "Up to 300 Mbps"], "unit": None, "component": None,
+        "price_impacts": [{"value": "Up to 100 Mbps", "type": "per_unit", "amount": 499}, {"value": "*", "type": "per_unit", "amount": 5}]}]}
+    total, lines = pc.price(1300, design, {"Speed": "Up to 100 Mbps"})
+    assert total == 1300 + 499 and [l["amount"] for l in lines] == [499]
 
 
 def test_must_not_be_keeps_the_value():

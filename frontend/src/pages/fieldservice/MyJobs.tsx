@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { fsApi } from "../../api/client";
 import ActivityPanel from "./ActivityPanel";
+import GeoFenceBar from "./GeoFenceBar";
 import type { Engineer, FsActivity, InvLocation } from "./types";
 import { BTN, CARD, Chip, Drawer, Empty, INPUT, PriorityTag, Section, StatusPill } from "./ui";
 import { fmtTime, fmtWhen, todayIso } from "./style";
@@ -149,6 +150,7 @@ export default function MyJobs({ onRequestIntent }: { onRequestIntent: (t: strin
       )}
 
       <Drawer open={open !== null} onClose={() => setOpen(null)} title={jobs.find((j) => j.id === open)?.subject ?? "Job"}>
+        {open && <GeoFenceBar activityId={open} />}
         {open && <ActivityPanel activityId={open} onChanged={load} onRequestIntent={onRequestIntent} fieldMode />}
       </Drawer>
     </div>

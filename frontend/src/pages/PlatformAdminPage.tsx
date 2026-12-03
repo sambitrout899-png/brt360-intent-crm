@@ -6,8 +6,9 @@ import type { Tenant } from "../api/types";
 import { BrtLogo } from "../components/shell/BrtBrand";
 import PlatformLicensing from "../components/licensing/PlatformLicensing";
 import ThemePicker, { UserThemeButton } from "../components/ThemePicker";
-import { applyOrganizationTheme } from "../theme";
+import { applyOrganizationTheme, DEFAULT_ACCENT, DEFAULT_THEME } from "../theme";
 import type { AppAccent, AppTheme } from "../theme";
+import { emailProblem } from "../formats";
 
 const MAX_LOGO_KB = 512;
 const FIELD = "mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200";
@@ -33,9 +34,9 @@ function TenantEditor({ tenant, onSaved, onCancel }: { tenant: Tenant; onSaved: 
     vertical: tenant.vertical,
     brand_color: tenant.brand_color ?? "",
     logo_data_url: tenant.logo_data_url ?? "",
-    theme: (tenant.theme ?? "dark") as AppTheme,
+    theme: (tenant.theme ?? DEFAULT_THEME) as AppTheme,
     theme_user_choice: !!tenant.theme_user_choice,
-    accent: (tenant.accent ?? "sky") as AppAccent,
+    accent: (tenant.accent ?? DEFAULT_ACCENT) as AppAccent,
   });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -174,7 +175,7 @@ function TenantEditor({ tenant, onSaved, onCancel }: { tenant: Tenant; onSaved: 
 
 function emptyForm() {
   return { licensed_modules: ["telecom_crm"], name: "", slug: "", vertical: TENANT_VERTICALS[2] as string, adminEmail: "", adminPassword: "", adminName: "Admin",
-           theme: "dark" as AppTheme, themeUserChoice: false, accent: "sky" as AppAccent };
+           theme: DEFAULT_THEME, themeUserChoice: false, accent: DEFAULT_ACCENT };
 }
 
 export default function PlatformAdminPage({ onLoggedOut }: { onLoggedOut: () => void }) {
@@ -198,6 +199,10 @@ export default function PlatformAdminPage({ onLoggedOut }: { onLoggedOut: () => 
     const slug = form.slug.trim().toLowerCase();
     if (!form.name.trim() || !form.slug.trim() || !form.adminEmail.trim() || form.adminPassword.length < 12) {
       setError("Name, slug, admin email, and an admin password (12+ characters) are all required.");
+      return;
+    }
+    if (emailProblem(form.adminEmail)) {
+      setError(`Admin email ${emailProblem(form.adminEmail)}.`);
       return;
     }
     if (!/^[a-z0-9][a-z0-9-]*$/.test(slug) || slug.length > 100) {

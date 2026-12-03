@@ -253,7 +253,14 @@ def opportunity_feasibility(opportunity_id: int, address: str = "", db: Session 
     """The site, the location serving it, each resource the product needs and whether it's free there, and what
     is already held for the deal. Nothing is reserved."""
     _visible_opportunity(db, access, opportunity_id)
-    return _do(db, lambda: inv.opportunity_view(db, tenant_id, opportunity_id, address))
+
+    def run() -> Payload:
+        from app.crm_core import gis_service
+
+        view = inv.opportunity_view(db, tenant_id, opportunity_id, address)
+        view["geo"] = gis_service.site_geo(db, tenant_id, address or view.get("address") or "")  # the site on the map
+        return view
+    return _do(db, run)
 
 
 @presales_router.post("/{opportunity_id}/hold", dependencies=[_write])

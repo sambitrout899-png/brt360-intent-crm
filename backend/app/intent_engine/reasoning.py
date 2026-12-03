@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.config import get_settings
-from app.intent_engine import abo_intents, b2c_intents, comm_intents, config_intents, om_intents, fulfillment_intents, inventory_intents, mobile_intents, bulk_intents, record_intents, quote_intents, sto_intents
+from app.intent_engine import abo_intents, b2c_intents, comm_intents, config_intents, om_intents, fulfillment_intents, inventory_intents, mobile_intents, bulk_intents, record_intents, quote_intents, sto_intents, catalog_intents, svcops_intents, revision_intents, material_intents, performance_intents
 
 
 @dataclass
@@ -93,6 +93,11 @@ _REQUIRED_FIELDS.update(inventory_intents.REQUIRED)
 _REQUIRED_FIELDS.update(mobile_intents.REQUIRED)
 _REQUIRED_FIELDS.update(bulk_intents.REQUIRED)
 _REQUIRED_FIELDS.update(record_intents.REQUIRED)
+_REQUIRED_FIELDS.update(catalog_intents.REQUIRED)
+_REQUIRED_FIELDS.update(svcops_intents.REQUIRED)
+_REQUIRED_FIELDS.update(revision_intents.REQUIRED)
+_REQUIRED_FIELDS.update(material_intents.REQUIRED)
+_REQUIRED_FIELDS.update(performance_intents.REQUIRED)
 
 
 def _consumer_order(intent_type: str, entities: dict[str, Any]) -> bool:
@@ -136,6 +141,16 @@ def _missing_fields(intent_type: str, entities: dict[str, Any], required: list[s
         missing.extend(mobile_intents.missing(intent_type, entities))
     if intent_type in record_intents.CODES:
         missing.extend(record_intents.missing(intent_type, entities))
+    if intent_type in catalog_intents.CODES:
+        missing.extend(catalog_intents.missing(intent_type, entities))
+    if intent_type in svcops_intents.CODES:
+        missing.extend(svcops_intents.missing(intent_type, entities))
+    if intent_type in revision_intents.CODES:
+        missing.extend(revision_intents.missing(intent_type, entities))
+    if intent_type in material_intents.CODES:
+        missing.extend(material_intents.missing(intent_type, entities))
+    if intent_type in performance_intents.CODES:
+        missing.extend(performance_intents.missing(intent_type, entities))
     if intent_type == "INT-32" and not (entities.get("to_user") or entities.get("to_position") or entities.get("to_department")):
         missing.append("to_user or to_position or to_department")
     return missing
@@ -254,8 +269,11 @@ def _context_missing(intent_type: str, context: dict[str, Any], entities: dict[s
     if intent_type == "INT-30":
         if context.get("quote") is None:
             missing.append("quote (not found)")
-        elif context.get("quote_editable"):
-            missing.append(f"quote is still editable (status={context['quote']['status']}) - revise it in place instead")
+        elif context.get("quote_editable") and not any(entities.get(k) not in (None, "", {}, []) for k in (
+                "offering_name", "quantity", "pricing_attributes", "technical_attributes", "requested_discount_pct",
+                "service_term_months", "site_address")):
+            missing.append(f"what to change - the quote is still a draft (status={context['quote']['status']}): give the product, "
+                           "options, quantity, discount, term or site for its new version, or revise it in place")
     return missing
 
 

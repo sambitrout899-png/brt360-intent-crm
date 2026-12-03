@@ -95,7 +95,11 @@ def gate(
     """The record approval a record needs to enter `to_state`, opened (or
     re-opened after a rejection) when the tenant has a rule for it. None =
     no approval needed, or already approved: the caller goes ahead."""
-    rule = approval_service.resolve_record(db, tenant_id, entity_type, to_state)
+    from app.crm_core import lifecycle_service
+
+    obj = lifecycle_service.get_record(db, tenant_id, entity_type, entity_id)
+    # the rule for the record's segment - a B2B stage approval never holds a consumer's record
+    rule = approval_service.resolve_record(db, tenant_id, entity_type, to_state, approval_service.record_segment(db, entity_type, obj))
     if rule is None:
         return None
     existing = approval_service.get_chain_instance(db, entity_type, entity_id, to_state)
@@ -227,6 +231,9 @@ def build_int37_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         opportunity.offering_name = offering.name
         if entities.get("quantity"):
             opportunity.quantity = int(entities["quantity"])
+        term = process_service.parse_term(entities.get("service_term_months"))
+        if term:
+            config.service_term_months = term  # the duration the customer asked for - its quotes start from it
         instance_service.record(instance, configured, opportunity.quantity)
         config.pricing_attributes_json = json.dumps(configured["pricing"])
         config.technical_attributes_json = json.dumps(configured["technical"]) if configured["technical"] else config.technical_attributes_json
@@ -238,6 +245,8 @@ def build_int37_steps(db: Session, tenant_id: int, execution_id: int, entities: 
             "opportunity_id": opportunity.id, "offering_name": offering.name, "quantity": opportunity.quantity,
             "pricing_attributes": configured["pricing"], "stage": opportunity.stage.value,
         }
+        if process_service.service_term_of(db, opportunity=opportunity):
+            result["service_term_months"] = process_service.service_term_of(db, opportunity=opportunity)
         if configured["technical"]:
             result["technical_attributes"] = configured["technical"]
         if configured["designed"]:
@@ -284,9 +293,15 @@ def build_int38_steps(db: Session, tenant_id: int, execution_id: int, entities: 
                 f"Opportunity {opportunity.id} is {opportunity.stage.value.replace('_', ' ')} - configure the product first"
             )
         config = process_service.opportunity_config(opportunity, create=True)
-        config.site_address = " ".join(str(entities.get("address") or "").split()).strip(" ,") or config.site_address
-        if not config.site_address:
-            raise ValueError("Give the site address Presales should check")
+        from app.crm_core import comm_mobile, feasibility_service
+
+        if comm_mobile.opportunity_site_free(db, tenant_id, opportunity):
+            config.site_address = None  # a mobile product installs nothing - Presales checks coverage and numbers, no site
+        else:
+            config.site_address = (" ".join(str(entities.get("address") or "").split()).strip(" ,") or config.site_address
+                                   or feasibility_service.opportunity_site(db, tenant_id, opportunity)[0][:300] or None)
+            if not config.site_address:
+                raise ValueError("Give the site address Presales should check")
         config.technical_parameters = entities.get("technical_parameters") or config.technical_parameters
         update_technical(db, tenant_id, opportunity, entities.get("technical_attributes"))
         process_service.set_account_manager(opportunity, actor(entities))
@@ -349,8 +364,16 @@ def presales_outcome(
         db.flush()
         process_service.hand_to_user(db, tenant_id, "opportunity", opportunity.id, process_service.account_manager_of(opportunity),
                                      "Not feasible - reconfigure with the customer", "process")
+        from app import capabilities
+
+        revised = capabilities.service("revision.on_presales")(db, tenant_id, opportunity, "failed")  # a revision's change opportunity
+        if revised:
+            result.update(revised)
     elif outcome == "passed":
-        if network and not entities.get("skip_reservation"):
+        from app.crm_core import comm_mobile
+
+        # a mobile product has no site to build at: its number and SIM come from inventory at activation
+        if network and not entities.get("skip_reservation") and not comm_mobile.opportunity_site_free(db, tenant_id, opportunity):
             # feasible means buildable: what the deal needs is held at the location serving the site
             # (what Presales already reserved is kept), and moves to the order created from the deal
             try:
@@ -388,6 +411,12 @@ def presales_outcome(
 def mark_feasible(db: Session, tenant_id: int, opportunity: Opportunity) -> dict[str, Any]:
     opportunity.stage = OpportunityStage.feasible
     db.flush()
+    from app import capabilities
+
+    # a revision's change opportunity: the quote version it checks moves on by itself (approval / the order)
+    revised = capabilities.service("revision.on_presales")(db, tenant_id, opportunity, "passed")
+    if revised:
+        return {"opportunity_id": opportunity.id, "stage": opportunity.stage.value, **revised}
     process_service.hand_to_user(db, tenant_id, "opportunity", opportunity.id, process_service.account_manager_of(opportunity),
                                  "Feasible - prepare the quote", "process")
     return {"opportunity_id": opportunity.id, "stage": opportunity.stage.value}
@@ -587,13 +616,21 @@ def build_int41_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         name = str(entities.get("name") or "").strip()
         if not name:
             raise ValueError("Give the customer's name")
+        from app.crm_core import contact_format
+
+        contact_format.clean({"name": name, "phone": entities.get("phone"), "email": entities.get("email")},
+                             labels={"phone": "Mobile number"}, segment="B2C")
         party = Party(tenant_id=tenant_id, name=name, party_type="individual",
                       email=entities.get("email") or None, phone=entities.get("phone") or None)
         party.profile = PartyProfile(segment="B2C", account_status="account")
         db.add(party)
         db.flush()
+        # filled from the KYC provider: its verified details (date of birth, ID proof, address) and the identity check
+        from app.crm_core import kyc_service
+
+        kyc = kyc_service.attach(db, tenant_id, party, entities.get("kyc_token"))
         event_bus.publish(db, execution_id, "consumer.added", {"party_id": party.id, "name": party.name})
-        return {"party_id": party.id, "name": party.name, "segment": "B2C"}
+        return {"party_id": party.id, "name": party.name, "segment": "B2C", **({"kyc": kyc} if kyc else {})}
 
     steps = [SagaStep("add_consumer", step1)]
     from app.orchestration import actions_prospect

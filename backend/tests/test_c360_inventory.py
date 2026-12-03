@@ -29,6 +29,7 @@ def _fulfilled(client, product, company):
     order_id = _generated_order(client, company, product)
     at_address(client, order_id)
     approve_order(client, order_id)
+    close_next_field_job(client, order_id)  # installed - the network is activated, the service is live
     return order_id, _party(client, order_id)
 
 
@@ -61,8 +62,8 @@ def test_the_360_shows_the_network_the_customer_runs_on(client):
     assert {r["identifier"] for r in rw["network.resources"]["data"]["rows"]} >= {"ONT-BLR-0001", "100"}
     assert rw["inventory.devices"]["data"]["rows"][0]["device_id"] == "ONT-BLR-0001"
 
-    # the field closes the TOM jobs: the installed asset knows its service record
-    for _ in range(3):
+    # the field closes the rest of the TOM jobs: the installed asset knows its service record
+    for _ in range(2):
         close_next_field_job(client, order_id)
     network = client.get(f"/api/c360/parties/{party_id}/network").json()
     assets = client.get(f"/api/parties/{party_id}/360").json()["service_accounts"][0]["assets"]
@@ -92,6 +93,37 @@ def test_equipment_in_trouble_reaches_the_customer(client):
     network = client.get(f"/api/c360/parties/{party_id}/network").json()
     reasons = network["at_risk"][0]["reasons"]
     assert any("is down" in r for r in reasons) and network["services"][0]["oper_status"] in ("down", "degraded")
+
+
+def test_an_installed_service_suspended_resumed_and_ended_is_kept_in_step_in_inventory(client):
+    """The asset's change orders reach Network Inventory: a modify changes the same service record (never a second
+    one), a suspension marks the service and everything it uses suspended (nothing released), a resume brings them
+    back up, a termination gives everything back."""
+    from test_offering_order_intent import invoke
+
+    order_id, party_id = _fulfilled(client, "C360 Life Fiber", "Lifecycle Ltd")
+    for _ in range(2):
+        close_next_field_job(client, order_id)
+    asset_id = client.get(f"/api/parties/{party_id}/360").json()["service_accounts"][0]["assets"][0]["id"]
+
+    def network():
+        return client.get(f"/api/c360/parties/{party_id}/network").json()
+
+    modified = invoke(client, "INT-107", asset_id=asset_id, asset_operation="modify", quantity=2)
+    assert modified["status"] == "executed", modified
+    assert [s["service"] for s in network()["services"]] == ["SVC-000001"]  # the change worked on the same service record
+
+    for operation, expected in (("suspend", "suspended"), ("resume", "up")):
+        done = invoke(client, "INT-107", asset_id=asset_id, asset_operation=operation)
+        assert done["status"] == "executed", done
+        service = network()["services"][0]
+        assert service["oper_status"] == expected, (operation, service)
+        uses = {r["resource_type"]: r for r in service["uses"]}
+        assert uses["ont"]["oper_status"] == expected and uses["port"]["status"] == "in_use", (operation, uses)  # kept, not released
+
+    ended = invoke(client, "INT-107", asset_id=asset_id, asset_operation="terminate")
+    assert ended["status"] == "executed", ended
+    assert network()["services"] == []  # the service record is retired, its port / ONT / VLAN / IP back in stock
 
 
 def test_a_connected_network_system_still_wins(client):

@@ -114,10 +114,13 @@ def test_eligibility_compatibility_and_constraint_rules(client):
 
     elig = client.post(f"/api/admin/product-model/{BBI}/rules", json={"rule_type": "eligibility", "text": "only for B2B customers"})
     assert elig.json()["explanation"] == f"{BBI} is only for customers whose Segment is B2B"
-    consumer = _run(client, "INT-15", name="Ravi Kumar", segment="B2C")["result"]["party_id"]
+    consumer = _run(client, "INT-15", name="Ravi Kumar", segment="B2C", phone="98450 12345",
+                    details={"id_type": "Aadhaar", "id_number": "2345 6789 0123"})["result"]["party_id"]
     # Vanilla B2C goes straight to an order (no lead); this checks lead interest ignoring eligibility,
     # so it uses the tenant switch that brings the B2C lead path back.
-    assert client.put("/api/admin/order-management/b2c-journey", json={"direct_order": False}).status_code == 200
+    from tests.test_b2c_direct_order import set_b2c_path
+
+    set_b2c_path(client, "lead")
     interest = _run(client, "INT-46", party_id=consumer, products=[BBI])
     assert interest["status"] == "executed", interest
     business, _ = _opportunity(client, name="Oman Freight")

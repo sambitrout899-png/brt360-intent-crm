@@ -72,11 +72,12 @@ export default function NetworkAttributes({ workOrderId, editable, onSaved }: { 
         if (added?.name.trim() && added.value.trim()) vals[added.name.trim()] = added.value.trim();
         return { order_item_id: prod.order_item_id, values: vals, defaults };
       });
-      const out = await fsApi<{ overridden: string[]; missing: string[] }>(`/work-orders/${workOrderId}/network-attributes`, "POST", { products });
+      const out = await fsApi<{ overridden: string[]; missing: string[]; warnings?: string[] }>(`/work-orders/${workOrderId}/network-attributes`, "POST", { products });
+      const warn = out.warnings?.length ? ` ⚠ ${out.warnings.join(" ")}` : "";
       setDone(
-        out.missing.length
+        (out.missing.length
           ? `Saved - still needed before the job can close: ${out.missing.join("; ")}`
-          : `Saved${out.overridden.length ? ` - ${out.overridden.length} default${out.overridden.length === 1 ? "" : "s"} overridden` : ""}`
+          : `Saved${out.overridden.length ? ` - ${out.overridden.length} default${out.overridden.length === 1 ? "" : "s"} overridden` : ""}`) + warn
       );
       setExtra({});
       await load();

@@ -156,7 +156,8 @@ def rank(db: Session, tenant_id: int, activity_id: int, days: int = 7, now: Any 
     out = []
     for tech, profile in fs.engineers(db, tenant_id):
         skills = fs.skills_of(profile, tech)
-        missing = [s for s in needs if s not in skills]
+        # skills not recorded yet (a new engineer from the roster): not held against them - those with the skill rank higher
+        missing = [s for s in needs if s not in skills] if skills else []
         cal = calendar_of(db, tenant_id, profile)
         start_day = cal.local_date(max(now, act.earliest_start or now))
         first = _slot_for(db, tenant_id, act, tech, profile, start_day, days, now, per_gap=1)
@@ -233,7 +234,11 @@ def book(db: Session, tenant_id: int, activity_id: int, technician_id: int, star
     act, wo = fs.activity(db, tenant_id, activity_id)
     if wo.status in ("complete", "cancelled", "en_route", "on_site"):
         raise ValueError(f"An activity that is '{wo.status.replace('_', ' ')}' can't be rescheduled")
+    from app.crm_core import fs_roster
+
     tech = fs._own(db, Technician, technician_id, tenant_id, "Engineer")
+    if fs_roster.active(db, tenant_id).filter(Technician.id == tech.id).first() is None:
+        raise ValueError(f"{tech.name} is not a field engineer - only people holding the field engineer position or role can be sent")
     current = fs.assigned_technician(db, wo)
     if act.locked and current is not None and current.id != tech.id:
         raise ValueError(f"The assignment is locked to {current.name} - unlock it to change the engineer")
@@ -245,7 +250,8 @@ def book(db: Session, tenant_id: int, activity_id: int, technician_id: int, star
     profile = fs.engineer_profile(db, tenant_id, tech)
     cal = calendar_of(db, tenant_id, profile)
     if not force:
-        missing = [s for s in _needs(act) if s not in fs.skills_of(profile, tech)]
+        held = fs.skills_of(profile, tech)
+        missing = [s for s in _needs(act) if s not in held] if held else []
         if missing:
             raise ValueError(f"{tech.name} lacks {', '.join(missing)} - book anyway to override")
         clash = [b for b in busy(db, tenant_id, tech.id, begin, end, exclude_activity=act.id)]

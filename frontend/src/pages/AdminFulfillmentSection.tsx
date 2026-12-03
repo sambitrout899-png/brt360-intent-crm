@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  addStandardFulfillmentPatterns,
   createFulfillmentPattern,
+  restoreFulfillmentPattern,
   createFulfillmentPatternFromTemplate,
   deleteFulfillmentPattern,
   getFulfillmentOrder,
@@ -70,9 +72,12 @@ function errorText(e: unknown, fallback: string) {
 }
 
 function toInput(p: FulfillmentPattern): FulfillmentPatternInput {
-  const { name, description, products, segment, order_type, priority, mode, trigger_intents, graph } = p;
-  return { name, description, products, segment, order_type, priority, mode, trigger_intents, graph };
+  const { name, description, products, segment, order_type, service_type, payment_type, priority, mode, trigger_intents, graph } = p;
+  return { name, description, products, segment, order_type, service_type, payment_type, priority, mode, trigger_intents, graph };
 }
+
+const SERVICE_TYPES: [string, string][] = [["", "any"], ["fixed", "Fixed line"], ["fixed_voip", "Fixed line with VoIP"], ["mobile", "Mobile"]];
+const serviceLabel = (s: string) => SERVICE_TYPES.find(([k]) => k === s)?.[1] ?? s;
 
 function codesOf(triggers: string): string[] {
   return triggers.split(",").map((c) => c.trim()).filter(Boolean);
@@ -481,14 +486,20 @@ function PatternDesigner({ catalog }: { catalog: FulfillmentCatalog }) {
     return (
       <div className="space-y-4">
         {error && <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</p>}
+        {notice && <p className="text-xs text-emerald-400">{notice}</p>}
         <div className="flex flex-wrap gap-2">
           <button disabled={busy} onClick={() => run(() => createFulfillmentPatternFromTemplate(), (p) => { load(); open(p); })}
             className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-bold text-white hover:bg-sky-500 disabled:opacity-50">
             + New from the eTOM template (fixed broadband)
           </button>
-          <button disabled={busy} onClick={() => run(() => createFulfillmentPattern({ name: "New fulfillment pattern", description: "", products: "", segment: "", order_type: "new", priority: 100, mode: "deterministic", trigger_intents: "", graph: { nodes: [], edges: [] } }), (p) => { load(); open(p); })}
+          <button disabled={busy} onClick={() => run(() => createFulfillmentPattern({ name: "New fulfillment pattern", description: "", products: "", segment: "", order_type: "new", service_type: "", payment_type: "", priority: 100, mode: "deterministic", trigger_intents: "", graph: { nodes: [], edges: [] } }), (p) => { load(); open(p); })}
             className={BTN}>
             + Blank pattern
+          </button>
+          <button disabled={busy} title="B2B / B2C fixed line, with VoIP, and mobile - prepaid and postpaid. Only the ones missing are added; your changes are kept."
+            onClick={() => run(addStandardFulfillmentPatterns, (r) => { load(); setNotice(r.created ? `Added ${r.created} out-of-the-box plan(s)` : "You have all the out-of-the-box plans"); })}
+            className={BTN}>
+            ↺ Add missing out-of-the-box plans
           </button>
         </div>
         <DescribeBox catalog={catalog} replacing={false} onDraft={async (d) => {
@@ -504,9 +515,12 @@ function PatternDesigner({ catalog }: { catalog: FulfillmentCatalog }) {
                 <span className="font-bold text-slate-100">{p.name}</span>
                 <span className={`rounded px-1.5 text-[10px] font-bold ${p.is_active ? "bg-emerald-500/15 text-emerald-300" : "bg-slate-700/40 text-slate-400"}`}>{p.is_active ? "ACTIVE" : "DRAFT"}</span>
                 {p.mode === "llm" && <span className="rounded bg-violet-500/15 px-1.5 text-[10px] font-bold text-violet-300">AI-PLANNED</span>}
+                {p.standard_key && <span className="rounded bg-sky-500/15 px-1.5 text-[10px] font-bold text-sky-300" title="One of the out-of-the-box plans - edit it freely, restore it any time">OUT OF THE BOX</span>}
                 {p.validation_errors.length > 0 && <span className="rounded bg-red-500/15 px-1.5 text-[10px] font-bold text-red-300">{p.validation_errors.length} ISSUE(S)</span>}
               </div>
-              <p className="mt-1 text-xs text-slate-400">{p.products ? `Products: ${p.products}` : "Any product"} · {p.segment || "any segment"} · {p.order_type || "any"} orders · priority {p.priority} · v{p.version}</p>
+              <p className="mt-1 text-xs text-slate-400">
+                {p.products ? `Products: ${p.products}` : "Any product"} · {p.segment || "any segment"} · {p.service_type ? serviceLabel(p.service_type) : "any service"} · {p.payment_type || "prepaid or postpaid"} · {p.order_type || "any"} orders · priority {p.priority} · v{p.version}
+              </p>
               <p className="mt-1 text-xs text-slate-500">{LAYERS.map((l) => `${l} ${p.graph.nodes.filter((n) => n.layer === l).length}`).join(" · ")} steps</p>
               <p className="mt-1 text-xs text-slate-500">
                 Started by: {p.started_by.map((c) => catalog.trigger_intents.find((i) => i.code === c)?.label ?? c).join(", ")}
@@ -548,6 +562,16 @@ function PatternDesigner({ catalog }: { catalog: FulfillmentCatalog }) {
         <label>Order type
           <select value={form.order_type} onChange={(e) => setForm({ ...form, order_type: e.target.value })} className={INPUT}>
             {["new", "change", "cancel", "suspend", ""].map((s) => <option key={s} value={s}>{s || "any"}</option>)}
+          </select>
+        </label>
+        <label title="Read from the order's products: a mobile product line = Mobile, connectivity with a VoIP line = Fixed line with VoIP, connectivity = Fixed line">Service type
+          <select value={form.service_type} onChange={(e) => setForm({ ...form, service_type: e.target.value })} className={INPUT}>
+            {SERVICE_TYPES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+          </select>
+        </label>
+        <label title="The order's payment-type option, else its billing profile (or the mobile plan) - postpaid when nothing says">Payment
+          <select value={form.payment_type} onChange={(e) => setForm({ ...form, payment_type: e.target.value })} className={INPUT}>
+            {["", "prepaid", "postpaid"].map((s) => <option key={s} value={s}>{s || "prepaid or postpaid"}</option>)}
           </select>
         </label>
         <label className="md:col-span-4">Description<input value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} className={INPUT} /></label>
@@ -608,7 +632,12 @@ function PatternDesigner({ catalog }: { catalog: FulfillmentCatalog }) {
           <input value={previewOrder} onChange={(e) => setPreviewOrder(e.target.value.replace(/\D/g, ""))} placeholder="optional" className={`${INPUT} w-28`} />
         </label>
         <button disabled={busy} onClick={() => run(() => previewFulfillmentPattern(editing.id, previewOrder ? Number(previewOrder) : null), setPreview)} className={BTN}>Preview the plan</button>
-        {!editing.is_active && (
+        {editing.standard_key && (
+          <button disabled={busy} title="Back to how this out-of-the-box plan came - saved as a new version; orders already running keep theirs"
+            onClick={() => run(() => restoreFulfillmentPattern(editing.id), (p) => { setEditing(p); setForm(toInput(p)); setNotice(`Restored - v${p.version}`); load(); })}
+            className={BTN}>↺ Restore the out-of-the-box plan</button>
+        )}
+        {!editing.is_active && !editing.standard_key && (
           <button disabled={busy} onClick={() => run(() => deleteFulfillmentPattern(editing.id), () => { setEditing(null); setForm(null); load(); })}
             className={`${BTN} ml-auto hover:border-red-500 hover:text-red-400`}>Delete</button>
         )}

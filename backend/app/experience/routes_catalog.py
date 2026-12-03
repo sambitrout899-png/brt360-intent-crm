@@ -49,20 +49,20 @@ def offering_versions(
 @router.get("/audit/feed")
 def audit_feed(
     q: str | None = None, status: str | None = None, code: str | None = None, user_id: int | None = None, channel: str | None = None,
-    days: int | None = 30, record: str | None = None, limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0),
+    days: int | None = 30, record: str | None = None, limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0), kind: str | None = None,
     db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id),
 ) -> dict:
     """The audit trail, filtered, with counts and one readable outcome per execution."""
     from app.crm_core import audit_service
 
     return audit_service.feed(db, tenant_id, q=q, status=status, code=code, user_id=user_id, channel=channel,
-                              days=days if days and days > 0 else None, record=record, limit=max(1, min(limit, 200)), offset=max(0, offset))
+                              days=days if days and days > 0 else None, record=record, limit=max(1, min(limit, 200)), offset=max(0, offset), kind=kind)
 
 
 @router.get("/audit/feed/export")
 def audit_export(
     format: str = "pdf", q: str | None = None, status: str | None = None, code: str | None = None, user_id: int | None = None,
-    channel: str | None = None, days: int | None = 30, record: str | None = None,
+    channel: str | None = None, days: int | None = 30, record: str | None = None, kind: str | None = None,
     db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id),
 ) -> Response:
     """The filtered audit trail as a PDF report (or a formatted Excel sheet) - up to 2,000 entries."""
@@ -70,7 +70,7 @@ def audit_export(
     from app.documents import MEDIA, STATUS, Pdf, xlsx
 
     feed = audit_service.feed(db, tenant_id, q=q, status=status, code=code, user_id=user_id, channel=channel,
-                              days=days if days and days > 0 else None, record=record, limit=2000, offset=0)
+                              days=days if days and days > 0 else None, record=record, limit=2000, offset=0, kind=kind)
     items = feed.get("items") or []
     headers = ["When", "Action", "Code", "Who", "Channel", "Status", "Outcome"]
     rows = [[str(i.get("at") or "")[:16].replace("T", " "), i.get("label") or "", i.get("code") or "", (i.get("user") or {}).get("name") or "",
@@ -90,6 +90,17 @@ def audit_export(
         doc.table(headers, rows, widths=[1.3, 1.8, 0.8, 1.2, 0.8, 0.7, 3.2], size=7.5)
         content, media = doc.bytes("BRT 360 · Audit trail"), MEDIA["pdf"]
     return Response(content, media_type=media, headers={"Content-Disposition": f'attachment; filename="audit-trail-{stamp}.{format if format == "xlsx" else "pdf"}"'})
+
+
+@router.get("/audit/flow-runs/{log_id}")
+def audit_flow_run(log_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict:
+    """One flow run, step by step, in plain words - with the calls it made to outside systems."""
+    from app import capabilities
+
+    story = capabilities.service("flow.run_story")(db, tenant_id, log_id)
+    if story is None:
+        raise HTTPException(404, "Flow run not found")
+    return story
 
 
 @router.get("/audit/{execution_id}/story")

@@ -354,6 +354,11 @@ def find_or_create_participant(db, tenant_id: int, data: dict) -> tuple[int | No
         return None, existing.id
     if not (data.get("name") or "").strip():
         raise HTTPException(422, f"{email} is not in the directory - give their name to add them")
+    from app.crm_core import contact_format
+
+    problems = contact_format.check({"name": data["name"].strip(), "email": email, "phone": (data.get("phone") or "").strip()})
+    if problems:
+        raise HTTPException(422, "; ".join(problems))
     row = TrainingParticipant(tenant_id=tenant_id, name=data["name"].strip()[:200], email=email,
                               phone=(data.get("phone") or "")[:40], organization=(data.get("organization") or "")[:200])
     db.add(row)

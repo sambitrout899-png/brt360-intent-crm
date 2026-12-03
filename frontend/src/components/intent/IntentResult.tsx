@@ -6,12 +6,15 @@ import { useStoredSize } from "../useStoredSize";
 import { useWorkspace } from "../../workspace";
 import { humanizeCodes } from "../../intentLabels";
 import { formatValue, prettyState } from "./intentUi";
+import NumberChoices, { type NumberChoice } from "../orders/NumberChoices";
+import JourneyCheckCard from "./JourneyCheckCard";
 
 const STATUS: Record<string, { title: string; cls: string; icon: string }> = {
   executed: { title: "Done", cls: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300", icon: "✓" },
   needs_review: { title: "Needs your input", cls: "border-amber-500/40 bg-amber-500/10 text-amber-300", icon: "…" },
   failed: { title: "Not done", cls: "border-red-500/40 bg-red-500/10 text-red-300", icon: "✕" },
   verification_failed: { title: "Done, but could not be verified", cls: "border-red-500/40 bg-red-500/10 text-red-300", icon: "!" },
+  journey_check: { title: "Not run - out of its journey", cls: "border-amber-500/40 bg-amber-500/10 text-amber-300", icon: "🧭" },
 };
 
 const CHANGE_BADGE: Record<string, string> = {
@@ -20,7 +23,7 @@ const CHANGE_BADGE: Record<string, string> = {
   involved: "bg-slate-700/60 text-slate-300",
 };
 
-function RecordCard({ record, compact }: { record: OutcomeRecord; compact: boolean }) {
+function RecordCard({ record, compact, here = false }: { record: OutcomeRecord; compact: boolean; here?: boolean }) {
   const { openRecord } = useWorkspace();
   const [all, setAll] = useState(false);
   const shown = all ? record.fields : record.fields.slice(0, compact ? 4 : 6);
@@ -63,7 +66,8 @@ function RecordCard({ record, compact }: { record: OutcomeRecord; compact: boole
             +{record.fields.length - shown.length} more
           </button>
         )}
-        {record.openable && (
+        {/* not for the record already open around this result (its record panel) - opening it again did nothing */}
+        {record.openable && !here && (
           <button onClick={() => openRecord(record.entity_type as EntityType, record.entity_id)} className="ml-auto font-semibold text-sky-400 hover:text-sky-300">
             Open →
           </button>
@@ -82,8 +86,11 @@ export default function IntentResult({
   techView = false,
   resizable = false,
   onNext,
+  openedRecord,
 }: {
   response: IntentResponse;
+  /** the record already open around this result - its card offers no "Open" */
+  openedRecord?: { entityType: string; entityId: number };
   compact?: boolean;
   techView?: boolean;
   /** shown in a window: the outcome and "What's next" can be resized against each other */
@@ -124,6 +131,24 @@ export default function IntentResult({
     if (Number(out.document_id) > 0) attached.push({ id: Number(out.document_id), quoteId: Number(out.quote_id), label: "Proposal" });
     if (Number(out.agreement_document_id) > 0) attached.push({ id: Number(out.agreement_document_id), quoteId: Number(out.quote_id), label: "Agreement" });
   }
+
+  // number feasibility answered with the numbers a mobile line can have (vanity and standard)
+  const numbers = response.status === "executed" && Number(out.order_id) > 0 && out.numbers && typeof out.numbers === "object"
+    ? (out.numbers as { vanity: NumberChoice[]; standard: NumberChoice[] }) : null;
+
+  // an explanation (a bill explained): the points under the headline, and the bill's own lines
+  const story = response.status === "executed" && out.explanation && typeof out.explanation === "object"
+    ? (out.explanation as { headline: string; points: string[]; by: string }) : null;
+  // a mobile line's allowances: what is left of what the plan and packs give
+  const granted: Record<string, number> = {};
+  for (const p of (story && Array.isArray(out.packs) ? (out.packs as { granted?: Record<string, number> }[]) : []))
+    for (const [k, v] of Object.entries(p.granted ?? {})) granted[k] = (granted[k] ?? 0) + Number(v || 0);
+  const left = (story && out.remaining && typeof out.remaining === "object" ? out.remaining : {}) as Record<string, number>;
+  const meters = (["data", "voice", "sms"] as const).filter((k) => granted[k] > 0 && k in left)
+    .map((k) => ({ k, left: Number(left[k]), of: granted[k] }));
+  const qty = (k: string, n: number) => (k === "data" ? (n >= 1024 ? `${(n / 1024).toFixed(1)} GB` : `${Math.round(n)} MB`) : `${Math.round(n)} ${k === "voice" ? "min" : "SMS"}`);
+  const billLines = story && out.invoice && typeof out.invoice === "object"
+    ? (((out.invoice as { lines?: { id: number; kind: string; description: string; amount: number }[] }).lines) ?? []) : [];
 
   // in a window (the drawer): the outcome and the suggested next steps are two panes - drag the bar between them
   const split = resizable && next.length > 0;
@@ -166,6 +191,8 @@ export default function IntentResult({
         </div>
       </div>
 
+      {response.journey && <JourneyCheckCard response={response} />}
+
       {configurationRequests.map((request, index) => (
         <div key={index} className="rounded-xl border border-sky-500/40 bg-sky-500/10 p-4 text-sm">
           <p>No order has been created. Configure pricing, technical parameters and the order line discount, then submit for provisioning.</p>
@@ -177,10 +204,60 @@ export default function IntentResult({
           <p className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-500">Records</p>
           <div className={`grid gap-3 ${compact ? "" : "sm:grid-cols-2 lg:grid-cols-3"}`}>
             {records.map((r) => (
-              <RecordCard key={`${r.entity_type}-${r.entity_id}`} record={r} compact={compact} />
+              <RecordCard key={`${r.entity_type}-${r.entity_id}`} record={r} compact={compact}
+                here={openedRecord !== undefined && openedRecord.entityType === r.entity_type && openedRecord.entityId === r.entity_id} />
             ))}
           </div>
         </div>
+      )}
+
+      {story && (
+        <div className="rounded-xl border border-slate-700 bg-slate-900/50 p-4">
+          <p className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-500">
+            {story.by === "ai" ? "✨ Explained by AI - from the customer's own data" : "From the customer's own data"}
+          </p>
+          <ul className="list-disc space-y-1.5 pl-5 text-sm text-slate-200">
+            {story.points.map((p, i) => <li key={i}>{p}</li>)}
+          </ul>
+          {meters.length > 0 && (
+            <div className="mt-3 grid gap-2 sm:grid-cols-3">
+              {meters.map((m) => {
+                const pct = Math.max(0, Math.min(100, (m.left / m.of) * 100));
+                return (
+                  <div key={m.k} className="rounded-lg border border-slate-800 px-3 py-2">
+                    <p className="text-[10px] font-bold uppercase text-slate-500">{m.k === "sms" ? "SMS" : m.k} left</p>
+                    <p className="text-sm font-semibold text-slate-100">{qty(m.k, m.left)} <span className="text-xs font-normal text-slate-500">of {qty(m.k, m.of)}</span></p>
+                    <div className="mt-1 h-1.5 rounded-full bg-slate-800">
+                      <div className={`h-1.5 rounded-full ${pct < 15 ? "bg-rose-500" : pct < 40 ? "bg-amber-400" : "bg-emerald-500"}`} style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {billLines.length > 0 && (
+            <details className="mt-3 text-xs">
+              <summary className="cursor-pointer font-semibold text-sky-400">Bill lines ({billLines.length})</summary>
+              <table className="mt-2 w-full">
+                <tbody>
+                  {billLines.map((l) => (
+                    <tr key={l.id} className="border-t border-slate-800">
+                      <td className="py-1 pr-2 text-slate-300">{l.description || l.kind}</td>
+                      <td className="py-1 pr-2 text-slate-500">{l.kind.replace(/_/g, " ")}</td>
+                      <td className="py-1 text-right font-mono text-slate-200">₹{Number(l.amount).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </details>
+          )}
+        </div>
+      )}
+
+      {numbers && (
+        // number feasibility (a B2C mobile order): pick the number here - reserving opens the number reservation with it
+        <NumberChoices orderId={Number(out.order_id)} initial={numbers}
+          onReserve={(msisdn) => goNext("INT-162", { order_id: Number(out.order_id), msisdn })} />
       )}
 
       {attached.map((d) => (

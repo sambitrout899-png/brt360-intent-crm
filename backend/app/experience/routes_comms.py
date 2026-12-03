@@ -205,6 +205,19 @@ def premise(premise_id: int, db: Session = Depends(get_db), tenant_id: int = Dep
     return _read(db, run)
 
 
+@router.get("/assets/{asset_id}/operations")
+def asset_operations(asset_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(_ACCOUNTS)):
+    """The asset-based changes (Change this asset) and whether each applies to this service now - with why not."""
+    from app.crm_core import abo_service
+
+    def run():
+        row = cs._own(db, Asset, asset_id, tenant_id, "Asset")
+        check_party(db, access, fs_service.party_of_asset(db, row))
+        return abo_service.operations(db, tenant_id, row)
+
+    return _read(db, run)
+
+
 @router.get("/assets/{asset_id}")
 def asset(asset_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(_ACCOUNTS)):
     def run():

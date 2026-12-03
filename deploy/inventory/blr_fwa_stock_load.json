@@ -1,0 +1,894 @@
+{
+  "source": "warehouse-stock",
+  "items": [
+    {
+      "type": "store",
+      "identifier": "BLR-STORE",
+      "name": "Bangalore store",
+      "parent": "BLR",
+      "attributes": {
+        "address": "Peenya Industrial Area, Bangalore"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0001",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000001",
+      "attributes": {
+        "imei": "864453000000001",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0002",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000002",
+      "attributes": {
+        "imei": "864453000000002",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0003",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000003",
+      "attributes": {
+        "imei": "864453000000003",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0004",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000004",
+      "attributes": {
+        "imei": "864453000000004",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0005",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000005",
+      "attributes": {
+        "imei": "864453000000005",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0006",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000006",
+      "attributes": {
+        "imei": "864453000000006",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0007",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000007",
+      "attributes": {
+        "imei": "864453000000007",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0008",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000008",
+      "attributes": {
+        "imei": "864453000000008",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0009",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000009",
+      "attributes": {
+        "imei": "864453000000009",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0010",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000010",
+      "attributes": {
+        "imei": "864453000000010",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0011",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000011",
+      "attributes": {
+        "imei": "864453000000011",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0012",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000012",
+      "attributes": {
+        "imei": "864453000000012",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0013",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000013",
+      "attributes": {
+        "imei": "864453000000013",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0014",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000014",
+      "attributes": {
+        "imei": "864453000000014",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0015",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000015",
+      "attributes": {
+        "imei": "864453000000015",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0016",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000016",
+      "attributes": {
+        "imei": "864453000000016",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0017",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000017",
+      "attributes": {
+        "imei": "864453000000017",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0018",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000018",
+      "attributes": {
+        "imei": "864453000000018",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0019",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000019",
+      "attributes": {
+        "imei": "864453000000019",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0020",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000020",
+      "attributes": {
+        "imei": "864453000000020",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0021",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000021",
+      "attributes": {
+        "imei": "864453000000021",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0022",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000022",
+      "attributes": {
+        "imei": "864453000000022",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0023",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000023",
+      "attributes": {
+        "imei": "864453000000023",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0024",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000024",
+      "attributes": {
+        "imei": "864453000000024",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0025",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000025",
+      "attributes": {
+        "imei": "864453000000025",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0026",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000026",
+      "attributes": {
+        "imei": "864453000000026",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0027",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000027",
+      "attributes": {
+        "imei": "864453000000027",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0028",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000028",
+      "attributes": {
+        "imei": "864453000000028",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0029",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000029",
+      "attributes": {
+        "imei": "864453000000029",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA5G-BLR-0030",
+      "parent": "BLR-STORE",
+      "vendor": "ZTE",
+      "model": "MC888 Pro 5G",
+      "serial": "ZTE5G24000030",
+      "attributes": {
+        "imei": "864453000000030",
+        "technology": "5G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA4G-BLR-0001",
+      "parent": "BLR-STORE",
+      "vendor": "Huawei",
+      "model": "B535 4G",
+      "serial": "HW4G24000001",
+      "attributes": {
+        "imei": "861321000000001",
+        "technology": "4G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA4G-BLR-0002",
+      "parent": "BLR-STORE",
+      "vendor": "Huawei",
+      "model": "B535 4G",
+      "serial": "HW4G24000002",
+      "attributes": {
+        "imei": "861321000000002",
+        "technology": "4G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA4G-BLR-0003",
+      "parent": "BLR-STORE",
+      "vendor": "Huawei",
+      "model": "B535 4G",
+      "serial": "HW4G24000003",
+      "attributes": {
+        "imei": "861321000000003",
+        "technology": "4G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA4G-BLR-0004",
+      "parent": "BLR-STORE",
+      "vendor": "Huawei",
+      "model": "B535 4G",
+      "serial": "HW4G24000004",
+      "attributes": {
+        "imei": "861321000000004",
+        "technology": "4G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA4G-BLR-0005",
+      "parent": "BLR-STORE",
+      "vendor": "Huawei",
+      "model": "B535 4G",
+      "serial": "HW4G24000005",
+      "attributes": {
+        "imei": "861321000000005",
+        "technology": "4G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA4G-BLR-0006",
+      "parent": "BLR-STORE",
+      "vendor": "Huawei",
+      "model": "B535 4G",
+      "serial": "HW4G24000006",
+      "attributes": {
+        "imei": "861321000000006",
+        "technology": "4G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA4G-BLR-0007",
+      "parent": "BLR-STORE",
+      "vendor": "Huawei",
+      "model": "B535 4G",
+      "serial": "HW4G24000007",
+      "attributes": {
+        "imei": "861321000000007",
+        "technology": "4G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA4G-BLR-0008",
+      "parent": "BLR-STORE",
+      "vendor": "Huawei",
+      "model": "B535 4G",
+      "serial": "HW4G24000008",
+      "attributes": {
+        "imei": "861321000000008",
+        "technology": "4G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA4G-BLR-0009",
+      "parent": "BLR-STORE",
+      "vendor": "Huawei",
+      "model": "B535 4G",
+      "serial": "HW4G24000009",
+      "attributes": {
+        "imei": "861321000000009",
+        "technology": "4G"
+      }
+    },
+    {
+      "type": "fwa_cpe",
+      "identifier": "FWA4G-BLR-0010",
+      "parent": "BLR-STORE",
+      "vendor": "Huawei",
+      "model": "B535 4G",
+      "serial": "HW4G24000010",
+      "attributes": {
+        "imei": "861321000000010",
+        "technology": "4G"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000001",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000001"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000002",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000002"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000003",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000003"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000004",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000004"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000005",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000005"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000006",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000006"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000007",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000007"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000008",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000008"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000009",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000009"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000010",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000010"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000011",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000011"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000012",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000012"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000013",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000013"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000014",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000014"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000015",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000015"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000016",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000016"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000017",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000017"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000018",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000018"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000019",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000019"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000020",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000020"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000021",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000021"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000022",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000022"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000023",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000023"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000024",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000024"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000025",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000025"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000026",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000026"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000027",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000027"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000028",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000028"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000029",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000029"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000030",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000030"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000031",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000031"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000032",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000032"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000033",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000033"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000034",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000034"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000035",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000035"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000036",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000036"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000037",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000037"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000038",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000038"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000039",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000039"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000040",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000040"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000041",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000041"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000042",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000042"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000043",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000043"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000044",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000044"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000045",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000045"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000046",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000046"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000047",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000047"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000048",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000048"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000049",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000049"
+      }
+    },
+    {
+      "type": "sim",
+      "identifier": "8991445900000000050",
+      "parent": "BLR-STORE",
+      "attributes": {
+        "imsi": "404459000000050"
+      }
+    }
+  ]
+}

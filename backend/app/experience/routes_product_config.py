@@ -85,7 +85,13 @@ def price_selection(offering_name: str, payload: PriceIn, db: Session = Depends(
         unit = catalog_service.compute_price(configured["configured"], payload.discount_pct, ceiling, offering.price_floor)
     except catalog_service.PricingError as exc:
         return {"ok": False, "errors": [str(exc)], "base_price": base, "price_source": source}
+    # does anything chosen here change the price? (price impacts / price rules / priced child products in the Product
+    # Modeller) - when nothing does, the form says so instead of a price that never moves (CRM-BUG-019)
+    design = config.schema(db, tenant_id, offering.name)
+    priced = bool(design.get("price_rules")) or any(a.get("price_impacts") for a in design.get("attributes", [])) \
+        or any(c.get("price") for c in design.get("components", []))
     return {
+        "configuration_priced": priced,
         "ok": True, "errors": [], "price_list": price_list.name if price_list else None, "price_source": source, "base_price": base,
         "lines": configured["lines"], "configured_price": configured["configured"], "discount_applied_pct": min(payload.discount_pct, ceiling),
         "unit_price": unit, "total": round(unit * payload.quantity, 2), "pricing": configured["pricing"], "technical": configured["technical"],

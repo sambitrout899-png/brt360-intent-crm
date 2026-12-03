@@ -40,33 +40,50 @@ def _status(party: Party) -> str:
     return "prospect" if party.party_type == "prospect" else "account"
 
 
-def customer_list(db: Session, tenant_id: int, access: Access, q: str | None = None) -> list[dict[str, Any]]:
+def customer_list(db: Session, tenant_id: int, access: Access, q: str | None = None, limit: int | None = None,
+                  offset: int = 0) -> list[dict[str, Any]]:
     query = access_service.apply(db.query(Party).filter(Party.tenant_id == tenant_id), Party, db, access, "party")
     if q:
         query = query.filter(Party.name.ilike(f"%{q}%"))
-    parties = query.order_by(Party.name).all()
+    from sqlalchemy.orm import selectinload
+
+    # everything below is read for the whole list at once - a fixed number of queries, however many customers
+    query = query.options(selectinload(Party.profile)).order_by(Party.name)
+    parties = query.offset(max(0, offset)).limit(limit).all() if limit else query.all()
     ids = [p.id for p in parties] or [-1]
+    every = len(parties) > 500  # a long list: read them all, filter here (an IN list of thousands is slower)
+    wanted = set(ids)
     mrr: dict[int, float] = defaultdict(float)
     services: dict[int, int] = defaultdict(int)
     from app.crm_core import abo_service
     from app.models.fulfillment import AssetStatus
-    for party_id in ids:
-        for asset in abo_service.customer_assets(db, tenant_id, party_id):
+    for party_id, assets in abo_service.customers_assets(db, tenant_id, None if every else ids).items():
+        if party_id not in wanted:
+            continue
+        for asset in assets:
             if asset.status == AssetStatus.active:
                 mrr[party_id] += abo_service.recurring_price(asset)
                 services[party_id] += 1
-    for o in db.query(Order).filter(Order.party_id.in_(ids), Order.status.in_(LIVE)):
-        mrr[o.party_id] += o.monthly_price
-        services[o.party_id] += 1
+
+    def of(q, column):
+        return q.filter(column.in_(ids)) if not every else q
+    for party_id, price in of(db.query(Order.party_id, Order.monthly_price).filter(Order.tenant_id == tenant_id, Order.status.in_(LIVE)),
+                              Order.party_id):
+        if party_id in wanted:
+            mrr[party_id] += price or 0
+            services[party_id] += 1
     tickets: dict[int, int] = defaultdict(int)
     urgent: dict[int, int] = defaultdict(int)
-    for t in db.query(TroubleTicket).filter(TroubleTicket.party_id.in_(ids), TroubleTicket.status != "resolved"):
-        tickets[t.party_id] += 1
-        urgent[t.party_id] += t.severity in ("critical", "high")
+    for party_id, severity in of(db.query(TroubleTicket.party_id, TroubleTicket.severity)
+                                 .filter(TroubleTicket.tenant_id == tenant_id, TroubleTicket.status != "resolved"), TroubleTicket.party_id):
+        if party_id in wanted:
+            tickets[party_id] += 1
+            urgent[party_id] += severity in ("critical", "high")
     open_deals: dict[int, int] = defaultdict(int)
-    for lead in db.query(Lead).filter(Lead.party_id.in_(ids)):
-        if lead.status == LeadStatus.pending_qualification or (lead.opportunity is not None and lead.opportunity.stage in OPEN_OPP):
-            open_deals[lead.party_id] += 1
+    for party_id, status, stage in of(db.query(Lead.party_id, Lead.status, Opportunity.stage).outerjoin(Opportunity, Opportunity.lead_id == Lead.id)
+                                      .filter(Lead.tenant_id == tenant_id), Lead.party_id):
+        if party_id in wanted and (status == LeadStatus.pending_qualification or stage in OPEN_OPP):
+            open_deals[party_id] += 1
     return [{
         "id": p.id, "name": p.name, "brt_id": p.brt_id, "party_type": p.party_type, "status": _status(p),
         "segment": process_service.party_segment(p) or ("B2C" if p.party_type == "individual" else None),
@@ -124,7 +141,10 @@ def overview(db: Session, tenant_id: int, access: Access, party: Party) -> dict[
     # ---------------- facts
     meta = db.query(EntityRecordMeta).filter(EntityRecordMeta.tenant_id == tenant_id, EntityRecordMeta.entity_type == "party",
                                              EntityRecordMeta.entity_id == party.id).first()
-    owner = db.get(User, meta.owner_user_id) if meta and meta.owner_user_id else (db.get(User, party.sys_created_by) if party.sys_created_by else None)
+    # the owner; for a record nobody was given yet, whoever created it (CRM-BUG-024)
+    creator = party.sys_created_by or (meta.created_by_user_id if meta else None)
+    owner = db.get(User, meta.owner_user_id) if meta and meta.owner_user_id else \
+        (db.get(User, creator) if creator and not (meta and meta.owner_position_id) else None)
     position = db.get(Position, meta.owner_position_id) if meta and meta.owner_position_id else None
     price_list = process_service.price_list_of(db, tenant_id, party)
     profile = party.profile
@@ -249,6 +269,13 @@ def overview(db: Session, tenant_id: int, access: Access, party: Party) -> dict[
         add("INT-46", "Generate a lead", "No lead yet for this customer", {"party_id": party.id}, 65)
     if kyc != "verified":
         add("INT-13", "Verify their identity", "Identity not verified yet" if not kyc else f"Last check: {kyc}", {"party_id": party.id}, 40)
+    # a credit check before the deal goes on - from the prospect's own page (CRM-BUG-001)
+    from app.models.order_mgmt import OmCreditCheck
+
+    last_credit = (db.query(OmCreditCheck).filter(OmCreditCheck.tenant_id == tenant_id, OmCreditCheck.party_id == party.id)
+                   .order_by(OmCreditCheck.id.desc()).first())
+    add("INT-58", "Run a credit check", f"Last check: {last_credit.result}" if last_credit else "No credit check yet",
+        {"party_id": party.id}, 45 if last_credit is None else 15)
     if live:
         add("INT-50", "Change a live service", f"{len(live)} live service(s) - upgrade or reconfigure", {"order_id": live[-1].id}, 30)
     if live_assets:
@@ -261,8 +288,14 @@ def overview(db: Session, tenant_id: int, access: Access, party: Party) -> dict[
     add("INT-10", "Log a complaint", "Open a ticket for this customer", {"company_name": party.name}, 10)
     seen_codes: set[str] = set()
     next_actions = []
+    from app import capabilities
+
+    availability = capabilities.service("intents.availability")
     for a in sorted(actions, key=lambda a: -a["weight"]):
         if a["code"] in seen_codes:
+            continue
+        # only what this user may do on that record - not a deal that is someone else's, not an intent their roles lack
+        if availability(db, tenant_id, access.user, a["code"], a["entities"]):
             continue
         seen_codes.add(a["code"])
         next_actions.append({k: v for k, v in a.items() if k != "weight"})

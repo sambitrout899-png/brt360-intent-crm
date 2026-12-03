@@ -5,8 +5,6 @@ Admin (tenant administrators):
   record), tiers bound to positions, one-click presets. The original
   /api/admin/approval-chains (routes_admin.py) keeps working unchanged.
 - /api/admin/price-lists - what accounts pay.
-- /api/admin/process-roles - which position plays Account Manager,
-  Presales, Sales Ops, CPMO and the installation team.
 - /api/admin/quote-document-templates - the wording of the proposal and the
   agreement PDFs a quote gets, each of which can be switched off.
 
@@ -31,7 +29,7 @@ from app.models.approval import ApprovalChainTemplate, ApprovalChainTier
 from app.models.auth import User, UserRole
 from app.models.crm import Quote
 from app.models.lifecycle import Position
-from app.models.process import PROCESS_ROLES, PriceList, PriceListItem
+from app.models.process import PriceList, PriceListItem
 from app.tenancy import get_current_tenant_id
 
 admin_router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_roles(UserRole.admin))])
@@ -134,9 +132,11 @@ def _validated(db: Session, tenant_id: int, payload: ApprovalRuleIn, rule_id: in
         clash = next((r for r in db.query(ApprovalChainTemplate).filter(
             ApprovalChainTemplate.tenant_id == tenant_id, ApprovalChainTemplate.entity_type == entity_type,
             ApprovalChainTemplate.is_active.is_(True), ApprovalChainTemplate.id != (rule_id or 0)).all()
-            if approval_service.kind_of(r) == approval_service.RECORD and approval_service.gate_state_of(r) == payload.trigger_state), None)
+            if approval_service.kind_of(r) == approval_service.RECORD and approval_service.gate_state_of(r) == payload.trigger_state
+            and (r.segment or None) == (payload.segment or None)), None)  # one rule per stage per segment (B2B and B2C apart)
         if clash is not None and payload.is_active:
-            raise HTTPException(400, f"'{clash.name}' already guards that stage - edit it or switch it off first")
+            raise HTTPException(400, f"'{clash.name}' already guards that stage{' for ' + clash.segment if clash.segment else ''} "
+                                     "- edit it or switch it off first")
     tiers: list[tuple[str, int | None]] = []
     for tier in payload.tiers:
         position = db.get(Position, tier.position_id) if tier.position_id else None
@@ -243,7 +243,11 @@ def apply_preset(key: str, payload: PresetIn | None = None, db: Session = Depend
     preset = next((p for p in approval_service.PRESETS if p["key"] == key), None)
     if preset is None:
         raise HTTPException(404, "Unknown preset")
-    if preset["kind"] == approval_service.RECORD and approval_service.resolve_record(db, tenant_id, preset["entity_type"], preset["trigger_state"]):
+    if preset["kind"] == approval_service.RECORD and approval_service.resolve_record(db, tenant_id, preset["entity_type"], preset["trigger_state"],
+                                                                                     preset.get("segment")) is not None \
+            and any((r.segment or None) == preset.get("segment") for r in db.query(ApprovalChainTemplate).filter(
+                ApprovalChainTemplate.tenant_id == tenant_id, ApprovalChainTemplate.entity_type == preset["entity_type"],
+                ApprovalChainTemplate.is_active.is_(True)) if approval_service.gate_state_of(r) == preset["trigger_state"]):
         raise HTTPException(400, "An approval already guards that stage")
     if payload is not None and payload.position_ids:
         positions = [db.get(Position, pid) for pid in payload.position_ids]
@@ -272,6 +276,44 @@ class ApprovalPolicyIn(BaseModel):
     self_approval: bool | None = None
     admins_decide_any: bool | None = None
     segments: list[str] | None = None
+
+
+class StandardIn(BaseModel):
+    limits: dict[str, float] | None = None  # b2b_auto, b2b_manager, b2b_director, b2c_auto, b2c_manager (%)
+    positions: dict[str, int | None] | None = None  # approver role -> the position that plays it
+
+
+@admin_router.get("/approvals/checkup")
+def approvals_checkup(db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
+    """What a B2B and a B2C deal really go through, and everything wrong with the approval setup."""
+    from app.crm_core import approval_setup
+
+    return approval_setup.check(db, tenant_id)
+
+
+@admin_router.post("/approvals/standard/plan")
+def approvals_standard_plan(payload: StandardIn, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
+    """The standard B2B / B2C approval setup with these limits and positions - what it creates, switches off and keeps."""
+    from app.crm_core import approval_setup
+
+    try:
+        return approval_setup.plan(db, tenant_id, payload.limits, payload.positions)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@admin_router.post("/approvals/standard/apply")
+def approvals_standard_apply(payload: StandardIn, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
+    """Switches off the rules the standard replaces (kept, never deleted) and creates the standard ones."""
+    from app.crm_core import approval_setup
+
+    try:
+        out = approval_setup.apply(db, tenant_id, payload.limits, payload.positions)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(400, str(exc))
+    db.commit()
+    return out
 
 
 @admin_router.get("/approval-policy")
@@ -415,31 +457,8 @@ def update_price_list(
     return _price_list_out(price_list)
 
 
-# ---------------------------------------------------------------- process roles
-
-
-class ProcessRoleIn(BaseModel):
-    position_id: int | None = None
-
-
-@admin_router.get("/process-roles")
-def list_process_roles(db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> list[dict[str, Any]]:
-    return process_service.role_map(db, tenant_id)
-
-
-@admin_router.put("/process-roles/{role_key}")
-def set_process_role(
-    role_key: str, payload: ProcessRoleIn, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)
-) -> list[dict[str, Any]]:
-    if role_key not in PROCESS_ROLES:
-        raise HTTPException(404, "Unknown process role")
-    if payload.position_id is not None:
-        position = db.get(Position, payload.position_id)
-        if position is None or position.tenant_id != tenant_id:
-            raise HTTPException(400, "Position not found")
-    process_service.set_role(db, tenant_id, role_key, payload.position_id)
-    db.commit()
-    return process_service.role_map(db, tenant_id)
+# Who receives the process hand-overs (Presales, Sales Ops, CPMO, BSD ...) is set per process in the Functional Map
+# (function_map.PROCESS_HANDOFFS) - versioned and promoted with the map; the old /api/admin/process-roles is gone.
 
 
 # ---------------------------------------------------------------- quote documents (proposal, agreement)

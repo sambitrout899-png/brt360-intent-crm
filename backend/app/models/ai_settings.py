@@ -35,6 +35,9 @@ class AiSettings(Base):
     local_model: Mapped[str | None] = mapped_column(String(100), nullable=True)
     # Use the local model for as-you-type suggestions too (slow on CPU).
     local_live_assist: Mapped[bool] = mapped_column(Boolean, default=False)
+    # With our own model in front: hand the hard questions (a multi-step plan it couldn't make, a question it couldn't
+    # read) to the external API - only those requests leave the server (llm.chat_json_smart).
+    escalate_external: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[dt.datetime] = mapped_column(default=utcnow)
     updated_at: Mapped[dt.datetime] = mapped_column(default=utcnow, onupdate=utcnow)
 

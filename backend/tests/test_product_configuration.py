@@ -33,7 +33,7 @@ def test_design_from_plain_english(client):
     design = client.get("/api/catalog/configuration/Fiber 900").json()
     bandwidth = next(a for a in design["attributes"] if a["name"] == "Bandwidth")
     assert bandwidth["values"] == ["100 Mbps", "500 Mbps", "1 Gbps"] and bandwidth["required"] and bandwidth["default"] == "100 Mbps"
-    assert {"value": "1 Gbps", "type": "flat", "amount": 1500.0} in bandwidth["price_impacts"]
+    assert {"value": "1 Gbps", "type": "flat", "amount": 1500.0, "charge": "recurring"} in bandwidth["price_impacts"]
     ips = next(a for a in design["attributes"] if a["name"] == "IP block")
     assert ips["values"] == ["/29", "/30"] and ips["kind"] == "technical"
 
@@ -41,7 +41,7 @@ def test_design_from_plain_english(client):
     say(client, "Design Fiber 900: remove Static IPs; Bandwidth: 100 Mbps +0, 500 Mbps +900, 1 Gbps +1500")
     design = client.get("/api/catalog/configuration/Fiber 900").json()
     assert "Static IPs" not in [a["name"] for a in design["attributes"]]
-    assert {"value": "500 Mbps", "type": "flat", "amount": 900.0} in next(a for a in design["attributes"] if a["name"] == "Bandwidth")["price_impacts"]
+    assert {"value": "500 Mbps", "type": "flat", "amount": 900.0, "charge": "recurring"} in next(a for a in design["attributes"] if a["name"] == "Bandwidth")["price_impacts"]
 
 
 def test_price_simulator_applies_impacts_and_rules(client):
@@ -113,6 +113,9 @@ def test_pricelist_precedence_quote_over_opportunity_over_customer(client):
 
 
 def test_technical_attributes_flow_to_order_work_orders_provisioning_and_inventory(client):
+    from test_sales_to_order import classic_fulfillment
+
+    classic_fulfillment(client)  # the classic work orders carry the configured attributes as their technical parameters
     _designed(client)
     opp_id = _opportunity(client, "TechCo")
     run(client, "INT-37", opportunity_id=opp_id, offering_name="Fiber 900", pricing_attributes={"Bandwidth": "500 Mbps"},
@@ -189,7 +192,7 @@ def test_suggest_then_edit_then_run(client):
     assert body["status"] == "executed", body["rationale"]
     design = client.get("/api/catalog/configuration/Fiber 900").json()
     assert "Circuit ID" not in [a["name"] for a in design["attributes"]]
-    assert {"value": "1 Gbps", "type": "flat", "amount": 1500.0} in next(a for a in design["attributes"] if a["name"] == "Bandwidth")["price_impacts"]
+    assert {"value": "1 Gbps", "type": "flat", "amount": 1500.0, "charge": "recurring"} in next(a for a in design["attributes"] if a["name"] == "Bandwidth")["price_impacts"]
     # a second suggestion only offers what the product doesn't have yet
     again = client.post("/api/catalog/configuration/Fiber 900/suggest").json()
     assert "Bandwidth" not in [op["name"] for op in again["ops"]]

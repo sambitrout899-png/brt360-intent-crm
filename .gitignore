@@ -23,6 +23,21 @@ deploy/compose/.env.*
 !deploy/compose/.env.staging.example
 deploy/compose/backups/
 deploy/compose/monitoring/alertmanager.yml
+# SSH keys (the GPU tunnel's deploy/llm/brt360) never go into git
+deploy/llm/brt360
+deploy/llm/brt360.pub
+**/id_rsa*
+**/id_ed25519*
+
+# database copies, generated documents, personal and scratch files - kept out of git
+backend/*.db.bak*
+**/__pycache__/
+~$*
+Claude outputs/
+output/
+tmp/
+sermon_output/
+docs/manuals/*.pdf
 
 # Node / frontend
 frontend/node_modules/

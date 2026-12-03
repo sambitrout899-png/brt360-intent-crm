@@ -84,6 +84,20 @@ FUNCTIONS: dict[str, dict[str, Any]] = {
                        "addresses and numbers return to their pools (cancel, cease and move orders).",
         "config": ["resources", "response"], "inventory": "release", "default_resources": [],
     },
+    "provision_network": {
+        "layer": "SOM", "label": "Provision a mobile network element", "etom": "1.1.2.2 Implement, Configure & Activate Service / 1.1.3.2 Configure & Activate Resource",
+        "description": "The standard mobile activation, one network element at a time: the subscriber in the HLR/HSS (IMSI-MSISDN, "
+                       "authentication, services), the eSIM profile on the SM-DP+, the data policy on the PCRF/PCF, charging on the "
+                       "OCS (prepaid balance / postpaid credit limit), the welcome SMS.",
+        "config": ["element"],
+        "presets": [
+            {"label": "HLR/HSS subscriber", "config": {"element": "hlr_hss"}},
+            {"label": "eSIM profile (SM-DP+)", "config": {"element": "smdp", "when_field": "order.sim_type", "when_operator": "eq", "when_value": "esim"}},
+            {"label": "Data policy (PCRF/PCF)", "config": {"element": "pcrf"}},
+            {"label": "Charging (OCS)", "config": {"element": "ocs"}},
+            {"label": "Welcome SMS", "config": {"element": "welcome_sms"}},
+        ],
+    },
     "route_to_tom": {
         "layer": "SOM", "label": "Route to technical orchestration (TOM)", "etom": "1.1.2.2 -> 1.1.3.2 Resource Provisioning / Workforce Management",
         "description": "Hands the field work to technical order management and waits until it is done.",
@@ -101,6 +115,38 @@ FUNCTIONS: dict[str, dict[str, Any]] = {
             {"label": "Acceptance signing", "config": {"kind": "acceptance", "subject": "Customer acceptance signing", "duration_minutes": "30"}},
             {"label": "Site survey", "config": {"kind": "site_survey", "subject": "Site survey", "duration_minutes": "60"}},
         ],
+    },
+    # ---------------- Material Management (a module of its own) - any layer
+    "reserve_materials": {
+        "layer": "*", "label": "Reserve materials", "etom": "1.1.3.2 Allocate & Install Resource / 1.3.6 Supply Chain - stock reservation",
+        "description": "Material Management sets the order's materials aside (its products' material lists) at the warehouse serving "
+                       "the site; what isn't in stock raises a purchase requisition. Wait for stock: the plan waits until "
+                       "every material is there.",
+        "config": ["on_shortage"],
+        "presets": [
+            {"label": "Reserve materials", "config": {"on_shortage": "continue"}},
+            {"label": "Reserve materials (wait for stock)", "config": {"on_shortage": "wait"}},
+        ],
+    },
+    "issue_materials": {
+        "layer": "*", "label": "Issue materials", "etom": "1.3.6 Supply Chain - goods issue",
+        "description": "The reserved materials leave the store - with the engineer (on the job sheet) or shipped to the customer.",
+        "config": ["to"],
+        "presets": [
+            {"label": "Issue materials to the engineer", "config": {"to": "engineer"}},
+            {"label": "Ship materials to the customer", "config": {"to": "customer"}},
+        ],
+    },
+    "install_materials": {
+        "layer": "*", "label": "Post installed materials", "etom": "1.1.3.2 Allocate & Install Resource - installed base",
+        "description": "What went out for the order is recorded as installed at the customer (serial numbers against the order).",
+        "config": [],
+    },
+    "release_materials": {
+        "layer": "*", "label": "Release materials", "etom": "1.3.6 Supply Chain - reservation release / returns",
+        "description": "Gives back what the order holds in Material Management - reservations, and what went out and wasn't "
+                       "installed (cancel and cease orders).",
+        "config": [],
     },
     # ---------------- any layer
     "milestone": {
@@ -166,6 +212,11 @@ def _billing(rt: Runtime) -> dict[str, Any]:
 # ---------------- COM
 
 
+def trace(rt: Runtime) -> dict[str, Any]:
+    """What a simulated system's exchange is recorded under (stub_systems): this order and step."""
+    return {"db": rt.db, "tenant_id": rt.tenant_id, "source": f"{rt.fulfillment_order.number} · {rt.task.label}"}
+
+
 def sync_customer(rt: Runtime) -> Outcome:
     from app.integration import billing_initiation_adapter
     from app.models.crm import Party
@@ -173,7 +224,7 @@ def sync_customer(rt: Runtime) -> Outcome:
     order = rt.crm_order
     party = rt.db.get(Party, order.party_id)
     request = {"party_id": party.id, "name": party.name, "email": party.email}
-    ref = billing_initiation_adapter.register_customer(party.id, party.name)
+    ref = billing_initiation_adapter.register_customer(party.id, party.name, **trace(rt))
     _billing(rt)["customer_ref"] = ref
     return Outcome(request=request, response={"customer_ref": ref})
 
@@ -188,10 +239,10 @@ def create_billing_account(rt: Runtime) -> Outcome:
     account = rt.db.get(BillingAccount, service_account.billing_account_id) if service_account else None
     created = account is None
     if account is None:
-        account = order_adapter.get_or_create_billing_account(rt.db, rt.tenant_id, order.party_id)
+        account = order_adapter.billing_account_of(rt.db, order)
     if rt.config.get("rate_plan"):
         account.rate_plan = str(rt.config["rate_plan"])
-    ref = billing_initiation_adapter.register_billing_account(account.id, _billing(rt).get("customer_ref", ""))
+    ref = billing_initiation_adapter.register_billing_account(account.id, _billing(rt).get("customer_ref", ""), **trace(rt))
     _billing(rt).update(billing_account_id=account.id, billing_account_ref=ref)
     rt.db.flush()
     return Outcome(request={"party_id": order.party_id, "customer_ref": _billing(rt).get("customer_ref")},
@@ -204,7 +255,7 @@ def create_billing_profile(rt: Runtime) -> Outcome:
     from app.models.crm import Party
 
     order = rt.crm_order
-    account_id = _billing(rt).get("billing_account_id") or order_adapter.get_or_create_billing_account(rt.db, rt.tenant_id, order.party_id).id
+    account_id = _billing(rt).get("billing_account_id") or order_adapter.billing_account_of(rt.db, order).id
     profile = (rt.db.query(CmBillingProfile).filter(CmBillingProfile.tenant_id == rt.tenant_id, CmBillingProfile.billing_account_id == account_id)
                .order_by(CmBillingProfile.is_primary.desc(), CmBillingProfile.id).first())
     created = profile is None
@@ -220,7 +271,7 @@ def create_billing_profile(rt: Runtime) -> Outcome:
             profile.address = str(address)[:400]
         rt.db.add(profile)
         rt.db.flush()
-    ref = billing_initiation_adapter.register_billing_profile(profile.id, _billing(rt).get("billing_account_ref", ""))
+    ref = billing_initiation_adapter.register_billing_profile(profile.id, _billing(rt).get("billing_account_ref", ""), **trace(rt))
     _billing(rt).update(billing_profile_id=profile.id, billing_profile_ref=ref)
     return Outcome(request={"billing_account_id": account_id},
                    response={"billing_profile_id": profile.id, "billing_profile_ref": ref, "created": created,
@@ -236,7 +287,7 @@ def start_billing(rt: Runtime) -> Outcome:
     from app.integration import billing_initiation_adapter
 
     order = rt.crm_order
-    ref = billing_initiation_adapter.initiate_billing(order.service_account_id)
+    ref = billing_initiation_adapter.initiate_billing(order.service_account_id, **trace(rt))
     _billing(rt)["billing_start_ref"] = ref
     _milestone(rt, "billing_started", "Billing started", ref)
     return Outcome(request={"service_account_id": order.service_account_id, "monthly_price": order.monthly_price,
@@ -269,6 +320,13 @@ def complete_order(rt: Runtime) -> Outcome:
 
     order = rt.crm_order
     abo_service.complete(rt.db, order)
+    from app import capabilities
+
+    # Material Management: what is still set aside went to the customer, and all of it is installed
+    capabilities.service("materials.order_event")(rt.db, rt.tenant_id, order, "completed", source=rt.fulfillment_order.number)
+    from app.crm_core import deal_revision
+
+    deal_revision.on_order_live(rt.db, rt.tenant_id, order)  # changes accepted to be made once the service is live
     party = fulfillment_ops.op_convert_prospect_to_customer(rt.db, rt.tenant_id, order.party_id)
     _milestone(rt, "live", "Service live - order complete")
     return Outcome(response={"order_id": order.id, "order_status": order.status.value, "party_type": party["party_type"]})
@@ -289,6 +347,7 @@ def inventory_context(rt: Runtime) -> dict[str, Any]:
     info = rt.data.get("order") or {}
     return {"order_id": order.id, "order_item_id": order.items[0].id if order.items else 0, "address": info.get("address") or "",
             "products": info.get("products") or [], "technical": info.get("technical") or {}, "party_id": order.party_id,
+            "service_type": info.get("service_type") or "",  # a 5G / 4G order is served from a radio site, a fibre one never
             "reference": f"{rt.fulfillment_order.number} · {rt.task.label}"[:120]}
 
 
@@ -312,8 +371,11 @@ def record_resources(rt: Runtime, resources: list[dict[str, Any]], activation_re
         else:
             row.status = status
     if activation_ref:
-        for row in service_order.resources:
-            row.status = ResourceStatus.active
+        rt.db.flush()  # everything this order holds goes live - on every service order of it, read fresh
+        orders = [s.id for s in rt.db.query(ServiceOrder).filter(ServiceOrder.order_id == order.id)]
+        for row in rt.db.query(Resource).filter(Resource.service_order_id.in_(orders)):
+            if row.status != ResourceStatus.released:
+                row.status = ResourceStatus.active
         service_order.status = ServiceOrderStatus.active
     elif service_order.status == ServiceOrderStatus.pending and resources:
         service_order.status = ServiceOrderStatus.provisioned
@@ -336,6 +398,11 @@ def inventory_action(rt: Runtime) -> Outcome:
     context = inventory_context(rt)
     if action == "activate" and not resources:
         resources = [r["type"] for r in rt.data.get("resources") or []]
+    installed = (rt.data.get("order") or {}).get("installed_order_id")
+    if action in ("release", "activate") and installed:
+        # a change order works on the installed service: its activation changes the service record the installing order
+        # made (never a second one), a disconnect gives back what that order holds
+        context["order_id"] = int(installed)
     request = {"action": action, "resources": resources, "address": context["address"], "order_id": context["order_id"]}
     if str(rt.config.get("response") or "sync") == "async":
         # sent; the inventory system answers later through the orchestration callback
@@ -346,11 +413,19 @@ def inventory_action(rt: Runtime) -> Outcome:
     answer = inventory_adapter.technical_action(action, resources, context, db=rt.db, tenant_id=rt.tenant_id)
     activation_ref = ""
     if action == "activate":
-        activation_ref = network_activation_adapter.activate_connection(context["order_item_id"])
+        activation_ref = network_activation_adapter.activate_connection(context["order_item_id"], **trace(rt))
         for res in answer["resources"]:
             res["status"] = "active"
     record_resources(rt, answer["resources"], activation_ref)
     response = {"request_id": answer["request_id"], "resources": answer["resources"]}
+    if action == "reserve":
+        from app.integration import erp_adapter
+
+        # the equipment reserved (ONT, router, SIM ...) is issued from the warehouse to the order
+        document = erp_adapter.issue_material(answer["resources"], context["reference"], **trace(rt))
+        if document:
+            response["material_document"] = document
+            _milestone(rt, "material_issued", "Equipment issued from the warehouse", f"Material document {document}")
     if answer.get("location"):
         response["location"] = answer["location"]
     if answer.get("system"):
@@ -361,6 +436,60 @@ def inventory_action(rt: Runtime) -> Outcome:
         response["network_activation_ref"] = activation_ref
         _milestone(rt, "network_activated", "Service activated in the network", activation_ref)
     return Outcome(request=request, response=response, external_ref=answer["request_id"])
+
+
+NETWORK_ELEMENTS: dict[str, tuple[str, str]] = {
+    "hlr_hss": ("Subscriber provisioned in HLR/HSS", "IMSI-MSISDN pairing, authentication keys, voice, SMS, data and roaming barring"),
+    "smdp": ("eSIM profile prepared on the SM-DP+", "the activation code the customer scans"),
+    "pcrf": ("Data policy provisioned (PCRF/PCF)", "the plan's data allowance and speed (QoS)"),
+    "ocs": ("Charging set up (OCS)", "prepaid: the balance account with the first recharge; postpaid: the credit limit"),
+    "welcome_sms": ("Welcome SMS sent", "the new number's welcome message"),
+}
+
+
+def _subscriber(rt: Runtime) -> dict[str, Any]:
+    """The line being activated: its number, SIM (ICCID / IMSI), SIM type and payment type - from what fulfilment
+    assigned, else what the consumer order reserved."""
+    from app.models.order_mgmt import B2cJourney
+
+    info = rt.data.get("order") or {}
+    out: dict[str, Any] = {"msisdn": "", "iccid": "", "imsi": "", "sim_type": info.get("sim_type") or "physical",
+                           "payment_type": info.get("payment_type") or "postpaid", "plan": ", ".join(info.get("products") or [])}
+    for res in rt.data.get("resources") or []:
+        if res.get("type") == "phone_number":
+            out["msisdn"] = str(res.get("identifier") or "")
+        elif res.get("type") == "sim":
+            out["iccid"] = str(res.get("identifier") or "")
+            out["imsi"] = str(res.get("imsi") or out["imsi"])
+    journey = rt.db.query(B2cJourney).filter(B2cJourney.order_id == rt.fulfillment_order.crm_order_id).first()
+    if journey is not None:
+        chosen = json.loads(journey.selection_json or "{}")
+        for key in ("msisdn", "iccid", "imsi"):
+            out[key] = out[key] or str(chosen.get(key) or "")
+    return out
+
+
+def provision_network(rt: Runtime) -> Outcome:
+    from app.integration import network_activation_adapter
+
+    element = str(rt.config.get("element") or "")
+    if element not in NETWORK_ELEMENTS:
+        raise ValueError(f"Unknown network element '{element}' - use {', '.join(NETWORK_ELEMENTS)}")
+    label, what = NETWORK_ELEMENTS[element]
+    sub = _subscriber(rt)
+    request: dict[str, Any] = {"element": element, "msisdn": sub["msisdn"], "imsi": sub["imsi"], "iccid": sub["iccid"]}
+    if element == "ocs":
+        request.update(account="prepaid balance" if sub["payment_type"] == "prepaid" else "postpaid credit limit", payment_type=sub["payment_type"])
+    elif element == "pcrf":
+        request["plan"] = sub["plan"]
+    elif element == "smdp":
+        request["sim_type"] = sub["sim_type"]
+    ref = network_activation_adapter.provision(element, request, **trace(rt))
+    response: dict[str, Any] = {"reference": ref, "what": what}
+    if element == "smdp":
+        response["activation_code"] = f"LPA:1$smdp.example.net${ref}"
+    _milestone(rt, f"mobile_{element}", label, ref)
+    return Outcome(request=request, response=response, external_ref=ref)
 
 
 # ---------------- TOM
@@ -404,6 +533,18 @@ def field_work_order(rt: Runtime) -> Outcome:
     work_order.order_id = order.id
     work_order.technical_parameters = sheet
     rt.db.flush()
+    if kind == "installation":
+        # Material Management (when the organization uses it): the job's materials go out with the engineer - the pick list on the job
+        from app import capabilities
+
+        issued = capabilities.service("materials.order_event")(rt.db, rt.tenant_id, order, "dispatched", source=rt.fulfillment_order.number,
+                                                               work_order_id=work_order.id)
+        if issued and issued.get("pick_list"):
+            pick = "Materials:\n" + "\n".join(f"- {line}" for line in issued["pick_list"])
+            work_order.technical_parameters = "\n".join(x for x in (sheet, pick) if x)
+            act.instructions = "\n".join(x for x in (act.instructions or "", pick) if x)
+            sheet = work_order.technical_parameters
+            rt.db.flush()
     _milestone(rt, f"wo_{kind}_raised", f"{subject} work order raised", f"WO-{work_order.id}")
     return Outcome(status="waiting", work_order_id=work_order.id,
                    request={"kind": kind, "subject": subject, "activity_id": act.id, "work_order_id": work_order.id, "job_sheet": sheet},
@@ -424,6 +565,31 @@ def work_order_response(db: Session, work_order) -> dict[str, Any]:
             "technical_parameters": work_order.technical_parameters, "completed_at": str(act.actual_end) if act and act.actual_end else None}
 
 
+# ---------------- Material Management (through app/capabilities.py - it is a module of its own)
+
+MATERIAL_STEPS = {"reserve_materials": "reserve", "issue_materials": "issue", "install_materials": "consume", "release_materials": "release"}
+
+
+def materials(rt: Runtime) -> Outcome:
+    from app import capabilities
+
+    step = MATERIAL_STEPS[rt.task.function]
+    work_order_id = None
+    if step == "issue":
+        # the job it goes out with: the order's open installation work order, when there is one
+        from app.models.assurance import WorkOrder
+
+        wo = (rt.db.query(WorkOrder).filter(WorkOrder.tenant_id == rt.tenant_id, WorkOrder.order_id == rt.fulfillment_order.crm_order_id,
+                                            WorkOrder.status.notin_(("complete", "closed", "cancelled"))).order_by(WorkOrder.id.desc()).first())
+        work_order_id = wo.id if wo is not None else None
+    out = capabilities.service("materials.fulfillment_step")(rt.db, rt.tenant_id, rt.crm_order, step, rt.config, work_order_id)
+    rt.data.setdefault("materials", {})[step] = out.get("response", {}).get("status") or out["status"]
+    if out["note"]:
+        _milestone(rt, f"materials_{step}", {"reserve": "Materials reserved", "issue": "Materials issued", "consume": "Materials installed",
+                                              "release": "Materials released"}[step], out["note"][:300])
+    return Outcome(status=out["status"], request={"step": step, **rt.config}, response=out.get("response") or {}, note=out["note"][:500])
+
+
 # ---------------- any layer
 
 
@@ -437,7 +603,8 @@ IMPLEMENTATIONS: dict[str, Callable[[Runtime], Outcome]] = {
     "sync_customer": sync_customer, "create_billing_account": create_billing_account, "create_billing_profile": create_billing_profile,
     "route_to_som": route, "start_billing": start_billing, "create_assets": create_assets, "complete_order": complete_order,
     "design_service": inventory_action, "assign_logical": inventory_action, "reserve_physical": inventory_action,
-    "activate_service": inventory_action, "release_resources": inventory_action, "route_to_tom": route, "field_work_order": field_work_order, "milestone": milestone,
+    "activate_service": inventory_action, "release_resources": inventory_action, "provision_network": provision_network, "route_to_tom": route, "field_work_order": field_work_order, "milestone": milestone,
+    **{name: materials for name in MATERIAL_STEPS},
 }
 assert set(IMPLEMENTATIONS) == set(FUNCTIONS)
 

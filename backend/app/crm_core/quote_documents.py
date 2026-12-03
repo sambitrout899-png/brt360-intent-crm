@@ -32,7 +32,7 @@ KINDS = {"proposal": "Proposal", "purchase_order": "Purchase order", "agreement"
 UPLOAD_KINDS = ("purchase_order", "proposal", "agreement", "other")  # a signed proposal / agreement comes back as an upload
 MAX_UPLOAD = 10 * 1024 * 1024
 PLACEHOLDERS = ("company", "customer", "quote_number", "quote_id", "total", "discount", "date", "valid_until", "po_number",
-                "order_id", "agreement_number", "account_manager")
+                "order_id", "agreement_number", "account_manager", "service_term", "contract_value", "one_time")
 
 DEFAULT_TEMPLATES: dict[str, dict[str, Any]] = {
     "proposal": {
@@ -42,9 +42,10 @@ DEFAULT_TEMPLATES: dict[str, dict[str, Any]] = {
                  "feasibility study of your site, {company} is pleased to propose the services below. The prices include the "
                  "discount approved for you and are valid until {valid_until}.",
         "terms": "1. Prices are monthly recurring charges unless stated otherwise.\n"
-                 "2. This proposal is valid until {valid_until}.\n"
-                 "3. Service delivery starts once your purchase order is received and matched to this quote.\n"
-                 "4. Installation dates are confirmed after the order is approved.",
+                 "2. The services are proposed for the requested service duration of {service_term}.\n"
+                 "3. This proposal is valid until {valid_until}.\n"
+                 "4. Service delivery starts once your purchase order is received and matched to this quote.\n"
+                 "5. Installation dates are confirmed after the order is approved.",
         "closing": "To accept, please send us your purchase order quoting reference {quote_number}.\n\nKind regards,\n{account_manager}\n{company}",
     },
     "agreement": {
@@ -53,7 +54,7 @@ DEFAULT_TEMPLATES: dict[str, dict[str, Any]] = {
         "intro": "This agreement is made on {date} between {company} (the provider) and {customer} (the customer), for the "
                  "services in quote {quote_number}, accepted by the customer with purchase order {po_number} and matched by Sales "
                  "Operations. It is fulfilled through order #{order_id}.",
-        "terms": "1. The provider delivers and supports the services listed above for the agreed term.\n"
+        "terms": "1. The provider delivers and supports the services listed above for the agreed term of {service_term}, from the service start date.\n"
                  "2. The customer pays the agreed charges as invoiced, under the payment terms on record.\n"
                  "3. Changes to the services are made through a change order and recorded against this agreement.\n"
                  "4. Either party may end the agreement under the termination terms of the provider's standard conditions.",
@@ -125,6 +126,13 @@ def _money(value: float | None, currency: str) -> str:
     return f"{currency} {value or 0:,.2f}"
 
 
+def _number_of(db: Session, quote) -> str:
+    """'Q-000012 rev 2' - the number every version of the quote shares."""
+    from app import capabilities
+
+    return capabilities.service("revision.label")(db, quote.tenant_id, quote)
+
+
 def _deal(db: Session, tenant_id: int, quote) -> dict[str, Any]:
     from app.crm_core import process_service
     from app.crm_core import product_config_service as product_config
@@ -142,13 +150,16 @@ def _deal(db: Session, tenant_id: int, quote) -> dict[str, Any]:
     currency = price_list.currency if price_list is not None and price_list.currency else "INR"
     manager_id = process_service.account_manager_of(opportunity)
     manager = db.get(User, manager_id) if manager_id else None
-    lines, subtotal = [], 0.0
+    lines, subtotal, one_time = [], 0.0, 0.0
     for item in quote.items:
         offering = db.get(ProductOffering, item.product_offering_id)
         config = db.query(QuoteItemConfig).filter(QuoteItemConfig.quote_item_id == item.id).first()
         attrs = product_config.loads(config.pricing_attributes_json) if config is not None else {}
         amount = (item.unit_price or 0) * (item.quantity or 1)
         subtotal += amount
+        # what the configuration charges once (a router, an installation) - per unit of the product, as priced
+        breakdown = product_config.loads(config.price_breakdown_json) if config is not None else {}
+        one_time += float(breakdown.get("one_time") or 0) * (item.quantity or 1)
         lines.append({"product": offering.name if offering else f"Product #{item.product_offering_id}",
                       "options": ", ".join(f"{k}: {v}" for k, v in (attrs or {}).items()),
                       "quantity": item.quantity, "unit_price": item.unit_price, "amount": amount})
@@ -162,15 +173,24 @@ def _deal(db: Session, tenant_id: int, quote) -> dict[str, Any]:
     adjustment = round(total - priced, 2) if override is not None and abs(total - priced) > 0.009 else 0.0
     po = quote.purchase_order
     today = utcnow().date()
+    term = process_service.service_term_of(db, quote, opportunity)
+    term_text = (f"{term} months" + (f" ({term // 12} year{'s' if term // 12 > 1 else ''})" if term % 12 == 0 and term >= 12 else "")) if term else "the agreed term"
+    one_time = round(one_time, 2)
+    contract_value = round(total * term + one_time, 2) if term else None  # every monthly charge over the term, plus the one-time ones
     return {
         "tenant": tenant, "party": party, "opportunity": opportunity, "currency": currency, "lines": lines, "subtotal": subtotal,
-        "discount_amount": discount_amount, "adjustment": adjustment, "total": total, "po": po,
+        "discount_amount": discount_amount, "adjustment": adjustment, "total": total, "po": po, "term": term, "one_time": one_time,
+        "term_text": term_text, "contract_value": contract_value,
         "values": {"company": tenant.name if tenant else "BRT 360", "customer": party.name if party else "the customer",
-                   "quote_number": f"Q-{quote.id:05d}" + (f" rev {quote.revision_number}" if (quote.revision_number or 1) > 1 else ""),
+                   # every version of a quote shares its number (crm_core/deal_revision.py)
+                   "quote_number": _number_of(db, quote),
                    "quote_id": quote.id, "total": _money(total, currency), "discount": f"{quote.requested_discount_pct or 0:g}%",
                    "date": today.strftime("%d %b %Y"), "valid_until": (today + dt.timedelta(days=30)).strftime("%d %b %Y"),
                    "po_number": po.po_number if po is not None else "-", "order_id": "-", "agreement_number": "-",
-                   "account_manager": (manager.name or manager.email) if manager is not None else "Your account manager"},
+                   "account_manager": (manager.name or manager.email) if manager is not None else "Your account manager",
+                   "service_term": term_text,
+                   "one_time": _money(one_time, currency) if one_time else "-",
+                   "contract_value": _money(contract_value, currency) if term else "-"},
     }
 
 
@@ -179,7 +199,9 @@ def _common(pdf: _Pdf, deal: dict[str, Any], quote, heading: str) -> None:
     v = deal["values"]
     pdf.facts([("Customer", v["customer"]), ("Quote", v["quote_number"]), ("Date", v["date"]),
                ("Account manager", v["account_manager"]), ("Email", party.email if party else None),
-               ("Phone", party.phone if party else None), ("Opportunity", deal["opportunity"].name if deal["opportunity"] else None)])
+               ("Phone", party.phone if party else None), ("Opportunity", deal["opportunity"].name if deal["opportunity"] else None),
+               # the requested service duration - always on the document, whatever the tenant's wording says
+               ("Service duration", deal["term_text"] if deal["term"] else "Not stated")])
     pdf.heading(heading)
     cur = deal["currency"]
     pdf.table(["#", "Product", "Options", "Qty", "Unit price", "Amount"],
@@ -195,6 +217,10 @@ def _common(pdf: _Pdf, deal: dict[str, Any], quote, heading: str) -> None:
         sign = "- " if deal["adjustment"] < 0 else "+ "
         rows.append(("Negotiated price adjustment", sign + _money(abs(deal["adjustment"]), cur), False))
     rows.append(("Total (monthly)", _money(deal["total"], cur), True))
+    if deal["one_time"]:
+        rows.append(("One-time charges", _money(deal["one_time"], cur), False))
+    if deal["contract_value"]:
+        rows.append((f"Contract value ({deal['term']} months)", _money(deal["contract_value"], cur), False))
     pdf.totals(rows)
 
 
@@ -303,11 +329,32 @@ def out(db: Session, doc: QuoteDocument) -> dict[str, Any]:
     from app.models.auth import User
 
     user = db.get(User, doc.created_by_user_id) if doc.created_by_user_id else None
+    return _out(doc, (user.name or user.email) if user is not None else None)
+
+
+def _out(doc: QuoteDocument, created_by: str | None) -> dict[str, Any]:
     return {"id": doc.id, "ref": ref(doc), "quote_id": doc.quote_id, "kind": doc.kind, "kind_label": KINDS.get(doc.kind, doc.kind),
             "title": doc.title, "file_name": doc.file_name, "size": doc.size, "source": doc.source, "version": doc.version,
             "order_id": doc.order_id, "note": doc.note or "", "created_at": doc.created_at.isoformat(timespec="seconds"),
-            "created_by": (user.name or user.email) if user is not None else None}
+            "created_by": created_by}
 
 
 def listing(db: Session, quote_id: int) -> list[dict[str, Any]]:
-    return [out(db, d) for d in documents(db, quote_id)]
+    return listing_many(db, [quote_id]).get(quote_id, [])
+
+
+def listing_many(db: Session, quote_ids) -> dict[int, list[dict[str, Any]]]:
+    """{quote id: its documents, newest first} for many quotes in a few queries - the files themselves aren't read."""
+    from collections import defaultdict
+
+    from sqlalchemy.orm import defer
+
+    from app.crm_core import batch
+    from app.models.auth import User
+
+    docs = batch.rows(db.query(QuoteDocument).options(defer(QuoteDocument.content)).order_by(QuoteDocument.id.desc()), QuoteDocument.quote_id, quote_ids)
+    users = {u.id: (u.name or u.email) for u in batch.rows(db.query(User), User.id, {d.created_by_user_id for d in docs})}
+    out: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for d in sorted(docs, key=lambda d: -d.id):
+        out[d.quote_id].append(_out(d, users.get(d.created_by_user_id)))
+    return out

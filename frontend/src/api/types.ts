@@ -91,6 +91,32 @@ export interface IntentResponse {
   conflicts?: Conflict[];
   /** status "failed" after execution: the failure, classified, and the intent's "on error" flows that ran */
   error?: (FlowError & { step?: string; flows_run?: { flow_id: number; flow_name: string; outcome: string; error?: FlowError }[] }) | null;
+  /** the end-to-end check of an action run on its own; status "journey_check" when it didn't run because of it */
+  journey?: JourneyCheck | null;
+}
+
+/** orchestration/journey_check.py - where the record stands in its journey and what running the action alone means */
+export interface JourneyCheck {
+  intent_type: string;
+  action: string;
+  record: { entity_type: string; entity_id: number; label: string; stage: string; stage_label: string };
+  in_journey: boolean;
+  issues: string[];
+  /** steps the journey runs before this action - skipped if it runs alone */
+  before: { intent_type: string | null; text: string; why: string }[];
+  after: string[];
+  effects: string[];
+  journey: string[];
+  /** the end-to-end way, as agent steps (POST /api/agent/run) */
+  steps: { intent_type: string | null; entities: Record<string, unknown>; text: string; added?: boolean; why?: string }[];
+  can_override: boolean;
+  place_at: string | null;
+  place_at_label: string | null;
+  waits: boolean;
+  overridden?: boolean;
+  override_reason?: string;
+  /** out of its usual place but it ran (it left the record's stage as it was) - the journey as guidance */
+  advice?: boolean;
 }
 
 /** What a rehearsed intent would do (POST /api/intents/rehearse) - nothing of it was kept. */
@@ -124,18 +150,77 @@ export interface AgentStep {
   /** missing required fields - from_step: the earlier step that supplies it, null = the user */
   needs: { field: string; from_step: number | null }[];
   fields: string[];
+  /** the autonomy policy: "auto" runs on its own, "confirm" waits for one click (backend orchestration/autonomy.py) */
+  risk?: "auto" | "confirm";
+  risk_reason?: string;
+  /** added by the goal planner - the request didn't name it (backend orchestration/goal_planner.py) */
+  added?: boolean;
+  /** records taken from the customer's own ("opportunity #12") */
+  found?: string[];
+}
+
+/** What the goal planner read and added (backend orchestration/goal_planner.py) */
+export interface AgentInfo {
+  customer: string | null;
+  stages: Record<string, string>;
+  records: Record<string, number>;
+  added: number;
+  found: string[];
+  needs_accept: boolean;
+  /** what the agent couldn't pick for you ("2 mobile lines - say which number") */
+  notes?: string[];
+}
+
+export interface AutonomyRisk {
+  level: "auto" | "confirm";
+  reasons: string[];
+  auto_limit: number;
+}
+
+/** A business question and what to do about each record it finds (backend orchestration/autopilot.py). */
+export interface AutopilotTask {
+  request: string;
+  question: string;
+  action: string;
+  /** "rules", or the model that read the request */
+  read_by: string;
+  insight: AssistantInsight;
+  total: number;
+  targets: { type: string; id: number; title: string; subtitle?: string; ids: Record<string, number> }[];
+  capped: boolean;
+  max_run: number;
+  steps: AgentStep[];
+  planner?: string;
+  risk: AutonomyRisk;
+  why: string;
+  runnable?: boolean;
+  /** every step safe and few enough records: runs without a click */
+  auto?: boolean;
+}
+
+export interface AutopilotRun {
+  status: "rehearsed" | "done" | "partial" | "failed" | "needs_confirmation" | "nothing";
+  mode: "rehearse" | "execute";
+  message: string;
+  results: { target: { type: string; id: number; title: string }; status: string; message: string; headline?: string | null }[];
+  done: number;
+  failed: number;
+  total?: number;
+  risk?: AutonomyRisk;
 }
 
 export interface AgentPlan {
   goal: string;
   /** "memory": the plan that carried this exact request out before */
-  planner: "rules" | "ai" | "memory";
+  planner: "rules" | "ai" | "memory" | "goal";
   steps: AgentStep[];
+  agent?: AgentInfo | null;
   /** parts of the goal that needed no step of their own, and why */
   notes?: string[];
   /** pre-run scan: what this plan touches that pulls against something else */
   conflicts?: Conflict[];
   can_settle?: boolean;
+  risk?: AutonomyRisk;
 }
 
 export interface AgentRun {
@@ -171,13 +256,17 @@ export interface AgentRun {
 /** Ask anything (orchestration/assistant.py): how a request was understood and where it goes. */
 export interface AssistantUnderstanding {
   request: string;
-  route: "answer" | "action" | "chain" | "process" | "unknown";
+  route: "answer" | "task" | "action" | "chain" | "process" | "unknown";
   label: string;
+  /** a question to act on: the records found and the steps for each */
+  task?: AutopilotTask;
   why: string;
   /** a question: the actions that do what it asks about */
   answers?: { intent_type: string; label: string; description: string; icon?: string; entities: Record<string, unknown>; text: string }[];
   memory?: "process" | "chain";
   needs_admin?: boolean;
+  /** a customization this person may not commit here (a business user, or anyone on production) - `why` says so gently */
+  refused?: boolean;
   action?: { intent_type: string; entities: Record<string, unknown>; text: string; label: string; icon?: string };
   plan?: AgentPlan;
   /** nothing covers the request: a new action drafted for it, built only on an admin's consent */
@@ -192,17 +281,20 @@ export interface AssistantUnderstanding {
 }
 
 export interface AssistantInsight {
-  kind: "data" | "kpi" | "prediction" | "record" | "mywork" | "knowledge" | "ai" | "hello";
+  kind: "data" | "kpi" | "prediction" | "record" | "mywork" | "people" | "knowledge" | "ai" | "hello" | "leads";
   title: string;
   answer: string;
   value: { label: string; display: string } | null;
-  table: { columns: { key: string; label: string; fmt?: string | null }[]; rows: Record<string, unknown>[] } | null;
+  /** record_type + ids: the record each row is (a list answer) - the row opens it */
+  table: { columns: { key: string; label: string; fmt?: string | null }[]; rows: Record<string, unknown>[]; record_type?: string | null; ids?: number[] | null } | null;
   chart: { kind: "bar" | "line"; labels: string[]; series: { name: string; values: (number | null)[] }[]; fmt?: string | null } | null;
   records: { type: string; id: number; title: string; subtitle?: string }[] | null;
   facts: string[];
   follow_ups: string[];
   spec: Record<string, unknown> | null;
   source: string;
+  /** Guidance when the question asked for advice ("... and advise me"). */
+  advice?: string[];
 }
 
 /** How a described process fits the vanilla ones (backend: orchestration/process_fit.py). */
@@ -296,7 +388,7 @@ export interface ArchitectAnalysis {
   model: string;
   text?: string;
   requirements: { id: string; text: string; quote: string; kind: string }[];
-  placement: { mode: "new" | "append"; label?: string; process_key?: string; why?: string };
+  placement: { mode: "new" | "append" | "config"; label?: string; process_key?: string; why?: string };
   record: string | null;
   steps: { code: string; label: string; why: string; requirements: string[] }[];
   links: { from: string; to: string; from_label: string; to_label: string; kind: "next" | "auto"; when: { field?: string; operator: string; value?: string } | null;
@@ -339,6 +431,8 @@ export interface ProcessQuestion {
   allow_text: boolean;
   default: string | null;
   options: { value: string; label: string }[];
+  /** The suggestion is only pre-selected - always asked (a new field's type and rules). */
+  confirm?: boolean;
 }
 
 export interface ProcessEngineering {
@@ -434,6 +528,8 @@ export interface IntentDef {
   phrases: string[];
   is_active: boolean;
   role_ids: number[];
+  /** positions given the intent (whoever holds or manages one) - never departments */
+  position_ids?: number[];
   flow_id: number | null;
   /** "B2B" / "B2C" for a step of one segment's process; null = both. */
   segment?: string | null;
@@ -483,6 +579,8 @@ export interface PreparedField extends IntentFieldSpec {
   origin: ValueOrigin | null;
   origin_note: string;
   display: string;
+  /** a page field: its fields left off here (e.g. installation details when every product is mobile) */
+  hide_keys?: string[];
   /** set for you (e.g. the product carried from the lead) - shown, not picked again */
   locked?: boolean;
   /** a locked field the user may still unlock and change */
@@ -495,6 +593,31 @@ export interface PreparedField extends IntentFieldSpec {
 export interface IntentBlocker {
   message: string;
   fix: { code: string; label?: string | null; entities: Record<string, unknown> } | null;
+  /** the form field it is about - shown under that field, not at the bottom */
+  field?: string | null;
+  /** inside a page field ("details"): the page's own field it is about - shown under that one */
+  subfield?: string | null;
+}
+
+/** Problems handed to an embedded page: by its field's key, and messages it places by their field's label. */
+export interface PageProblems {
+  byKey: Record<string, string[]>;
+  loose: string[];
+}
+
+export interface ChangePreview {
+  operation: string;
+  /** set when the change doesn't verify yet (the rest is then absent) */
+  error?: string;
+  /** Upgrade / Downgrade (by the price impact) / Modify / Product change */
+  label?: string;
+  direction?: "upgrade" | "downgrade" | "none";
+  current_monthly?: number;
+  new_monthly?: number;
+  monthly_change?: number;
+  one_time?: number;
+  changes?: { name: string; old: unknown; new: unknown; kind: string; action?: string }[];
+  lines?: { line: number; id: number; parent_id: number | null; action: string; product: string; kind: string; quantity: number; net_price: number; price_type: string; note: string }[];
 }
 
 export interface PreparedIntent {
@@ -505,10 +628,14 @@ export interface PreparedIntent {
   target: string | null;
   fields: PreparedField[];
   values: Record<string, unknown>;
+  /** fields that don't apply to what was picked (a site address for a mobile-only order) - never sent */
+  left_off?: string[];
   missing: string[];
   blockers: IntentBlocker[];
   tips: string[];
   summary: string;
+  /** Change an asset (modify / product change): what the change does to the installed service */
+  change_preview?: ChangePreview;
   ready: boolean;
 }
 
@@ -549,6 +676,7 @@ export interface AdminIntentCatalog {
   intents: IntentDef[];
   categories: IntentCategory[];
   roles: { id: number; name: string; is_active: boolean }[];
+  positions?: { id: number; name: string; department: string | null }[];
   field_types: IntentFieldType[];
   field_library: IntentFieldSpec[];
   entity_types: string[];
@@ -577,6 +705,7 @@ export interface IntentCreateInput {
   phrases: string[];
   fields: IntentFieldInput[];
   role_ids: number[];
+  position_ids?: number[];
   is_active: boolean;
 }
 
@@ -595,6 +724,7 @@ export interface IntentUpdateInput {
   icon?: string;
   is_active?: boolean;
   role_ids?: number[];
+  position_ids?: number[];
   phrases?: string[];
   defaults?: Record<string, unknown>;
   fields?: IntentFieldInput[];
@@ -638,6 +768,10 @@ export interface AiSettings {
   platform_key_available: boolean;
   local_model: string;
   local_live_assist: boolean;
+  /** our own model first; hard requests go to the external API */
+  escalate_external: boolean;
+  /** the model hard requests go to now, or null (no external key reachable) */
+  escalation_label: string | null;
 }
 
 export type AiProvider = "external" | "local" | "rules";
@@ -646,7 +780,16 @@ export interface LocalModelStatus {
   base_url: string;
   default_model: string;
   reachable: boolean;
-  models: { name: string; size_gb?: number; parameters?: string; quantization?: string }[];
+  models: {
+    name: string;
+    size_gb?: number;
+    parameters?: string;
+    quantization?: string;
+    // built for BRT 360 (brt360-telecom...) - the others are whatever else the model server holds
+    recommended?: boolean;
+    loaded?: boolean;
+    gpu_percent?: number | null;
+  }[];
   error: string | null;
   latency_ms: number;
 }
@@ -723,6 +866,10 @@ export interface Lead {
   interested_offering_name: string | null;
   created_at: string;
   approval_chain: ApprovalChain | null;
+  /** the customer, and who logged the lead */
+  party_name?: string | null;
+  created_by?: number | null;
+  created_by_name?: string | null;
 }
 
 export interface FeasibilityCheckResult {
@@ -743,6 +890,9 @@ export interface Opportunity {
   id: number;
   lead_id: number;
   name: string;
+  party_name?: string | null;
+  created_by?: number | null;
+  created_by_name?: string | null;
   stage: "draft" | "qualified" | "quoted" | "won" | "lost" | "configured" | "in_feasibility" | "feasibility_failed" | "feasible";
   offering_name?: string | null;
   quantity?: number;
@@ -796,6 +946,10 @@ export interface Proposal {
 export interface Quote {
   id: number;
   opportunity_id: number;
+  opportunity_name?: string | null;
+  party_name?: string | null;
+  created_by?: number | null;
+  created_by_name?: string | null;
   status: "draft" | "pending_approval" | "approved" | "rejected" | "cancelled" | "superseded";
   total_price: number;
   requested_discount_pct: number;
@@ -815,6 +969,20 @@ export interface Quote {
   order_id?: number | null;
   /** the price negotiated with the customer (INT-116); null = never overridden */
   price_override?: { active: QuotePriceOverride | null; history: QuotePriceOverride[] } | null;
+  /** a quote that prices a change of an installed B2B service (crm_core/change_quote.py) */
+  change?: QuoteChangeInfo | null;
+}
+
+export interface QuoteChangeInfo {
+  asset_id: number;
+  operation: string;
+  operation_label: string | null;
+  current_monthly: number | null;
+  new_monthly: number | null;
+  one_time: number | null;
+  reasons: string[];
+  status: "quoted" | "ordered" | "cancelled";
+  order_id: number | null;
 }
 
 export interface QuotePriceOverride {
@@ -1024,6 +1192,10 @@ export interface Order {
   service_account_name: string;
   quote_id: number | null;
   order_type: "new" | "change" | "cancel" | "suspend";
+  /** an asset-based order: what it does (Modify, Suspend, Resume, Disconnect, Move, Transfer) */
+  order_action?: string | null;
+  /** an asset-based order: the asset it changes (O -> A) */
+  asset_id?: number | null;
   status:
     | "completed"
     | "created"
@@ -1283,6 +1455,8 @@ export interface AppRole {
   name: string;
   description: string;
   pages: string[];
+  /** The dashboard its users land on (sales / service / field / finance / it); "" = worked out from the names. */
+  dashboard?: string;
   is_active: boolean;
   user_count: number;
 }
@@ -1307,6 +1481,7 @@ export interface KeyLabel {
 export interface AccessCatalog {
   pages: KeyLabel[];
   data_scopes: KeyLabel[];
+  dashboards?: KeyLabel[];
 }
 
 export interface HeldPosition {
@@ -1780,12 +1955,6 @@ export interface PriceList {
 
 export type PriceListInput = Omit<PriceList, "id" | "in_effect">;
 
-export interface ProcessRole {
-  role_key: string;
-  label: string;
-  position_id: number | null;
-  position_name: string | null;
-}
 
 // ---------------------------------------------------------------- product configuration
 
@@ -1860,6 +2029,8 @@ export interface DesignPlan {
 export interface PriceQuote {
   ok: boolean;
   errors: string[];
+  /** false: nothing in this product's configuration changes its price (no price impacts set in the Product Modeller) */
+  configuration_priced?: boolean;
   price_list?: string | null;
   price_source?: string;
   base_price?: number;
@@ -1902,6 +2073,12 @@ export interface FulfillmentPattern {
   products: string;
   segment: string;
   order_type: string;
+  /** fixed / fixed_voip / mobile - read from the order's product lines; blank = any */
+  service_type: string;
+  /** prepaid / postpaid; blank = any */
+  payment_type: string;
+  /** set on an out-of-the-box plan - it can be restored */
+  standard_key: string;
   priority: number;
   mode: "deterministic" | "llm";
   /** vanilla (INT-n) / custom (FLOW-n) intents that start it, comma-separated - blank = Order Control approval */
@@ -1914,7 +2091,7 @@ export interface FulfillmentPattern {
   updated_at: string;
 }
 
-export type FulfillmentPatternInput = Pick<FulfillmentPattern, "name" | "description" | "products" | "segment" | "order_type" | "priority" | "mode" | "trigger_intents" | "graph">;
+export type FulfillmentPatternInput = Pick<FulfillmentPattern, "name" | "description" | "products" | "segment" | "order_type" | "service_type" | "payment_type" | "priority" | "mode" | "trigger_intents" | "graph">;
 
 export interface FulfillmentTriggerIntent {
   code: string;

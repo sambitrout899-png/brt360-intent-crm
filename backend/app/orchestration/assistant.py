@@ -39,8 +39,9 @@ from app.models.intent_log import IntentExecutionLog
 
 JOURNAL = "ASSISTANT"
 OUTCOME = "ASSISTANT-OUTCOME"
-ROUTES = ("answer", "action", "chain", "process", "unknown")
-LABELS = {"answer": "A question", "action": "One action", "chain": "A chain of actions", "process": "A process to set up", "unknown": "Not understood yet"}
+ROUTES = ("answer", "task", "action", "chain", "process", "unknown")
+LABELS = {"answer": "A question", "task": "A question to act on", "action": "One action", "chain": "A chain of actions",
+          "process": "A process to set up", "unknown": "Not understood yet"}
 
 _QUESTION = re.compile(r"^\s*(?:how|what|where|which|why|who|is\s+there|are\s+there|can\s+(?:i|we|you)|could\s+(?:i|we|you)|do\s+(?:i|we|you)|does|"
                        r"help(?:\s+me)?|tell\s+me|show\s+me\s+how|explain)\b", re.I)
@@ -52,6 +53,12 @@ _PLACE = re.compile(r"\s*\b(?:here|in\s+(?:this|the)\s+(?:app|application|system
 # "I need to create a process which will create an order ..." - a process to set up, never the action it mentions
 _DESIGN_ASK = re.compile(r"\b(?:create|build|set\s*up|design|define|make|need|want)\s+(?:a\s+|an\s+|the\s+)?(?:new\s+)?(?:generic\s+)?"
                          r"(?:process|workflow|automation)\b", re.I)
+# asking to change how the system works - a customization ("Build a new process which applies a 10% discount ...", "add a field",
+# "create an approval rule", "set up an automation") - whoever asks; only administrators on staging may commit one
+_CUSTOMIZE = re.compile(r"\b(?:create|build|set\s*up|design|define|make|configure|implement|introduce|automate|add|need|want)\s+(?:a\s+|an\s+|the\s+|my\s+|our\s+)?"
+                        r"(?:new\s+)?(?:generic\s+|custom\s+|automatic\s+|mandatory\s+)?(?:process|workflow|automation|journey|flow|"
+                        r"(?:approval|validation|assignment|business|discount|pricing)\s+rules?|rules?\s+(?:that|which|to|for)|"
+                        r"custom\s+field|fields?\s+(?:on|to|in)\s+the|page|button|approval\s+(?:step|chain|matrix))\b", re.I)
 _CAPABILITIES = re.compile(r"^\s*(?:what\s+(?:can|do)\s+you\s+do|what\s+are\s+you|help|how\s+does\s+this\s+work|what\s+can\s+i\s+(?:do|ask))\b", re.I)
 
 
@@ -72,7 +79,18 @@ def _understand(db: Session, tenant_id: int, user: User, text: str, context: dic
     text = " ".join((text or "").split())
     out: dict[str, Any] = {"request": text}
 
-    # 0. a question about the business ("How many prospects were created today?", "What is our ARPU?", "Who is at risk of churning?",
+    # 0. a business question and what to do about each record it finds ("Customers at high risk of churning: open a
+    #    retention ticket for each") - the autopilot: found, planned, and run alone when every step is safe
+    if not _CAPABILITIES.match(text):
+        from app.orchestration import autopilot
+
+        task = autopilot.read(db, tenant_id, user, text, context)
+        if task is not None:
+            out.update(route="task", task=task, why=task["why"], insight=task["insight"], label=LABELS["task"])
+            out["journal_id"] = _record(db, tenant_id, user, text, out)
+            return out
+
+    # 0a. a question about the business ("How many prospects were created today?", "What is our ARPU?", "Who is at risk of churning?",
     #    "Tell me about order 59", "What is FTTH?") - answered from the tenant's data, KPIs, predictions and telecom knowledge
     if not _CAPABILITIES.match(text):
         from app import capabilities
@@ -132,7 +150,12 @@ def _understand(db: Session, tenant_id: int, user: User, text: str, context: dic
         if out.get("route") == "chain":
             out["plan"] = plan
         elif len(runnable) >= 2 and len(runnable) >= len(plan["steps"]) - (1 if len(plan["steps"]) >= 4 else 0):
-            out.update(route="chain", plan=plan, why=f"{len(runnable)} things to do, in order - each passes on what it creates.")
+            added = [s for s in plan["steps"] if s.get("added")]
+            who = (plan.get("agent") or {}).get("customer")
+            out.update(route="chain", plan=plan, why=(
+                f"To do this{f' for {who}' if who else ''}, {len(added)} step{'s' if len(added) > 1 else ''} must come first - "
+                f"I lined {'them' if len(added) > 1 else 'it'} up; check the plan and accept it." if added else
+                f"{len(runnable)} things to do, in order - each passes on what it creates."))
         elif len(runnable) == 1 and len(plan["steps"]) == 1 and not _DESIGN_ASK.search(text) and (
             _says(db, tenant_id, runnable[0]["intent_type"], text) or autonomous and plan.get("planner") == "ai"
         ):
@@ -143,9 +166,19 @@ def _understand(db: Session, tenant_id: int, user: User, text: str, context: dic
 
     # 4. the process builder (its AI rewrite, its questions) for what is left
     if out.get("route") == "process" or "route" not in out:
-        if not _is_admin(user):
+        from app import governance
+
+        refused = governance.refusal(getattr(getattr(user, "role", None), "value", None))
+        if refused and out.get("route") == "process":
+            # a customization this person may not commit here - said gently; nothing is designed for them
+            out.update(needs_admin=not _is_admin(user), refused=True, why=refused)
+            out.pop("blueprint", None)
+        elif not _is_admin(user):
             if out.get("route") == "process":
                 out.update(needs_admin=True, why=out["why"] + " Setting up a process is for administrators - ask yours to build it.")
+            elif _CUSTOMIZE.search(text) or _DESIGN_ASK.search(text):
+                # worded as a change to the system - say so gently, rather than "not understood"
+                out.update(route="process", needs_admin=True, refused=True, why=refused or governance.BUSINESS_USER)
             else:
                 out.update(route="unknown", needs_admin=True,
                            why="I couldn't match it to an action you can run. Try naming the action, e.g. “Create a quote for opportunity 12” - "
@@ -175,7 +208,13 @@ def _understand(db: Session, tenant_id: int, user: User, text: str, context: dic
                                "“<record> needs approval from <position>”, or a chain like “Add prospect X, then generate a lead for Fiber 500”.")
                 # the new action is drafted when the panel asks (/scratch/draft) - drafting a flow is the
                 # longest model call there is, and the answer shouldn't wait for it
-                out["can_build"] = True
+                out["can_build"] = governance.customizable_here()
+                if not out["can_build"]:
+                    out["why"] = "Nothing in your set-up does this yet. " + governance.production_message()
+        if refused and out.get("route") == "process" and not out.get("refused"):
+            # designed only now (an administrator on production): shown as the refusal, not as something to build
+            out.update(refused=True, why=refused)
+            out.pop("blueprint", None)
 
     if fit is not None and fit["journey"] and out.get("route") == "process":
         out["fit"] = fit  # for information: which vanilla process the journey's stages already run in
@@ -319,7 +358,8 @@ def _record(db: Session, tenant_id: int, user: User, text: str, understood: dict
     summary = {"route": understood["route"], "why": (understood.get("why") or "")[:1000], "memory": understood.get("memory"),
                "insight": (understood.get("insight") or {}).get("kind"),
                "action": (understood.get("action") or {}).get("intent_type"),
-               "steps": [s.get("intent_type") for s in (understood.get("plan") or {}).get("steps", [])],
+               "steps": [s.get("intent_type") for s in (understood.get("plan") or understood.get("task") or {}).get("steps", [])],
+               **({"targets": understood["task"]["total"], "risk": understood["task"]["risk"]["level"]} if understood.get("task") else {}),
                "components": [c["kind"] for c in (understood.get("blueprint") or {}).get("components", [])],
                **({"vanilla": understood["fit"]["process"]["key"], "gaps": understood["fit"]["gaps"]} if understood.get("fit") else {})}
     audit.record_context(log, summary)

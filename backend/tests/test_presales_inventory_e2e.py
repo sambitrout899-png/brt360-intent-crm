@@ -31,7 +31,7 @@ PRODUCT = "E2E Fibre 1G"
 def _pattern_activating_after_the_field(client, product=PRODUCT):
     """The eTOM template, with the network activated only once TOM's work orders are closed."""
     graph = fulfillment_engine.standard_graph()
-    graph["edges"] = [e for e in graph["edges"] if e["target"] not in ("s4", "s5")]
+    graph["edges"] = [e for e in graph["edges"] if e["target"] not in ("s4", "s5") and e["source"] != "s4"]
     graph["edges"] += [{"id": "e-s5", "source": "s3", "target": "s5"}, {"id": "e-s4", "source": "s5", "target": "s4"}]
     pattern = client.post("/api/admin/fulfillment/patterns", json={"name": "Fibre - activate after install", "products": product,
                                                                    "order_type": "new", "graph": graph}).json()

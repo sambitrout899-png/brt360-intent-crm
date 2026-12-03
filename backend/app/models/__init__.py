@@ -127,7 +127,7 @@ from app.models.orders import (
     Resource,
     ServiceOrder,
 )
-from app.models.pages import LeadProduct, PageLayout, ValidationRule
+from app.models.pages import LeadProduct, PageLayout, PageVersion, ValidationRule
 from app.models.ponr import PonrPolicy
 from app.models.product_model import (
     ProductClass,
@@ -312,6 +312,8 @@ __all__ = [
 from app.models import training  # noqa: F401
 from app.models import abo  # noqa: F401
 from app.models import quote_docs  # noqa: F401
+from app.models import product_content  # noqa: F401
+from app.models import master_data  # noqa: F401
 from app.models import fulfillment_orders  # noqa: F401
 from app.models import inventory  # noqa: F401
 from app.models import mobile  # noqa: F401
@@ -322,3 +324,15 @@ from app.models import function_map  # noqa: F401
 from app.models import change_control  # noqa: F401
 from app.models import use_cases  # noqa: F401
 from app.models import integration_hub  # noqa: F401
+from app.models import campaigns  # noqa: F401
+from app.models import architecture  # noqa: F401
+from app.models import portal  # noqa: F401
+from app.models import csr  # noqa: F401
+from app.models import product_master  # noqa: F401
+from app.models import svcops  # noqa: F401
+from app.models import revision  # noqa: F401
+from app.models import materials  # noqa: F401
+from app.models import gis  # noqa: F401
+from app.models import performance  # noqa: F401
+from app.models import lead_tracking  # noqa: F401
+from app.models import field_app  # noqa: F401

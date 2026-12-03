@@ -141,7 +141,77 @@ class FlowAdapter:
         db.flush()
 
 
-ADAPTERS: dict[str, Any] = {"flow": FlowAdapter}
+class PageAdapter:
+    """Page Designer pages - keyed by the live page row's id (a page is saved live once before it joins a workspace).
+    A release makes the page's layout live and records it as a published page version (crm_core/page_versions.py)."""
+
+    label = "Page"
+    FIELDS = ("page_key", "entity_type", "segment", "name", "description", "layout_json", "is_default", "is_active")
+
+    @staticmethod
+    def live(db: Session, tenant_id: int, key: str):
+        from app.models.pages import PageLayout
+
+        row = db.get(PageLayout, int(key)) if key.isdigit() else None
+        return row if row is not None and row.tenant_id == tenant_id else None
+
+    @classmethod
+    def snapshot(cls, row) -> dict[str, Any]:
+        return {f: getattr(row, f) for f in cls.FIELDS}
+
+    @classmethod
+    def materialize(cls, tenant_id: int, key: str, snap: dict[str, Any]):
+        from app.models.pages import PageLayout
+
+        return PageLayout(tenant_id=tenant_id, **{f: snap.get(f) for f in cls.FIELDS if f in snap})
+
+    @classmethod
+    def _write(cls, db: Session, tenant_id: int, row, snap: dict[str, Any], note: str) -> None:
+        from app.crm_core import page_versions
+
+        for f in cls.FIELDS:
+            if f in snap:
+                setattr(row, f, snap[f])
+        db.flush()
+        page_versions.record_live(db, tenant_id, row.page_key, note, source="release")
+
+    @classmethod
+    def apply(cls, db: Session, tenant_id: int, key: str, snap: dict[str, Any]) -> str:
+        from app.models.pages import PageLayout
+
+        row = cls.live(db, tenant_id, key)
+        if snap.get("deleted"):
+            if row is not None:
+                db.delete(row)
+            return key
+        if row is None:
+            row = PageLayout(tenant_id=tenant_id)
+            db.add(row)
+        try:
+            from app.crm_core import page_versions
+
+            page_versions._baseline(db, tenant_id, snap.get("page_key") or row.page_key, None)
+        except LookupError:
+            pass
+        cls._write(db, tenant_id, row, snap, "Deployed with a release")
+        return str(row.id)
+
+    @classmethod
+    def restore(cls, db: Session, tenant_id: int, key: str, before: dict[str, Any] | None) -> None:
+        from app.models.pages import PageLayout
+
+        row = cls.live(db, tenant_id, key)
+        if before is None:
+            if row is not None:
+                db.delete(row)
+            return
+        if row is None:
+            row = PageLayout(id=int(key), tenant_id=tenant_id)
+            db.add(row)
+        cls._write(db, tenant_id, row, before, "Rolled back with its release")
+
+
+ADAPTERS: dict[str, Any] = {"flow": FlowAdapter, "page": PageAdapter}
 
 
 def display_id(key: str) -> int:

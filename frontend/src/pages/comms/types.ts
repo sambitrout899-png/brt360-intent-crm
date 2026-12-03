@@ -1,15 +1,26 @@
 /** Shapes returned by /api/comms (crm_core/comm_service.py, comm_billing.py). */
 
+/** One account in the hierarchy (crm_core/account_hierarchy.view, shaped by comm_service.tree). */
 export interface TreeNode {
   party_id: number;
   name: string;
   account_class: string;
+  class_label?: string;
   site: string;
   good_standing: boolean;
+  block_reason?: string;
   balance: number;
+  /** services installed on this account itself */
   services: number;
   rollup_balance: number;
   rollup_services: number;
+  billing_account?: { id: number; brt_id: string; status: string; balance: number } | null;
+  billing_profiles?: { id: number; name: string; primary: boolean; payment_method: string; frequency: string; bill_media: string; status: string }[];
+  service_list?: { asset_id: number; name: string; status: string; identifier: string; billed_to: string; billed_to_party_id: number | null; billing_profile: string }[];
+  /** services anywhere in the tree that this account pays for */
+  services_billed_here?: number;
+  /** the classes an account under this one may have */
+  allowed_children?: string[];
   children: TreeNode[];
 }
 

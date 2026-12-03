@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ruleFromLaunch, type ModelComponent, type ProductPicture } from "../../api/client";
 import { useWorkspace } from "../../workspace";
 import { MODEL_BADGE, STATUS_BADGE } from "./productBadges";
+import ProductContent from "./ProductContent";
 const fmt = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 2 });
 
 function Node({ c }: { c: ModelComponent }) {
@@ -57,6 +58,8 @@ export default function ProductPictureView({ p, inModeller = false, onChanged }:
         )}
       </div>
       {note && <p className="text-xs text-emerald-400">{note}</p>}
+
+      <ProductContent p={p} admin={admin} onChanged={onChanged} />
 
       <div className="grid gap-3 md:grid-cols-2">
         <section className="rounded-xl border border-slate-800 p-3 text-xs">

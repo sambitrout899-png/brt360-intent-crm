@@ -92,6 +92,62 @@ def opportunity_config(opportunity: Opportunity | None, create: bool = False) ->
     return opportunity.config
 
 
+def service_term_of(db: Session, quote: Quote | None = None, opportunity: Opportunity | None = None) -> int | None:
+    """The service duration the customer asked for, in months: the quote's own, else its opportunity's."""
+    from app.models.product_config import QuoteTerms
+
+    if quote is not None:
+        terms = db.query(QuoteTerms).filter(QuoteTerms.quote_id == quote.id).first()
+        if terms is not None and terms.service_term_months:
+            return terms.service_term_months
+        opportunity = opportunity or quote.opportunity
+    config = opportunity_config(opportunity)
+    if config is not None and config.service_term_months:
+        return config.service_term_months
+    # else the "Contract term" picked when the product was configured (e.g. "36 months")
+    import json as _json
+
+    try:
+        picked = _json.loads(config.pricing_attributes_json or "{}") if config is not None else {}
+    except ValueError:
+        picked = {}
+    for name, value in (picked.items() if isinstance(picked, dict) else []):
+        if str(name).strip().lower() in ("contract term", "term", "service term", "service duration"):
+            try:
+                return parse_term(str(value).replace("months", "").replace("month", "").strip() or None)
+            except ValueError:
+                return None
+    return None
+
+
+def set_quote_term(db: Session, quote: Quote, months: int | None) -> None:
+    from app.models.product_config import QuoteTerms
+
+    if not months:
+        return
+    terms = db.query(QuoteTerms).filter(QuoteTerms.quote_id == quote.id).first()
+    if terms is None:
+        terms = QuoteTerms(quote_id=quote.id)
+        db.add(terms)
+    terms.service_term_months = months
+
+
+def parse_term(raw: Any) -> int | None:
+    """'36', 36, '3 years', '24 months' -> months; blank -> None; anything else is refused."""
+    if raw in (None, ""):
+        return None
+    import re as _re
+
+    text = str(raw).strip().lower()
+    m = _re.match(r"^(\d{1,3})\s*(y|yr|yrs|year|years|m|mo|mos|month|months)?$", text)
+    if not m:
+        raise ValueError(f"Service duration '{raw}' - give it in months (e.g. 36) or years (e.g. 3 years)")
+    months = int(m.group(1)) * (12 if (m.group(2) or "").startswith("y") else 1)
+    if not 1 <= months <= 240:
+        raise ValueError("The service duration must be between 1 and 240 months")
+    return months
+
+
 def account_manager_of(opportunity: Opportunity | None) -> int | None:
     config = opportunity_config(opportunity)
     return config.account_manager_user_id if config else None
@@ -132,31 +188,33 @@ def segments(db: Session, tenant_id: int) -> set[str]:
 # ---------------------------------------------------------------- roles
 
 
-def role_position(db: Session, tenant_id: int, role_key: str) -> Position | None:
+def handoff_name(db: Session, tenant_id: int, role_key: str, process: str = "b2b_sto", overrides: list | None = None,
+                 own_only: bool = False) -> str | None:
+    """The position (by name) that receives a process's hand-overs for this role. The Functional Map decides it - a map
+    version sets it per process, live when the version is activated: the given overrides (a version being looked at
+    or activated) first, then the map in use; a process that doesn't set it takes B2B Sales to Order's. Until a map
+    sets it: the choice made on the old Admin -> Process Roles page (process_roles rows, read only now), else the
+    position named after the role. own_only: only what the map says for this very process."""
+    from app.orchestration import function_map
+
+    keys = [process] if own_only else list(dict.fromkeys((process, "b2b_sto")))
+    for key in keys:
+        if overrides is not None and (name := function_map.handoff_of(overrides, key, role_key)):
+            return name
+        if name := function_map.process_handoff(db, tenant_id, key, role_key):
+            return name
+    if own_only:
+        return None
     row = db.query(ProcessRole).filter(ProcessRole.tenant_id == tenant_id, ProcessRole.role_key == role_key).first()
     if row is not None:
-        return db.get(Position, row.position_id) if row.position_id else None
-    return approval_service.position_by_name(db, tenant_id, PROCESS_ROLES[role_key], create=False)
+        position = db.get(Position, row.position_id) if row.position_id else None
+        return position.name if position is not None else None
+    return PROCESS_ROLES.get(role_key)
 
 
-def role_map(db: Session, tenant_id: int) -> list[dict]:
-    out = []
-    for key, label in PROCESS_ROLES.items():
-        position = role_position(db, tenant_id, key)
-        out.append({"role_key": key, "label": label, "position_id": position.id if position else None,
-                    "position_name": position.name if position else None})
-    return out
-
-
-def set_role(db: Session, tenant_id: int, role_key: str, position_id: int | None) -> None:
-    if role_key not in PROCESS_ROLES:
-        raise ValueError(f"Unknown process role '{role_key}'")
-    row = db.query(ProcessRole).filter(ProcessRole.tenant_id == tenant_id, ProcessRole.role_key == role_key).first()
-    if row is None:
-        row = ProcessRole(tenant_id=tenant_id, role_key=role_key)
-        db.add(row)
-    row.position_id = position_id
-    db.flush()
+def role_position(db: Session, tenant_id: int, role_key: str, process: str = "b2b_sto") -> Position | None:
+    name = handoff_name(db, tenant_id, role_key, process)
+    return approval_service.position_by_name(db, tenant_id, name, create=False) if name else None
 
 
 def is_presales_only(db: Session, tenant_id: int, user_id: int | None) -> bool:
@@ -183,13 +241,14 @@ def _tenant_rule_first(db: Session, tenant_id: int, entity_type: str, entity_id:
     return lifecycle_service.apply_assignment_rules(db, tenant_id, entity_type, entity_id, None)
 
 
-def hand_to_role(db: Session, tenant_id: int, entity_type: str, entity_id: int, role_key: str, reason: str, source: str) -> dict | None:
-    """Give a record to the position that plays this role - nothing happens
+def hand_to_role(db: Session, tenant_id: int, entity_type: str, entity_id: int, role_key: str, reason: str, source: str,
+                 process: str = "b2b_sto") -> dict | None:
+    """Give a record to the position the process's map hands this role to - nothing happens
     when the tenant has no such position (the step itself still happens)."""
     ruled = _tenant_rule_first(db, tenant_id, entity_type, entity_id)
     if ruled is not None:
         return ruled
-    position = role_position(db, tenant_id, role_key)
+    position = role_position(db, tenant_id, role_key, process)
     if position is None:
         return None
     return lifecycle_service.assign(db, tenant_id, entity_type, entity_id, None, position.id, reason, source)
@@ -215,6 +274,11 @@ def price_list_of(db: Session, tenant_id: int, party: Party | None) -> PriceList
     defaults = db.query(PriceList).filter(PriceList.tenant_id == tenant_id, PriceList.is_default.is_(True),
                                           PriceList.is_active.is_(True)).all()
     return next((p for p in defaults if p.in_effect()), None)
+
+
+def price_list_names(db: Session, tenant_id: int) -> dict[int, str]:
+    """Every price list of the tenant (capability "pricing.price_list_names"), by name."""
+    return {pl.id: pl.name for pl in db.query(PriceList).filter(PriceList.tenant_id == tenant_id).order_by(PriceList.name)}
 
 
 def find_price_list(db: Session, tenant_id: int, ref) -> PriceList | None:
@@ -265,10 +329,8 @@ def tier_source(price_list: PriceList, item: PriceListItem) -> str:
 def seed_defaults(db: Session, tenant_id: int) -> None:
     """Process-role positions, pricelists and pricing attributes - each only
     where the tenant has none yet."""
-    for role_key, name in PROCESS_ROLES.items():
-        if db.query(ProcessRole).filter(ProcessRole.tenant_id == tenant_id, ProcessRole.role_key == role_key).first() is None:
-            position = approval_service.position_by_name(db, tenant_id, name)
-            db.add(ProcessRole(tenant_id=tenant_id, role_key=role_key, position_id=position.id))
+    for name in PROCESS_ROLES.values():  # the positions the Functional Map hands records to by default
+        approval_service.position_by_name(db, tenant_id, name)
     from app.models.attributes import ProductAttributeDefinition
 
     if db.query(ProductAttributeDefinition).filter(ProductAttributeDefinition.tenant_id == tenant_id).count() == 0:

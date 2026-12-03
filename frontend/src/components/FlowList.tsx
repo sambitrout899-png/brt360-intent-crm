@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ENTITY_LABELS } from "../api/types";
 import type { EntityType, Flow } from "../api/types";
+import type { FlowRunStat } from "../api/client";
 
 type Status = "all" | "active" | "off" | "errors";
 type Kind = "all" | Flow["trigger_type"];
@@ -56,9 +57,12 @@ export default function FlowList({
   onDelete,
   onNew,
   changingId,
+  runStats = {},
 }: {
   flows: Flow[];
   intentLabels: Record<string, string>;
+  /** each flow's runs over the last 30 days (flow run log) */
+  runStats?: Record<string, FlowRunStat>;
   onOpen: (flow: Flow) => void;
   onToggle: (flow: Flow) => void;
   onDelete: (id: number) => void;
@@ -340,6 +344,18 @@ export default function FlowList({
                           {where && <span className="text-sky-400"> · found in {where}</span>}
                         </span>
                       </button>
+                      {(() => {
+                        const r = runStats[String(f.id)];
+                        if (!r || !r.runs) return <span className="hidden text-[11px] text-slate-600 md:inline">no runs in 30 days</span>;
+                        return (
+                          <span className="hidden text-[11px] md:inline" title={r.last ? `Last run: ${r.last.summary}` : undefined}>
+                            <span className="text-slate-400">{r.runs} run{r.runs > 1 ? "s" : ""}</span>
+                            {r.failed > 0 && <span className="text-red-300"> · {r.failed} failed</span>}
+                            {r.waiting > 0 && <span className="text-sky-300"> · {r.waiting} waiting</span>}
+                            {r.last_at && <span className="text-slate-500"> · last {ago(r.last_at)}</span>}
+                          </span>
+                        );
+                      })()}
                       <span className="hidden text-[11px] text-slate-500 md:inline" title={f.updated_at}>
                         v{f.version} · {ago(f.updated_at)}
                       </span>

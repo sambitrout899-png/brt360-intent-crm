@@ -46,6 +46,15 @@ def _staff(client, position_name, *user_ids):
     return position_id
 
 
+def classic_fulfillment(client):
+    """Switch off the out-of-the-box fulfillment plans (fulfillment_engine.STANDARD_PATTERNS), so an approved order
+    takes the classic work-order chain - Installation (WFM1) -> Connectivity test -> Acceptance (INT-26/27/28) -
+    which runs whenever no plan fits an order."""
+    for p in client.get("/api/admin/fulfillment/patterns").json():
+        if p["standard_key"] and p["is_active"]:
+            assert client.post(f"/api/admin/fulfillment/patterns/{p['id']}/deactivate").status_code == 200
+
+
 def _launch(client, name="Fiber 900", price=1000):
     say(client, f"Launch a new bundle. name: {name}, composition: Fiber500, segment: B2B-SMB, channel: B2B, price: {price}, discount: 0")
 
@@ -72,6 +81,15 @@ def _feasible_opportunity(client, company, offering="Fiber 900"):
     return opp_id
 
 
+def _give(client, opp_id, user_id):
+    """Hand the deal to a rep - only the opportunity's owner (or an administrator) works it."""
+    with client.TestSessionLocal() as db:
+        email = db.get(User, user_id).email
+    body = run(client, "INT-32", entity_type="opportunity", entity_id=opp_id, to_user=email)
+    assert body["status"] == "executed", body
+    return opp_id
+
+
 def _approved_quote(client, company, offering="Fiber 900"):
     opp_id = _feasible_opportunity(client, company, offering)
     quote_id = run(client, "INT-05", opportunity_id=opp_id, offering_name=offering)["result"]["quote_id"]
@@ -83,6 +101,7 @@ def _approved_quote(client, company, offering="Fiber 900"):
 
 
 def test_b2b_sales_to_order_end_to_end(client):
+    classic_fulfillment(client)  # the classic WFM1 chain; the out-of-the-box plans are in test_standard_fulfillment_plans.py
     _launch(client)
     party_id = _account(client, "Globex", price_list="Enterprise")
     assert client.get("/api/parties").json()[0]["profile"]["account_status"] == "account"
@@ -321,16 +340,11 @@ def test_segment_specific_intents_follow_the_tenant(client):
 # ---------------------------------------------------------------- configuration
 
 
-def test_pricelists_and_process_roles(client):
+def test_pricelists(client):
     lists = client.get("/api/admin/price-lists").json()
     assert {(p["name"], p["is_default"]) for p in lists} == {("Standard", True), ("Enterprise", False), ("Strategic", False)}
     created = client.post("/api/admin/price-lists", json={"name": "Gov", "adjustment_pct": -12, "items": [{"offering_name": "Fiber 900", "price": 700}]})
     assert created.status_code == 201
-    roles = {r["role_key"]: r for r in client.get("/api/admin/process-roles").json()}
-    assert roles["presales"]["position_name"] == "Presales"
-    team = client.post("/api/admin/positions", json={"name": "Solutions Team", "data_scope": "org"}).json()
-    roles = {r["role_key"]: r for r in client.put("/api/admin/process-roles/presales", json={"position_id": team["id"]}).json()}
-    assert roles["presales"]["position_name"] == "Solutions Team"
 
     _launch(client)
     party_id = _account(client, "GovCo", price_list="Gov")

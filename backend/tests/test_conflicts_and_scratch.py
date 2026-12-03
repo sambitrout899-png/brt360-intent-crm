@@ -27,14 +27,14 @@ def _prospect(client, name):
 
 
 def test_clashing_automations_are_found_and_the_admin_rule_is_kept(client):
-    first, second = _flow(client, "Phone A", "111"), _flow(client, "Phone B", "222")
+    first, second = _flow(client, "Phone A", "+91 98450 11111"), _flow(client, "Phone B", "+91 98450 22222")
     found = client.get("/api/admin/conflicts").json()
     clash = next(c for c in found["conflicts"] if c["key"] == "intent:INT-15:after")
     assert clash["severity"] == "high" and "field" in clash["kinds"] and not clash["resolved"] and found["open"] >= 1
     assert [m["id"] for m in clash["members"]] == [first, second]
 
     # unsettled: both run in id order - the last one wins
-    assert _prospect(client, "Order Co")[1] == "222"
+    assert _prospect(client, "Order Co")[1] == "+91 98450 22222"
     # the rehearsal reports the conflict it touches
     seen = client.post("/api/intents/rehearse", json={"text": "x", "structured": {"intent_type": "INT-15", "entities": {"name": "Ghost Co"}}}).json()
     assert any(c["key"] == "intent:INT-15:after" for c in seen["conflicts"])
@@ -43,25 +43,25 @@ def test_clashing_automations_are_found_and_the_admin_rule_is_kept(client):
     out = client.post("/api/admin/conflicts/resolve", json={"key": "intent:INT-15:after", "order": [second, first], "mode": "all"})
     assert out.status_code == 200, out.text
     assert next(c for c in out.json()["conflicts"] if c["key"] == "intent:INT-15:after")["resolved"]
-    assert _prospect(client, "Ordered Co")[1] == "111"
+    assert _prospect(client, "Ordered Co")[1] == "+91 98450 11111"
 
     # only the first that applies: B runs, A stands aside
     client.post("/api/admin/conflicts/resolve", json={"key": "intent:INT-15:after", "order": [second, first], "mode": "first"})
     _, phone, done = _prospect(client, "First Co")
-    assert phone == "222"
+    assert phone == "+91 98450 22222"
     skipped = [f for f in done["result"]["flows_run"] if f.get("skipped")]
     assert [f["flow_name"] for f in skipped] == ["Phone A"] and "Phone B" in skipped[0]["skipped"]
 
     # ... B only for VIPs: for anyone else A runs
     client.post("/api/admin/conflicts/resolve", json={"key": "intent:INT-15:after", "order": [second, first], "mode": "first",
                                                       "conditions": {str(second): {"field": "name", "operator": "contains", "value": "VIP"}}})
-    assert _prospect(client, "Plain Co")[1] == "111"
-    assert _prospect(client, "VIP Co")[1] == "222"
+    assert _prospect(client, "Plain Co")[1] == "+91 98450 11111"
+    assert _prospect(client, "VIP Co")[1] == "+91 98450 22222"
 
     # bad rules are refused; clearing goes back to id order
     assert client.post("/api/admin/conflicts/resolve", json={"key": "intent:INT-15:after", "order": [first]}).status_code == 400
     assert client.delete("/api/admin/conflicts/rules/intent:INT-15:after").status_code == 200
-    assert _prospect(client, "Cleared Co")[1] == "222"
+    assert _prospect(client, "Cleared Co")[1] == "+91 98450 22222"
 
 
 def test_one_flow_per_trigger_is_no_conflict_and_non_admins_cant_settle(client):

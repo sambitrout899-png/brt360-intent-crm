@@ -76,6 +76,12 @@ sed -i 's/^Environment="OLLAMA_HOST=.*/Environment="OLLAMA_HOST=0.0.0.0:11434"/'
 systemctl daemon-reload && systemctl restart ollama
 ```
 
+**On a dedicated GPU server instead:** `deploy/llm/serve_on_gpu.ps1` (run from your PC) installs the model on
+the GPU server and keeps an SSH tunnel open from it to this server. The model then appears at
+`<docker0 address>:11435`, and `LOCAL_LLM_BASE_URL` in this directory's `.env` points an environment at it
+(`-Action use` / `-Action local`). This works even when the GPU server sits on a private network. The tunnel
+key can only open that one port.
+
 ---
 
 ## B. Rehearsal (no user impact)

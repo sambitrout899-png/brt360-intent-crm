@@ -66,10 +66,18 @@ def products(db: Session, tenant_id: int) -> list[dict[str, Any]]:
         counts.setdefault(name.lower(), [0, 0, 0])[1] += 1
     for (name,) in db.query(ProductRule.offering_name).filter(ProductRule.tenant_id == tenant_id, ProductRule.is_active.is_(True)):
         counts.setdefault(name.lower(), [0, 0, 0])[2] += 1
+    # the "if X then Y" attribute rules count too - the configurator applies them (a hidden one crossed options out)
+    from app.models.product_config import OfferingAttributeRule
+
+    attribute_rules: dict[str, int] = {}
+    for (name,) in db.query(OfferingAttributeRule.offering_name).filter(OfferingAttributeRule.tenant_id == tenant_id,
+                                                                        OfferingAttributeRule.is_active.is_(True)):
+        attribute_rules[(name or "").lower()] = attribute_rules.get((name or "").lower(), 0) + 1
     return [
         {"name": o.name, "segment": o.segment, "status": o.status.value, "price": o.price, "version": o.version, "brt_id": o.brt_id,
          "attributes": counts.get(o.name.lower(), [0, 0, 0])[0], "children": counts.get(o.name.lower(), [0, 0, 0])[1],
-         "rules": counts.get(o.name.lower(), [0, 0, 0])[2]}
+         "rules": counts.get(o.name.lower(), [0, 0, 0])[2] + attribute_rules.get(o.name.lower(), 0),
+         "attribute_rules": attribute_rules.get(o.name.lower(), 0)}
         for o in sorted(latest.values(), key=lambda o: o.name.lower())
     ]
 
@@ -259,7 +267,12 @@ def domain(name: str, description: str, unit: str | None) -> dict[str, Any]:
     return {"description": text}
 
 
-_IMPACTS = re.compile(r"^\s*(?P<value>[^:=]+?)\s*[:=]\s*(?P<sign>[+-])?\s*(?P<num>\d[\d,]*(?:\.\d+)?)\s*(?P<pct>%)?\s*(?P<each>each|per\s+\w+)?\s*$", re.I)
+# "Fiber: +500", "DSL: -10%", "*: 2 each" / "*: 2 per user", "Router: +999 one-time" - "+499 per month" / "monthly" is a
+# monthly price, never a price per unit
+_TIME = r"(?:month|mo|year|yr|annum|week|day|quarter)s?\b"
+_IMPACTS = re.compile(r"^\s*(?P<value>[^:=]+?)\s*[:=]\s*(?P<sign>[+-])?\s*(?:₹|rs\.?|inr)?\s*(?P<num>\d[\d,]*(?:\.\d+)?)\s*(?P<pct>%)?\s*"
+                      rf"(?P<each>each|per\s+(?!{_TIME})\w+)?\s*"
+                      rf"(?:(?P<once>one[- ]?time|once|setup|nrc|one[- ]?off)|monthly|mrc|(?:a|per|/)\s*{_TIME})?\s*$", re.I)
 
 
 def parse_impacts(raw: str) -> list[dict[str, Any]]:
@@ -270,17 +283,18 @@ def parse_impacts(raw: str) -> list[dict[str, Any]]:
             continue
         m = _IMPACTS.match(part)
         if not m:
-            raise ValueError(f"price impact '{part.strip()}' - write it like 'Fiber: +500', 'DSL: -10%' or '*: 2 each'")
+            raise ValueError(f"price impact '{part.strip()}' - write it like 'Fiber: +500', 'DSL: -10%', '*: 2 each' or 'Router: +999 one-time'")
         amount = float(m.group("num").replace(",", "")) * (-1 if m.group("sign") == "-" else 1)
         kind = "per_unit" if m.group("each") else "percent" if m.group("pct") else "flat"
-        out.append({"value": m.group("value").strip(), "type": kind, "amount": amount})
+        out.append({"value": m.group("value").strip(), "type": kind, "amount": amount, "charge": "one_time" if m.group("once") else "recurring"})
     return out
 
 
 def impacts_text(impacts: list[dict[str, Any]]) -> str:
     def one(i: dict[str, Any]) -> str:
         amount = f"{i['amount']:+g}" if i["type"] != "per_unit" else f"{i['amount']:g} each"
-        return f"{i['value']}: {amount}{'%' if i['type'] == 'percent' else ''}"
+        once = " one-time" if i.get("charge") == "one_time" else ""
+        return f"{i['value']}: {amount}{'%' if i['type'] == 'percent' else ''}{once}"
     return "; ".join(one(i) for i in impacts)
 
 
@@ -960,7 +974,7 @@ def _test(c: dict[str, Any], facts: dict[str, Any]) -> bool:
         inside = _key(actual) in {_key(o) for o in (expected if isinstance(expected, list) else str(expected).split(","))}
         return inside == (op == "in")
     if op in ("gt", "gte", "lt", "lte"):
-        a, b = config._num(actual), config._num(expected)
+        a, b = config.magnitude(actual), config.magnitude(expected)  # with units: '1 Gbps' > '100 Mbps'
         return a is not None and b is not None and {"gt": a > b, "gte": a >= b, "lt": a < b, "lte": a <= b}[op]
     if op == "contains":
         return _key(expected) in _key(actual)

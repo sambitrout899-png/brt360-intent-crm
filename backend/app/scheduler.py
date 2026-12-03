@@ -89,6 +89,14 @@ def _bulk_orders() -> None:
     bulk_orders.run_due(SessionLocal)
 
 
+def _service_ops() -> None:
+    # Service Management: maintenance windows starting / overrunning, advance notices and reminders due, incidents quiet
+    # long enough to resolve, and the customer messages whose time has come (quiet hours end, retries, fallbacks)
+    from app.crm_core import svcops_service
+
+    svcops_service.run_due(SessionLocal)
+
+
 def _integration() -> None:
     # Integration Hub: reply deadlines, scheduled pulls, log retention. Sending has its own loop, every few seconds.
     from app.hub import worker
@@ -114,6 +122,7 @@ JOBS = (
     ("Training scheduler", _training),
     ("Flow waits", _flow_runs),
     ("Notifications", _notifications),
+    ("Service management", _service_ops),
     ("Audit chain", _audit_chain),
 )
 

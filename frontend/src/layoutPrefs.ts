@@ -15,6 +15,8 @@ export type LayoutPrefs = {
   splitRatio: number;
   /** the section dock's width in px */
   dockWidth: number;
+  /** the side menu's width in px (dragged from its right edge) */
+  navWidth: number;
   /** menu groups the user folded away */
   foldedGroups: string[];
 };
@@ -26,7 +28,7 @@ export const DENSITIES: { value: Density; label: string; hint: string }[] = [
 ];
 
 const KEY = "brt360.layout";
-const DEFAULTS: LayoutPrefs = { density: "comfortable", width: "contained", split: null, splitRatio: 0.5, dockWidth: 420, foldedGroups: [] };
+const DEFAULTS: LayoutPrefs = { density: "comfortable", width: "contained", split: null, splitRatio: 0.5, dockWidth: 420, navWidth: 256, foldedGroups: [] };
 
 function load(): LayoutPrefs {
   try {
@@ -45,6 +47,7 @@ function apply() {
   html.dataset.density = prefs.density;
   html.dataset.width = prefs.width;
   html.style.setProperty("--dock-w", `${Math.round(prefs.dockWidth)}px`);
+  html.style.setProperty("--nav-w", `${Math.round(prefs.navWidth)}px`);
 }
 
 export function layoutPrefs(): LayoutPrefs {
@@ -55,6 +58,7 @@ export function setLayout(patch: Partial<LayoutPrefs>) {
   prefs = { ...prefs, ...patch };
   prefs.splitRatio = Math.min(0.8, Math.max(0.2, prefs.splitRatio));
   prefs.dockWidth = Math.min(Math.max(280, prefs.dockWidth), Math.round(window.innerWidth * 0.6));
+  prefs.navWidth = Math.min(Math.max(200, prefs.navWidth), 440);
   try {
     localStorage.setItem(KEY, JSON.stringify(prefs));
   } catch {

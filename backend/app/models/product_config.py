@@ -9,8 +9,9 @@ product shares it - INT-02 creates new versions under the same name):
   unit, allowed values - is a ProductAttributeDefinition, shared across
   products.
 - AttributePriceImpact: what choosing a value does to the price - a flat
-  monthly add-on, a percentage of the base price, or an amount per unit of
-  a numeric value.
+  amount, a percentage of what the attribute belongs to (the product's base
+  price, or its child product's price), or an amount per unit of a number the
+  seller enters - each monthly or one-time. See product_config_service.price.
 - OfferingAttributeRule: how attributes constrain each other ("if Bandwidth
   is 10 Gbps, SLA is required" / "... requires SLA 99.99%" / "... excludes
   Contract term 12 months").
@@ -34,6 +35,7 @@ from app.timeutils import utcnow
 
 ATTRIBUTE_KINDS = ("pricing", "technical")
 IMPACT_TYPES = ("flat", "percent", "per_unit")
+CHARGES = ("recurring", "one_time")
 RULE_EFFECTS = ("required", "requires", "excludes")
 RULE_OPERATORS = ("eq", "ne", "gt", "gte", "lt", "lte", "any")
 CAPTURE_STAGES = ("sales", "installation")
@@ -94,6 +96,8 @@ class AttributePriceImpact(Base):
     value: Mapped[str] = mapped_column(String(200))
     impact_type: Mapped[str] = mapped_column(String(20), default="flat")
     amount: Mapped[float] = mapped_column(Float, default=0.0)
+    # monthly ("recurring") or charged once ("one_time") - as a child product's charge
+    charge: Mapped[str] = mapped_column(String(20), default="recurring", server_default="recurring")
 
     offering_attribute: Mapped[OfferingAttribute] = relationship(back_populates="price_impacts")
 
@@ -127,6 +131,8 @@ class QuoteTerms(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     quote_id: Mapped[int] = mapped_column(ForeignKey("quotes.id"), unique=True)
     price_list_id: Mapped[int | None] = mapped_column(ForeignKey("price_lists.id"), nullable=True)
+    # The service duration the customer asked for (months) - on the proposal and agreement, the order's contract term
+    service_term_months: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class QuoteItemConfig(Base):

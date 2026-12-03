@@ -71,25 +71,33 @@ def test_an_order_runs_com_som_tom_and_back(client):
     status, com = tasks_of(client, "COM", order_id)
     assert com == {"c1": "completed", "c2": "completed", "c3": "completed", "c4": "waiting", "c5": "pending", "c6": "pending", "c7": "pending"}
     status, som = tasks_of(client, "SOM", order_id)
-    assert som == {"s1": "completed", "s2": "completed", "s3": "completed", "s4": "completed", "s5": "waiting"}
+    # network activation waits for the installation
+    assert som == {"s1": "completed", "s2": "completed", "s3": "completed", "s4": "pending", "s5": "waiting"}
     status, tom = tasks_of(client, "TOM", order_id)
     assert (status, tom) == ("waiting", {"t1": "waiting", "t2": "pending", "t3": "pending"})
+
+    def resources():
+        db = client.TestSessionLocal()
+        try:
+            return {r.resource_type: r.status.value for so in db.query(ServiceOrder).filter(ServiceOrder.order_id == order_id) for r in so.resources}
+        finally:
+            db.close()
 
     db = client.TestSessionLocal()
     try:
         order = db.get(Order, order_id)
         assert order.status.value == "activating"
-        resources = {r.resource_type: r for so in db.query(ServiceOrder).filter(ServiceOrder.order_id == order_id) for r in so.resources}
-        assert {"service_id", "circuit_id", "ip_block", "vlan", "port", "ont"} <= set(resources)
-        assert all(r.status.value == "active" for r in resources.values())  # activated by SOM
+        assert {"service_id", "circuit_id", "ip_block", "vlan", "port", "ont"} <= set(resources())
+        assert "active" not in resources().values()  # reserved - nothing is live before the engineer has installed it
         profile = db.query(CmBillingProfile).filter(CmBillingProfile.party_id == order.party_id).one()
         assert profile.billing_account_id is not None and profile.is_primary
     finally:
         db.close()
 
-    # the field closes installation -> connectivity test -> acceptance, in that order
+    # the field closes installation -> (SOM activates the network) -> connectivity test -> acceptance, in that order
     subject, sheet = close_next_field_job(client, order_id)
     assert subject.startswith("Installation") and "physical port" in sheet and "logical vlan" in sheet  # the job carries the reserved resources
+    assert tasks_of(client, "SOM", order_id)[1]["s4"] == "completed" and set(resources().values()) == {"active"}, resources()  # activated once installed
     assert tasks_of(client, "TOM", order_id)[1] == {"t1": "completed", "t2": "waiting", "t3": "pending"}
     assert close_next_field_job(client, order_id)[0].startswith("Connectivity test")
     assert close_next_field_job(client, order_id)[0].startswith("Customer acceptance signing")

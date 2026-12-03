@@ -33,7 +33,8 @@ def test_product_picture_follows_every_change(client):
     # the launch's segment becomes an enforced eligibility rule
     rule = client.post("/api/admin/product-model/Plain Fiber/rules/from-launch").json()
     assert rule["rule_type"] == "eligibility" and rule["definition"]["when"][0] == {"field": "segment", "op": "in", "value": ["B2B"]}
-    consumer = _run(client, "INT-15", name="Home Person", segment="B2C")["result"]["party_id"]
+    consumer = _run(client, "INT-15", name="Home Person", segment="B2C", phone="98450 12345",
+                    details={"id_type": "Aadhaar", "id_number": "2345 6789 0123"})["result"]["party_id"]
     assert "Plain Fiber" in client.get("/api/catalog/eligibility", params={"party_id": consumer, "names": "Plain Fiber"}).json()["not_eligible"]
 
 

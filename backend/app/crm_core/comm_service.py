@@ -110,6 +110,9 @@ DEFAULTS: dict[str, Any] = {
     # mobile subscribers (comm_mobile.py): the operating policy for prepaid / postpaid lines, vouchers and partners
     "mobile": {
         "number_range": "9100000000-9199999999",  # numbers when Inventory keeps no phone-number pool
+        # vanity (fancy / golden) numbers: a one-time charge per tier when one is picked (comm_mobile.number_class);
+        # a standard number is free. Placeholder prices - set the operator's own
+        "vanity_prices": {"platinum": 25000.0, "gold": 5000.0, "silver": 1000.0},
         "imsi_prefix": "40499",  # MCC + MNC
         "smdp_address": "smdp.example.net",  # eSIM activation codes point at it
         "quarantine_days": 90,  # a number given up comes back after this
@@ -148,6 +151,10 @@ DEFAULTS: dict[str, Any] = {
         "5. Renewal. {renewal}",
         "Signed for {customer}: ____________________    Signed for {provider}: ____________________",
     ],
+    # who the field engineers are (crm_core/fs_roster.py): users holding one of these positions and/or app roles -
+    # matched by name, case-insensitively ("Installer Engineer - North" counts for "Installer Engineer").
+    # match: "either" (a position OR a role) / "both" (a position AND a role)
+    "field_engineers": {"positions": ["Installer Engineer"], "roles": ["Network Team"], "match": "either"},
 }
 
 
@@ -313,16 +320,34 @@ def set_hierarchy(db: Session, tenant_id: int, e: dict[str, Any]) -> dict[str, A
         name = str(e.get("account_name") or "").strip()
         if not name:
             raise ValueError("Which account - pick one, or give the new account's name")
+        from app.crm_core import contact_format
+
+        contact_format.clean({"name": name, "phone": e.get("phone"), "email": e.get("email")})
         party = Party(tenant_id=tenant_id, name=name, party_type="organization", email=e.get("email") or None, phone=e.get("phone") or None)
         db.add(party)
         db.flush()
         created = True
     detail = account_detail(db, tenant_id, party)
     parent = party_of(db, tenant_id, e, "parent_id", "parent", required=False)
+    # the account's place after this change - checked against the hierarchy's rules (crm_core/account_hierarchy.py)
+    cls = detail.account_class or "customer"
+    if e.get("account_class"):
+        cls = str(e["account_class"]).strip().lower().replace(" ", "_").replace("-", "_")
+        cls = {"bill": "billing", "billing_account": "billing", "service_account": "service", "aggregator": "billing_aggregator"}.get(cls, cls)
+        if cls not in ACCOUNT_CLASSES:
+            raise ValueError(f"Account class: {', '.join(ACCOUNT_CLASSES)}")
+    elif created:
+        cls = "service"
     if parent is not None:
         if parent.id == party.id or party.id in _ancestors(db, parent.id):
             raise ValueError(f"{parent.name} is inside {party.name}'s own hierarchy - that would make a loop")
         account_detail(db, tenant_id, parent)
+    from app.crm_core import account_hierarchy
+
+    new_parent = parent if parent is not None else (None if _bool(e.get("detach")) else
+                                                     (db.get(Party, detail.parent_party_id) if detail.parent_party_id else None))
+    account_hierarchy.check_place(db, tenant_id, party, cls, new_parent)
+    if parent is not None:
         detail.parent_party_id = parent.id
         if created:
             pp = db.query(PartyProfile).filter(PartyProfile.party_id == parent.id).first()
@@ -331,14 +356,7 @@ def set_hierarchy(db: Session, tenant_id: int, e: dict[str, Any]) -> dict[str, A
                                     industry=pp.industry))
     elif _bool(e.get("detach")):
         detail.parent_party_id = None
-    if e.get("account_class"):
-        cls = str(e["account_class"]).strip().lower().replace(" ", "_").replace("-", "_")
-        cls = {"bill": "billing", "billing_account": "billing", "service_account": "service", "aggregator": "billing_aggregator"}.get(cls, cls)
-        if cls not in ACCOUNT_CLASSES:
-            raise ValueError(f"Account class: {', '.join(ACCOUNT_CLASSES)}")
-        detail.account_class = cls
-    elif created:
-        detail.account_class = "service"
+    detail.account_class = cls
     for f in ("account_type", "site", "synonyms", "region"):
         if e.get(f) not in (None, ""):
             setattr(detail, f, str(e[f]).strip()[:300])
@@ -362,28 +380,47 @@ def account_out(db: Session, tenant_id: int, party: Party) -> dict[str, Any]:
 
 
 def tree(db: Session, tenant_id: int, party_id: int, depth: int = 0) -> dict[str, Any]:
-    party = db.get(Party, party_id)
-    d = db.query(CmAccountDetail).filter(CmAccountDetail.party_id == party_id).first()
-    from app.crm_core import comm_billing as cb
+    """The hierarchy under this account (crm_core/account_hierarchy.view): each account with its class, balance,
+    billing profiles and installed services - `services` counts what is installed on the account itself."""
+    from app.crm_core import account_hierarchy
 
-    node = {"party_id": party_id, "name": party.name if party else f"#{party_id}", "account_class": d.account_class if d else "customer",
-            "site": d.site if d else "", "good_standing": d.good_standing if d else True,
-            "balance": cb.balance(db, tenant_id, party_id), "services": len(live_orders(db, tenant_id, party_id)), "children": []}
-    if depth < 8:
-        node["children"] = [tree(db, tenant_id, c.party_id, depth + 1) for c in children_of(db, tenant_id, party_id)]
-    node["rollup_balance"] = _r(node["balance"] + sum(c["rollup_balance"] for c in node["children"]))
-    node["rollup_services"] = node["services"] + sum(c["rollup_services"] for c in node["children"])
-    return node
+    def shape(node: dict[str, Any]) -> dict[str, Any]:
+        children = [shape(c) for c in node["children"]]
+        return {**node, "balance": (node["billing_account"] or {}).get("balance", 0.0), "service_list": node["services"],
+                "services": len(node["services"]), "children": children}
+
+    full = account_hierarchy.view(db, tenant_id, party_id)["tree"]
+
+    def find(node: dict[str, Any]) -> dict[str, Any] | None:
+        if node["party_id"] == party_id:
+            return node
+        return next((hit for c in node["children"] if (hit := find(c)) is not None), None)
+
+    return shape(find(full) or full)
 
 
 def live_orders(db: Session, tenant_id: int, party_id: int) -> list[Any]:
-    """Read-only billable service projections, including fulfilled installed assets."""
+    """Read-only billable service projections, including fulfilled installed assets - what is billed TO this
+    account: the services whose service account names its billing account as the payer (account hierarchy:
+    a billing account pays for services installed on service accounts elsewhere in the tree). For a flat
+    customer that is simply its own services."""
     from types import SimpleNamespace
     from app.crm_core import abo_service
-    from app.models.fulfillment import AssetStatus
-    rows = db.query(Order).filter(Order.tenant_id == tenant_id, Order.party_id == party_id, Order.status.in_(LIVE)).all()
+    from app.models.accounts import ServiceAccount
+    from app.models.fulfillment import Asset, AssetStatus
+    from app.models.orders import BillingAccount
+
+    billing = db.query(BillingAccount).filter(BillingAccount.tenant_id == tenant_id, BillingAccount.party_id == party_id).first()
+    if billing is None:
+        return []
+    paid_for = [sa_id for (sa_id,) in db.query(ServiceAccount.id).filter(ServiceAccount.tenant_id == tenant_id,
+                                                                         ServiceAccount.billing_account_id == billing.id)]
+    if not paid_for:
+        return []
+    rows = db.query(Order).filter(Order.tenant_id == tenant_id, Order.service_account_id.in_(paid_for), Order.status.in_(LIVE)).all()
     represented = {o.id for o in rows}
-    for asset in abo_service.customer_assets(db, tenant_id, party_id):
+    for asset in db.query(Asset).filter(Asset.tenant_id == tenant_id, Asset.service_account_id.in_(paid_for),
+                                        Asset.superseded_by_asset_id.is_(None)):
         if asset.status == AssetStatus.decommissioned:
             continue
         data = json.loads(asset.instance_json or "{}")
@@ -430,6 +467,10 @@ def add_contact(db: Session, tenant_id: int, e: dict[str, Any]) -> dict[str, Any
         first, last = " ".join(parts[:-1]), parts[-1]
     if not last:
         raise ValueError("The contact's name?")
+    from app.crm_core import contact_format
+
+    contact_format.clean({"first_name": first, "last_name": last, "phone": e.get("phone"), "email": e.get("email"),
+                          "mobile": e.get("mobile")})
     email = str(e.get("email") or "").strip().lower()
     contact = None
     if email:
@@ -1302,9 +1343,18 @@ def resolve_ticket(db: Session, tenant_id: int, e: dict[str, Any]) -> dict[str, 
     if action == "reopen":
         if not _closed(ticket):
             raise ValueError(f"Ticket {d.ticket_number} is still open")
+        reason = str(e.get("reopen_reason") or "").strip()
         ticket.status, d.sub_status, d.closed_at = "open", "reopened", None
         d.reopened_count += 1
-        out["status"] = "open"
+        # the reason stays on the ticket for whoever picks it up (and the technician's job card)
+        stamp = utcnow().strftime("%d %b %Y %H:%M")
+        ticket.description = (f"{ticket.description}\n\n[Reopened {stamp}] " + (reason or "Reopened - the problem is back")).strip()[:8000]
+        from app.models.field_service import FsRequestDetail
+
+        request = db.query(FsRequestDetail).filter(FsRequestDetail.ticket_id == ticket.id).first()
+        if request is not None and request.closed_at is not None:
+            request.closed_at = None  # the field service request is open again: a technician can be sent
+        out.update(status="open", reopened_count=d.reopened_count, reason=reason)
         db.flush()
         return out
     if _closed(ticket):

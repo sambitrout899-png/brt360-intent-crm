@@ -3,7 +3,7 @@ record panel), the customer journey never goes backwards, and users are told
 about approvals waiting for them - plus the running bar of key information
 and administrators' broadcasts."""
 
-from test_sales_to_order import _feasible_opportunity, _launch, _staff, _user, run
+from test_sales_to_order import _feasible_opportunity, _give, _launch, _staff, _user, run
 
 from app.models.crm import Opportunity
 
@@ -76,7 +76,7 @@ def test_approval_buttons_only_for_the_approver(client):
     _launch(client)
     rep, vp = _user(client, "rep@buttons.test"), _user(client, "vp@buttons.test")
     _staff(client, "VP Sales", vp)
-    opp = _feasible_opportunity(client, "Approver Co")
+    opp = _give(client, _feasible_opportunity(client, "Approver Co"), rep)
     quote = run(client, "INT-05", rep, opportunity_id=opp, offering_name="Fiber 900", requested_discount_pct=25,
                 discount_justification="x")["result"]["quote_id"]
     run(client, "INT-06", rep, quote_id=quote, decision="approve")
@@ -101,7 +101,7 @@ def test_notices_tell_the_approver_and_the_requester(client):
     _launch(client)
     rep, vp = _user(client, "rep@notice.test"), _user(client, "vp@notice.test")
     _staff(client, "VP Sales", vp)
-    opp = _feasible_opportunity(client, "Notice Co")
+    opp = _give(client, _feasible_opportunity(client, "Notice Co"), rep)
     party = _party_of(client, opp)
     quote = run(client, "INT-05", rep, opportunity_id=opp, offering_name="Fiber 900", requested_discount_pct=25,
                 discount_justification="x")["result"]["quote_id"]

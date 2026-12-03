@@ -20,6 +20,8 @@ import type {
   AgentPlan,
   AgentRun,
   AgentStep,
+  AutopilotRun,
+  AutopilotTask,
   ProcessBlueprint,
   ArchitectAnalysis,
   BrdRead,
@@ -63,7 +65,6 @@ import type {
   ApprovalPolicy,
   PriceList,
   PriceListInput,
-  ProcessRole,
   Assignees,
   AssignmentRule,
   CustomFieldDefinition,
@@ -136,6 +137,7 @@ export function getAccessToken(): string | null {
 }
 
 export function setAccessToken(token: string | null): void {
+  forgetCache(); // another user (or none) - nothing read for the last one is shown
   try {
     if (token) {
       localStorage.setItem(TOKEN_STORAGE_KEY, token);
@@ -209,7 +211,58 @@ export function onWorkspaceChange(fn: (id: number | null) => void): () => void {
   return () => workspaceListeners.delete(fn);
 }
 
+// ---------- the read cache: screens show what they read last at once, then refresh it (stale-while-revalidate) ----------
+//
+// Every GET's answer is remembered (per user context and workspace); useList / peek() show it immediately when a
+// screen opens again while the fresh answer is fetched. Two screens asking for the same thing at the same time share
+// one request. A change (any POST/PUT/PATCH/DELETE that isn't a read) forgets everything, so nothing the user just
+// changed is shown stale; so does signing in or out.
+const CACHE_LIMIT = 60;
+const cache = new Map<string, unknown>();
+const inflight = new Map<string, Promise<unknown>>();
+// POSTs that only read (previews, plans, suggestions) - they don't make the cache stale
+const READ_POSTS = /\/(?:assist|prepare|understand|rehearse|plan|preview|simulate|lookup|annotate|design|actions|check|test|compile|review|[\w-]+-plan)(?:\?|$)/;
+
+function cacheKey(path: string): string {
+  return `${workContext.positionId ?? ""}|${workContext.scope ?? ""}|${workspaceId ?? ""}|${path}`;
+}
+
+/** What the last GET of this path answered (undefined: never read, or a change since). */
+export function peek<T>(path: string): T | undefined {
+  return cache.get(cacheKey(path)) as T | undefined;
+}
+
+export function forgetCache(): void {
+  cache.clear();
+}
+
+function remember(key: string, data: unknown): void {
+  cache.delete(key);
+  cache.set(key, data);
+  if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
+}
+
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (method === "GET" && !init?.signal) {
+    const key = cacheKey(path);
+    const running = inflight.get(key);
+    if (running) return running as Promise<T>;
+    const p = send<T>(path, init)
+      .then((data) => {
+        remember(key, data);
+        return data;
+      })
+      .finally(() => inflight.delete(key));
+    inflight.set(key, p);
+    return p;
+  }
+  const out = await send<T>(path, init);
+  if (method !== "GET" && !READ_POSTS.test(path)) forgetCache();
+  return out;
+}
+
+async function send<T>(path: string, init?: RequestInit): Promise<T> {
   const token = getAccessToken();
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (token) {
@@ -346,6 +399,18 @@ export function createUser(payload: { email: string; password: string; name: str
   return request<User>("/api/admin/users", { method: "POST", body: JSON.stringify(payload) });
 }
 
+export function updateUser(
+  id: number,
+  payload: Partial<{ name: string; email: string; role: string; is_active: boolean; password: string }>,
+): Promise<User> {
+  return request<User>(`/api/admin/users/${id}`, { method: "PATCH", body: JSON.stringify(payload) });
+}
+
+/** Deletes a user - removed, or anonymised when the audit trail needs them (CRM-BUG-015). */
+export function deleteUser(id: number): Promise<{ deleted: boolean; outcome: "deleted" | "anonymised"; name: string; records_unassigned: number }> {
+  return request(`/api/admin/users/${id}`, { method: "DELETE" });
+}
+
 export function deactivateUser(id: number): Promise<User> {
   return request<User>(`/api/admin/users/${id}/deactivate`, { method: "PATCH" });
 }
@@ -421,10 +486,12 @@ export function submitIntent(text: string, context?: IntentContext): Promise<Int
 
 /** An in-page form's intent: exact type + entities, no NLU parsing. `text`
  * is the human-readable statement recorded in the audit log. */
-export function submitStructuredIntent(text: string, intentType: string, entities: Record<string, unknown>): Promise<IntentResponse> {
+export function submitStructuredIntent(text: string, intentType: string, entities: Record<string, unknown>,
+  journeyOverride?: { consent: boolean; reason: string }): Promise<IntentResponse> {
   return request<IntentResponse>("/api/intents", {
     method: "POST",
-    body: JSON.stringify({ text, structured: { intent_type: intentType, entities } }),
+    // journeyOverride: a business administrator's consent to run it outside its end-to-end journey (status "journey_check")
+    body: JSON.stringify({ text, structured: { intent_type: intentType, entities }, journey_override: journeyOverride }),
   });
 }
 
@@ -438,7 +505,7 @@ export function rehearseStructuredIntent(text: string, intentType: string, entit
 
 // ---------- the agent ----------
 
-type AgentStepIn = { intent_type: string | null; entities: Record<string, unknown>; text: string };
+type AgentStepIn = { intent_type: string | null; entities: Record<string, unknown>; text: string; added?: boolean; why?: string };
 
 export function agentPlan(goal: string, context?: IntentContext): Promise<AgentPlan> {
   return request<AgentPlan>("/api/agent/plan", { method: "POST", body: JSON.stringify({ goal, context }) });
@@ -456,6 +523,12 @@ export function agentRun(goal: string, steps: AgentStepIn[], mode: "rehearse" | 
 /** Ask anything - one box for every request, routed to an action, the agent or the process builder. */
 export function assistantUnderstand(text: string, context?: IntentContext, autonomous = false): Promise<AssistantUnderstanding> {
   return request<AssistantUnderstanding>("/api/assistant/understand", { method: "POST", body: JSON.stringify({ text, context, autonomous }) });
+}
+
+/** A question to act on: rehearse on the first few records (nothing kept), or run for every record.
+ * `confirmed`: the user clicked OK on a plan the autonomy policy holds for a click. */
+export function autopilotRun(task: AutopilotTask, mode: "rehearse" | "execute", confirmed = false, journalId?: number): Promise<AutopilotRun> {
+  return request<AutopilotRun>("/api/assistant/task/run", { method: "POST", body: JSON.stringify({ task, mode, confirmed, journal_id: journalId }) });
 }
 
 export function assistantJournal(everyone = false): Promise<AssistantJournalEntry[]> {
@@ -594,9 +667,9 @@ export function processArchitectImplement(analysis: ArchitectAnalysis, versionId
   return request<FunctionMap>("/api/process-builder/architect/implement", { method: "POST", body: JSON.stringify({ analysis, version_id: versionId }) });
 }
 
-export async function downloadArchitectDocument(analysis: ArchitectAnalysis): Promise<void> {
+async function postDownload(path: string, analysis: ArchitectAnalysis, filename: string): Promise<void> {
   const token = getAccessToken();
-  const res = await fetch(`${API_BASE}/api/process-builder/architect/document`, {
+  const res = await fetch(`${API_BASE}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     body: JSON.stringify({ analysis }),
@@ -605,9 +678,20 @@ export async function downloadArchitectDocument(analysis: ArchitectAnalysis): Pr
   const url = URL.createObjectURL(await res.blob());
   const a = document.createElement("a");
   a.href = url;
-  a.download = `solution-design-${(analysis.name || "process").replace(/[^\w-]+/g, "-").toLowerCase()}.docx`;
+  a.download = filename;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const designStem = (analysis: ArchitectAnalysis) => (analysis.name || "process").replace(/[^\w-]+/g, "-").toLowerCase();
+
+export function downloadArchitectDocument(analysis: ArchitectAnalysis): Promise<void> {
+  return postDownload("/api/process-builder/architect/document", analysis, `solution-design-${designStem(analysis)}.docx`);
+}
+
+/** The BRD's traceability matrix: requirements → implementation → test cases. */
+export function downloadArchitectTraceability(analysis: ArchitectAnalysis, format: "pdf" | "xlsx"): Promise<void> {
+  return postDownload(`/api/process-builder/architect/traceability.${format}`, analysis, `traceability-${designStem(analysis)}.${format}`);
 }
 
 export async function downloadBrdTemplate(): Promise<void> {
@@ -712,9 +796,13 @@ export function dashboardSummary(): Promise<DashboardSummary> {
   return request<DashboardSummary>("/api/dashboard/summary");
 }
 
-export function listParties(q?: string): Promise<Party[]> {
-  const qs = q ? `?q=${encodeURIComponent(q)}` : "";
-  return request<Party[]>(`/api/parties${qs}`);
+/** limit: only the first so many (a picker) - the server reads no more than that. */
+export function listParties(q?: string, limit?: number): Promise<Party[]> {
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  if (limit) params.set("limit", String(limit));
+  const qs = params.toString();
+  return request<Party[]>(`/api/parties${qs ? `?${qs}` : ""}`);
 }
 
 export function party360(id: number): Promise<Party360> {
@@ -963,12 +1051,31 @@ export function updateAiSettings(payload: {
   provider?: AiProvider;
   local_model?: string;
   local_live_assist?: boolean;
+  escalate_external?: boolean;
 }): Promise<AiSettings> {
   return request<AiSettings>("/api/admin/ai-settings", { method: "PUT", body: JSON.stringify(payload) });
 }
 
 export function localModelStatus(): Promise<LocalModelStatus> {
   return request<LocalModelStatus>("/api/admin/ai-settings/local-status");
+}
+
+/** How the command bar does on real requests (backend orchestration/agent_scorecard.py). */
+export interface AgentScorecard {
+  total: number;
+  routes: Record<string, number>;
+  understood_pct: number | null;
+  finished: number;
+  stopped: number;
+  finished_pct: number | null;
+  not_understood: { request: string; at: string | null; route: string | null; steps: string[]; outcome: string | null; summary: string | null }[];
+  stopped_requests: { request: string; at: string | null; route: string | null; steps: string[]; outcome: string | null; summary: string | null }[];
+  replay?: { checked: number; same: number; same_pct: number | null; changed: { request: string; then: string[]; now: string[] }[] };
+  cases: { request: string; expected: string[] }[];
+}
+
+export function agentScorecard(replay = false, limit = 300): Promise<AgentScorecard> {
+  return request<AgentScorecard>(`/api/assistant/scorecard?limit=${limit}${replay ? "&replay=true" : ""}`, { signal: AbortSignal.timeout(120000) });
 }
 
 export function testAi(payload: { provider: AiProvider; local_model?: string; text?: string }): Promise<AiTestResult> {
@@ -1076,11 +1183,11 @@ export function listRoles(): Promise<AppRole[]> {
   return request<AppRole[]>("/api/admin/roles");
 }
 
-export function createRole(payload: { name: string; description: string; pages: string[] }): Promise<AppRole> {
+export function createRole(payload: { name: string; description: string; pages: string[]; dashboard?: string }): Promise<AppRole> {
   return request<AppRole>("/api/admin/roles", { method: "POST", body: JSON.stringify(payload) });
 }
 
-export function updateRole(id: number, payload: { name: string; description: string; pages: string[] }): Promise<AppRole> {
+export function updateRole(id: number, payload: { name: string; description: string; pages: string[]; dashboard?: string }): Promise<AppRole> {
   return request<AppRole>(`/api/admin/roles/${id}`, { method: "PUT", body: JSON.stringify(payload) });
 }
 
@@ -1288,6 +1395,13 @@ export function c360PartyView(partyId: number): Promise<C360View> {
 }
 
 /** The customer's network from Network Inventory - services, their paths and resources, what is at risk. */
+/** An asset-based change (Change this asset) and whether it applies to the service now - with why not. */
+export interface AssetOperation { operation: string; label: string; applicable: boolean; reason: string }
+
+export function assetOperations(assetId: number): Promise<AssetOperation[]> {
+  return request<AssetOperation[]>(`/api/comms/assets/${assetId}/operations`);
+}
+
 export function c360PartyNetwork(partyId: number): Promise<CustomerNetwork> {
   return request<CustomerNetwork>(`/api/c360/parties/${partyId}/network`);
 }
@@ -1409,13 +1523,6 @@ export function updatePriceList(id: number, payload: PriceListInput): Promise<Pr
   return request<PriceList>(`/api/admin/price-lists/${id}`, { method: "PUT", body: JSON.stringify(payload) });
 }
 
-export function listProcessRoles(): Promise<ProcessRole[]> {
-  return request<ProcessRole[]>("/api/admin/process-roles");
-}
-
-export function setProcessRole(roleKey: string, position_id: number | null): Promise<ProcessRole[]> {
-  return request<ProcessRole[]>(`/api/admin/process-roles/${roleKey}`, { method: "PUT", body: JSON.stringify({ position_id }) });
-}
 
 // ---- The PDFs of a quote (proposal, PO, agreement) and their templates
 
@@ -1510,13 +1617,13 @@ export function draftDesign(offeringName: string, instruction: string, draft: De
 
 // ---------------------------------------------------------------- Page Designer
 
-export type PageFieldType = "text" | "number" | "boolean" | "date" | "picklist" | "email" | "phone" | "textarea";
+export type PageFieldType = "text" | "number" | "boolean" | "date" | "picklist" | "email" | "phone" | "textarea" | "lookup";
 
 /** A field on a page - or, with `kind`, a button (runs an intent or a Flow
  * Studio flow) or a text block. */
 export interface PlacedField {
   key: string;
-  kind?: "field" | "button" | "text";
+  kind?: "field" | "button" | "text" | "related";
   id?: string;
   intent?: string;
   style?: "primary" | "default" | "danger";
@@ -1527,13 +1634,21 @@ export interface PlacedField {
   label?: string;
   help?: string;
   span?: "full";
+  /** kind "related": a list of related records (relation key from the ER model), its title, columns and rows */
+  relation?: string;
+  title?: string;
+  columns?: string[];
+  limit?: number;
 }
 
-export const isElement = (f: { kind?: string }) => f.kind === "button" || f.kind === "text";
+export const isElement = (f: { kind?: string }) => f.kind === "button" || f.kind === "text" || f.kind === "related";
 
 export interface PageSection {
   title: string;
   columns?: number;
+  /** sections with a tab name are shown on that tab of the record */
+  tab?: string;
+  collapsed?: boolean;
   fields: PlacedField[];
 }
 
@@ -1544,6 +1659,8 @@ export interface PageLayout {
   role_ids?: number[];
   /** A Flow Studio flow (FLOW-<id>) started when the page is opened / after it is saved. */
   events?: { on_open?: string; after_save?: string };
+  /** The record's built-in action buttons (intent codes) this page hides. */
+  hidden_actions?: string[];
 }
 
 export interface DesignedPage {
@@ -1574,6 +1691,47 @@ export interface CatalogField {
   system: boolean;
   id: number | null;
   is_active: boolean;
+  /** Kept by the record's processes - read-only on any page. */
+  locked?: boolean;
+  /** One of the record's other columns - in the palette, on a page only once placed. */
+  extra?: boolean;
+  /** Business rules checked on save. */
+  max_length?: number | null;
+  char_type?: "letters" | "digits" | "alphanumeric" | null;
+  min_value?: number | null;
+  max_value?: number | null;
+  /** A joined field: shown from the parent / grandparent record, never typed in. */
+  joined?: { via: string[]; field: string | null; targets: string[]; path_label: string; source_label: string };
+}
+
+/** One related record a page's record can show fields from - its parent (level 1) or grandparent (level 2). */
+export interface JoinPath {
+  via: string[];
+  targets: string[];
+  target: string;
+  target_label: string;
+  path_label: string;
+  level: number;
+  level_word: string;
+  /** per step: "column" / "parent" (always there) or "lookup" (a link field users fill in) */
+  kinds?: string[];
+  /** the link fields on the way that users fill in - the value is empty until they do */
+  filled_by_users?: string[];
+  note?: string;
+  fields: { key: string; label: string; data_type: string; values: string[]; section: string }[];
+}
+
+export function pageJoins(entityType: string): Promise<{ entity_type: string; label: string; max_hops: number; paths: JoinPath[] }> {
+  return request(`/api/admin/pages/joins?entity_type=${encodeURIComponent(entityType)}`);
+}
+
+/** An intent that acts on a record - one of its action-bar buttons, and a first choice for a page button. */
+export interface RecordAction {
+  code: string;
+  label: string;
+  generic: boolean;
+  segment: string | null;
+  flow: boolean;
 }
 
 export interface FormField {
@@ -1587,10 +1745,25 @@ export interface FormField {
   core: boolean;
   value: unknown;
   span?: "full" | null;
-  kind?: "field" | "button" | "text";
+  kind?: "field" | "button" | "text" | "related";
   intent?: string;
   style?: string;
   text?: string;
+  /** kind "related": the relation (crm_core/page_er.py), the related record's fields shown and how many rows */
+  relation?: string;
+  columns?: string[];
+  limit?: number;
+}
+
+export interface RelatedRows {
+  relation: string; label: string; entity_type: string; entity_label: string; total: number;
+  columns: { key: string; label: string; data_type: string }[];
+  rows: { id: number; title: string; values: Record<string, unknown> }[];
+}
+
+export function relatedRows(entityType: string, recordId: number, relation: string, columns: string[] = [], limit = 10): Promise<RelatedRows> {
+  const qs = new URLSearchParams({ relation, columns: columns.join(","), limit: String(limit) });
+  return request<RelatedRows>(`/api/pages/${encodeURIComponent(entityType)}/${recordId}/related?${qs}`);
 }
 
 export interface RuleCondition {
@@ -1611,7 +1784,7 @@ export interface PageForm {
   name: string;
   entity_type: string;
   segment: string | null;
-  sections: { title: string; columns: number; fields: FormField[] }[];
+  sections: { title: string; columns: number; tab?: string; collapsed?: boolean; fields: FormField[] }[];
   rules: { id: number; name: string; compiled: CompiledRule; message: string }[];
   events?: { on_open?: string; after_save?: string };
   is_default?: boolean;
@@ -1679,6 +1852,8 @@ export function listPages(): Promise<{
   pages: DesignedPage[]; entities: { key: string; label: string }[]; data_types: string[]; segments: string[];
   runnable?: { code: string; label: string; flow: boolean }[]; roles?: { id: number; name: string }[]; events?: string[];
   lookup_targets?: { value: string; label: string }[];
+  /** per record type: the intents that act on it */
+  actions?: Record<string, RecordAction[]>;
 }> {
   return request("/api/admin/pages");
 }
@@ -1715,12 +1890,41 @@ export function applyPageOps(pageKey: string, ops: PageOp[]): Promise<DesignedPa
   return request<DesignedPage>(`/api/admin/pages/${pk(pageKey)}/apply`, { method: "POST", body: JSON.stringify({ ops }) });
 }
 
-export function addPageField(body: { entity_type: string; label: string; key?: string; data_type: string; values?: string[]; segment?: string | null; section?: string; help?: string }): Promise<CatalogField> {
+export function addPageField(body: {
+  entity_type: string; label: string; key?: string; data_type: string; values?: string[]; segment?: string | null; section?: string; help?: string;
+  max_length?: number; char_type?: string; min_value?: number; max_value?: number;
+  via?: string[]; source_field?: string;
+}): Promise<CatalogField> {
   return request<CatalogField>("/api/admin/pages/fields", { method: "POST", body: JSON.stringify(body) });
 }
 
-export function updatePageField(id: number, body: { label?: string; values?: string[]; section?: string; help?: string; segment?: string; is_active?: boolean }): Promise<CatalogField> {
+export function updatePageField(id: number, body: {
+  label?: string; values?: string[]; section?: string; help?: string; segment?: string; is_active?: boolean;
+  max_length?: number; char_type?: string; min_value?: number; max_value?: number; clear_range?: boolean;
+  via?: string[]; source_field?: string;
+}): Promise<CatalogField> {
   return request<CatalogField>(`/api/admin/pages/fields/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+}
+
+/** What deleting a custom field takes with it - nothing is changed. */
+export interface FieldImpact {
+  field: { id: number; key: string; label: string; entity_type: string; entity_label: string };
+  blocked: string | null;
+  values: number;
+  joined: { id: number; key: string; label: string; entity_type: string }[];
+  pages: { page_key: string; name: string; where: "live" | "draft"; removed: string[] }[];
+  rules: { id: number; name: string }[];
+  flows: { id: number; name: string }[];
+  warnings: string[];
+}
+
+export function pageFieldImpact(id: number): Promise<FieldImpact> {
+  return request<FieldImpact>(`/api/admin/pages/fields/${id}/impact`);
+}
+
+/** Deletes the field and takes it off every page, list and rule - only after the admin agreed to the impact. */
+export function deletePageField(id: number): Promise<FieldImpact & { deleted: boolean }> {
+  return request(`/api/admin/pages/fields/${id}?confirm=true`, { method: "DELETE" });
 }
 
 export function listPageRules(entity?: string): Promise<{ rules: PageRule[]; flows: { id: number; name: string; entity_type: string | null; is_active: boolean }[]; formats: Record<string, string> }> {
@@ -1764,7 +1968,7 @@ export interface BimJob {
   id: number;
   brt_id: string;
   entity: string;
-  channel: "batch" | "api";
+  channel: "batch" | "api" | "pull";
   file_name: string | null;
   status: string;
   dry_run: boolean;
@@ -2023,7 +2227,7 @@ export interface ModelAttribute {
   values: string[];
   required: boolean;
   default: string | null;
-  price_impacts: { value: string; type: "flat" | "percent" | "per_unit"; amount: number }[];
+  price_impacts: { value: string; type: "flat" | "percent" | "per_unit"; amount: number; charge?: "recurring" | "one_time" }[];
   /** "installation" = network-level: set by the installation engineer, prefilled from Inventory */
   capture_stage?: "sales" | "installation";
 }
@@ -2067,6 +2271,19 @@ export interface ProductTree {
   attributes: ModelAttribute[];
   children: ModelComponent[];
   rules: ProductRuleOut[];
+  /** "if X then Y" attribute rules - the configurator applies them too */
+  attribute_rules?: AttributeRuleOut[];
+}
+
+export interface AttributeRuleOut {
+  id: number;
+  if_attribute: string;
+  operator: string;
+  if_value: string | null;
+  then_attribute: string;
+  effect: string;
+  then_value: string | null;
+  message: string | null;
 }
 
 export interface ModelProduct {
@@ -2082,6 +2299,49 @@ export interface ModelProduct {
 }
 
 const mp = encodeURIComponent;
+
+// ---- price sheet: every price of a product, checked and rolled up (crm_core/product_price_sheet.py)
+export type Charge = "recurring" | "one_time";
+export interface SheetImpact { value: string; type: "flat" | "percent" | "per_unit"; amount: number; charge: Charge }
+export interface SheetAttribute {
+  name: string; component: string | null; unit: string | null; options: string[];
+  /** true = the seller types a number (priced per unit); false = a list priced option by option */
+  number: boolean;
+  /** its options are quantities (1, 8, 16 IPs) - a price per unit multiplies them */
+  per_unit_ok: boolean;
+  required: boolean; default: string | null; inherited_from?: string | null; impacts: SheetImpact[];
+}
+export interface SheetComponent {
+  name: string; parent: string | null; path: string[]; min_qty: number; max_qty: number; default_qty: number;
+  price: number | null; charge: Charge; charge_set: boolean; slot: { products: { name: string; price: number }[] } | null;
+}
+export interface SheetLine { label: string; amount: number; one_time?: boolean; source?: string; qty?: number; unit_amount?: number; how?: string }
+export interface PriceExample { ok: boolean; errors: string[]; picks?: Record<string, string>; base?: number; lines: SheetLine[]; monthly: number | null; one_time: number | null }
+export interface PriceFinding { level: "error" | "warning" | "info"; text: string; fix?: PriceSheetSave; fix_label?: string }
+export interface PriceSheet {
+  product: string;
+  base: { list_price: number; amount: number; source: string; price_list: string | null };
+  components: SheetComponent[]; attributes: SheetAttribute[];
+  formulas: { id: number; label: string | null; expression: string; charge: Charge }[];
+  price_points: number; findings: PriceFinding[]; example: PriceExample;
+}
+export interface PriceSheetSave {
+  base?: number;
+  components?: { name: string; price?: number | null; charge_type?: Charge }[];
+  attributes?: { name: string; impacts: SheetImpact[] }[];
+}
+
+export function priceSheet(product: string): Promise<PriceSheet> {
+  return request<PriceSheet>(`/api/admin/product-model/${mp(product)}/price-sheet`);
+}
+
+export function savePriceSheet(product: string, body: PriceSheetSave): Promise<{ changes: string[]; sheet: PriceSheet }> {
+  return request(`/api/admin/product-model/${mp(product)}/price-sheet`, { method: "PUT", body: JSON.stringify(body) });
+}
+
+export function tryPriceSheet(product: string, picks: Record<string, string>): Promise<PriceExample> {
+  return request<PriceExample>(`/api/admin/product-model/${mp(product)}/price-sheet/try`, { method: "POST", body: JSON.stringify({ picks }) });
+}
 
 export function modelProducts(): Promise<ModelProduct[]> {
   return request<ModelProduct[]>("/api/admin/product-model");
@@ -2318,8 +2578,49 @@ export interface ProductPicture {
     rules: { eligibility: number; compatibility: number; constraint: number }; attribute_rules: number; tests: number; classes: string[];
   };
   prices: { price_list: string | null; price: number; source: string; default?: boolean }[];
+  features: ProductFeature[];
+  images: ProductImageMeta[];
   tree?: ProductTree;
   rules?: ProductRuleOut[];
+}
+
+/** A selling point of a product ("Unlimited data", "Free installation"). */
+export interface ProductFeature { id?: number; title: string; detail: string }
+/** A product picture - its bytes come from productImageUrl (fetched with the session). */
+export interface ProductImageMeta { id: number; brt_id: string; file_name: string; content_type: string; size: number; caption: string; is_primary: boolean }
+
+const pn = (name: string) => encodeURIComponent(name);
+export function saveProductFeatures(name: string, features: ProductFeature[]): Promise<ProductFeature[]> {
+  return request(`/api/admin/product-model/${pn(name)}/features`, { method: "PUT", body: JSON.stringify({ features }) });
+}
+export function addProductImage(name: string, body: { file_name: string; content_base64: string; caption?: string }): Promise<ProductImageMeta> {
+  return request(`/api/admin/product-model/${pn(name)}/images`, { method: "POST", body: JSON.stringify(body) });
+}
+export function updateProductImage(name: string, id: number, body: { caption?: string; is_primary?: boolean }): Promise<ProductImageMeta> {
+  return request(`/api/admin/product-model/${pn(name)}/images/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+}
+export function deleteProductImage(name: string, id: number): Promise<void> {
+  return request(`/api/admin/product-model/${pn(name)}/images/${id}`, { method: "DELETE" });
+}
+
+// A picture never changes (a new one gets a new id), so each is fetched once per session and kept as an object URL.
+const productImageCache = new Map<string, Promise<string>>();
+/** An object URL for a product picture - the image link itself needs the sign-in header, so it is fetched with it. */
+export function productImageUrl(name: string, id: number): Promise<string> {
+  const key = `${name.toLowerCase()}#${id}`;
+  let hit = productImageCache.get(key);
+  if (!hit) {
+    const token = getAccessToken();
+    hit = fetch(`${API_BASE}/api/catalog/products/${pn(name)}/images/${id}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+      .then((res) => {
+        if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+        return res.blob();
+      })
+      .then((blob) => URL.createObjectURL(blob));
+    hit.catch(() => productImageCache.delete(key));
+    productImageCache.set(key, hit);
+  }
+  return hit;
 }
 
 export interface AttributeUsage {
@@ -2366,6 +2667,70 @@ export interface DashboardInsights {
   insights: { tone: "good" | "bad" | "warn" | "info"; icon: string; text: string }[];
 }
 
+/** The home dashboards by role (analytics/role_dashboards.py): which one this user lands on and the others they may open. */
+export interface HomeDashboards { default: string; why: string; user_id: number; available: { key: string; label: string; description: string }[] }
+export interface RoleChart {
+  type: "trend" | "breakdown"; key?: string; title: string; sub?: string; format?: "money" | "count"; span?: number; stacked?: boolean;
+  series?: { key: string; label: string; tone: "good" | "bad" | "warn" | "info" }[];
+  points?: ({ label: string } & Record<string, number | string>)[];
+  items?: { name: string; value: number; share: number }[];
+}
+export interface RoleAttention extends Omit<DashAttention, "entity_type"> { entity_type: string; page?: string | null }
+export interface RoleDashboard {
+  kind: string; title: string; subtitle: string; period_days: number; as_of: string; scope: string;
+  kpis: (Omit<DashKpi, "format"> & { format: DashKpi["format"] | "hours" | "ms" })[];
+  insights: { tone: "good" | "bad" | "warn" | "info"; text: string }[];
+  charts: RoleChart[]; attention: RoleAttention[];
+  table: { title: string; sub?: string; page?: string; columns: string[]; money_columns?: number[]; empty: string;
+           rows: { cells: (string | number)[]; entity_type?: string; id?: number | null }[] } | null;
+  actions: { code: string; label: string }[];
+}
+
+export function homeDashboards(): Promise<HomeDashboards> {
+  return request<HomeDashboards>("/api/analytics/home");
+}
+
+export function roleDashboard(kind: string, days = 30): Promise<RoleDashboard> {
+  return request<RoleDashboard>(`/api/analytics/home/${kind}?days=${days}`);
+}
+
+/** One search across the application (analytics/search.py has the query language). */
+export interface SearchHit {
+  id: number;
+  title: string;
+  hint: string;
+  status: string;
+  brt_id: string | null;
+  party_id: number | null;
+  entity_type: string | null;
+  page: string;
+  score: number;
+}
+export interface SearchGroup {
+  kind: string;
+  label: string;
+  icon: string;
+  page: string;
+  total: number;
+  items: SearchHit[];
+  facets: { value: string; count: number }[];
+}
+export interface SearchKind { key: string; label: string; icon: string; fields: string[] }
+export interface SearchResults {
+  query: string;
+  understood: string[];
+  groups: SearchGroup[];
+  total: number;
+  notes: string[];
+  kinds: SearchKind[];
+}
+
+export function searchEverything(q: string, opts: { kinds?: string[]; limit?: number; signal?: AbortSignal } = {}): Promise<SearchResults> {
+  const params = new URLSearchParams({ q, limit: String(opts.limit ?? 8) });
+  if (opts.kinds?.length) params.set("kinds", opts.kinds.join(","));
+  return request<SearchResults>(`/api/analytics/search?${params}`, opts.signal ? { signal: opts.signal } : undefined);
+}
+
 export function dashboardInsights(days = 30): Promise<DashboardInsights> {
   return request<DashboardInsights>(`/api/dashboard/insights?days=${days}`);
 }
@@ -2398,16 +2763,79 @@ export function customerOverview(id: number): Promise<CustomerOverview> {
 
 export interface AuditRecordRef { entity_type: string; id: number; change: string | null; label: string }
 export interface AuditItem {
+  /** unique across intents ("12") and flow runs ("f7") */
+  key: string; kind: "intent" | "flow";
   id: number; brt_id: string; at: string; code: string | null; label: string; icon: string; status: "done" | "review" | "failed" | string; raw_status: string;
-  user: { id: number; name: string; email: string } | null; channel: string; confidence: number; text: string; outcome: string;
+  user: { id: number; name: string; email?: string } | null; channel: string; confidence: number; text: string; outcome: string;
   records: AuditRecordRef[]; duration_ms: number | null; overridden: boolean;
 }
 export interface AuditFeed {
   total: number; items: AuditItem[];
-  stats: { total: number; done: number; review: number; failed: number; automation: number | null; avg_ms: number | null };
-  facets: { actions: { code: string | null; label: string; icon: string; count: number }[]; users: { id: number; name: string; count: number }[]; channels: { channel: string; count: number }[] };
+  stats: { total: number; done: number; review: number; failed: number; automation: number | null; avg_ms: number | null;
+    flows?: number; flows_done?: number; flows_failed?: number; flows_waiting?: number; flows_undone?: number };
+  facets: { actions: { code: string | null; label: string; icon: string; count: number }[]; users: { id: number; name: string; count: number }[]; channels: { channel: string; count: number }[];
+    flows?: { code: string; label: string; count: number }[] };
 }
+
+// ---------------------------------------------------------------- flow run log (every run of a flow) - Flow Studio and the audit trail
+
+export type FlowRunStatus = "done" | "failed" | "waiting" | "skipped" | "undone";
+export interface FlowRunItem {
+  id: number; flow_id: number; flow_name: string; flow_version: number; at: string; finished_at: string | null; duration_ms: number | null;
+  outcome: string; outcome_label: string; undone: boolean; status: FlowRunStatus; trigger: string; trigger_code: string;
+  record: AuditRecordRef | null; user: { id: number; name: string } | null; summary: string; steps: number; calls: number;
+  error: { code: string; message: string } | null; execution_id: number | null; run_id: number | null; source: "live" | "history";
+}
+export interface FlowRunLog {
+  total: number; items: FlowRunItem[];
+  stats: { total: number; done: number; failed: number; waiting: number; skipped: number; undone: number; avg_ms: number | null };
+}
+export interface FlowRunStory extends FlowRunItem {
+  steps_detail: { n: number; node_id: string; type: string; label: string; status: string; text: string; error: string | null; input?: unknown; output?: unknown; attempts?: number }[];
+  calls_detail: { id: number; operation: string; operation_name: string; system: string; status: string; http_status: number | null; attempts: number;
+    latency_ms: number | null; error: string; at: string; finished_at: string | null; correlation_id: string; reply: unknown }[];
+  related: { id: number; at: string; status: FlowRunStatus; summary: string; trigger: string }[];
+  flow_exists: boolean; flow_active: boolean;
+}
+export interface FlowRunStat { runs: number; done: number; failed: number; waiting: number; skipped: number; undone: number; last_at: string | null;
+  last?: { id: number; at: string; status: FlowRunStatus; summary: string } }
+
+export function flowRunLog(f: { flow_id?: number; status?: string; days?: number; q?: string; record?: string; active_only?: boolean; limit?: number; offset?: number }): Promise<FlowRunLog> {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(f)) if (v !== undefined && v !== null && v !== "" && v !== false) p.set(k, String(v));
+  return request<FlowRunLog>(`/api/admin/flow-run-log?${p.toString()}`);
+}
+export function flowRunEntry(id: number, viaAudit = false): Promise<FlowRunStory> {
+  return request<FlowRunStory>(viaAudit ? `/api/audit/flow-runs/${id}` : `/api/admin/flow-run-log/${id}`);
+}
+export function flowRunStats(days = 30): Promise<Record<string, FlowRunStat>> {
+  return request<Record<string, FlowRunStat>>(`/api/admin/flow-run-stats?days=${days}`);
+}
+
+export interface FlowExplainLine { depth: number; text: string; node_id: string; kind: "step" | "branch" | "note" }
+export function explainFlow(trigger: FlowTriggerInfo & { timing?: string; trigger_state?: string | null }, graph: FlowGraph): Promise<{ trigger: string; lines: FlowExplainLine[] }> {
+  return request(`/api/admin/flows/explain`, { method: "POST", body: JSON.stringify({ ...trigger, graph }) });
+}
+
+export interface IntegrationMapping { key: string; path: string | null; required: boolean; include: boolean; confidence: "high" | "medium" | "low"; why: string; label: string | null }
+export interface IntegrationProposal { code: string; name: string; description: string; connection_code: string; connection_id: number | null; system: string;
+  method: string; path: string; pattern: string; simulated: boolean; fields: string[] }
+export interface IntegrationAdvice {
+  source: "ai" | "rules"; waits: boolean; step_type: "call_api" | "call_api_wait"; operation: string | null;
+  operation_detail: { code: string; name: string; system: string; pattern: string; mode: string; simulated: boolean; description: string } | null;
+  candidates: { code: string; name: string; system: string; pattern: string; score: number; why: string[]; fits_wait: boolean }[];
+  mapping: IntegrationMapping[]; payload: Record<string, string>; reply: { name: string; from: string; use: string }[];
+  label: string; proposal: IntegrationProposal | null; notes: string[];
+}
+export function integrationAssist(trigger: FlowTriggerInfo, text: string, waits: boolean | null, operation: string | null): Promise<IntegrationAdvice> {
+  return request<IntegrationAdvice>(`/api/admin/flows/integration-assist`, { method: "POST", body: JSON.stringify({ ...trigger, text, waits, operation }) });
+}
+export function integrationCreate(proposal: IntegrationProposal): Promise<{ id: number; code: string; name: string; pattern: string; system: string; simulated: boolean }> {
+  return request(`/api/admin/flows/integration-assist/create`, { method: "POST", body: JSON.stringify(proposal) });
+}
+
 export interface AuditStory extends AuditItem {
+  flow_runs?: { key: string; id: number; flow_id: number; flow_name: string; at: string; status: FlowRunStatus; summary: string; trigger: string }[];
   description: string; completed_at: string | null; engine: string;
   understood: { key: string; label: string; value: unknown; complex: boolean }[];
   checks: { label: string; ok: boolean; value: unknown }[];
@@ -2418,7 +2846,7 @@ export interface AuditStory extends AuditItem {
   raw: { entities: unknown; context: unknown; plan: unknown };
 }
 
-export function auditFeed(f: { q?: string; status?: string; code?: string; user_id?: number; channel?: string; days?: number; record?: string; limit?: number; offset?: number }): Promise<AuditFeed> {
+export function auditFeed(f: { q?: string; status?: string; code?: string; user_id?: number; channel?: string; days?: number; record?: string; limit?: number; offset?: number; kind?: string }): Promise<AuditFeed> {
   const p = new URLSearchParams();
   for (const [k, v] of Object.entries(f)) if (v !== undefined && v !== null && v !== "") p.set(k, String(v));
   return request<AuditFeed>(`/api/audit/feed?${p.toString()}`);
@@ -2621,6 +3049,16 @@ export function generateFulfillmentPattern(description: string, source_pattern?:
 
 export function createFulfillmentPatternFromTemplate(name?: string): Promise<FulfillmentPattern> {
   return request<FulfillmentPattern>("/api/admin/fulfillment/patterns/template", { method: "POST", body: JSON.stringify(name ? { name } : {}) });
+}
+
+/** The out-of-the-box plans the tenant doesn't have - created active; existing ones are left as they are. */
+export function addStandardFulfillmentPatterns(): Promise<{ created: number; patterns: FulfillmentPattern[] }> {
+  return request("/api/admin/fulfillment/patterns/standard", { method: "POST" });
+}
+
+/** An out-of-the-box plan back to how it came (a new version). */
+export function restoreFulfillmentPattern(id: number): Promise<FulfillmentPattern> {
+  return request<FulfillmentPattern>(`/api/admin/fulfillment/patterns/${id}/restore`, { method: "POST" });
 }
 
 export function updateFulfillmentPattern(id: number, payload: FulfillmentPatternInput): Promise<FulfillmentPattern> {

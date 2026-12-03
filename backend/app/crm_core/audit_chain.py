@@ -44,6 +44,18 @@ SOURCES: dict[str, tuple[type, tuple[str, ...]]] = {
 }
 
 
+def _sources() -> dict[str, tuple[type, tuple[str, ...]]]:
+    """The fixed sources, and the flow run log (Flow Studio's) - reached through the capability registry."""
+    if "flow_run_log" not in SOURCES:
+        try:
+            from app import capabilities
+
+            SOURCES["flow_run_log"] = capabilities.service("flow.audit_chain_source")()
+        except Exception:  # noqa: BLE001 - no Flow Studio: the chain covers what there is
+            pass
+    return SOURCES
+
+
 def _sha(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str, separators=(",", ":")).encode()).hexdigest()
 
@@ -79,7 +91,7 @@ def extend(db: Session, batch: int = 500) -> int:
         return heads[tenant_id]
 
     added = 0
-    for source in SOURCES:
+    for source in list(_sources()):
         for row in _chainable(db, source, batch):
             seq, prev = head(row.tenant_id)
             record = fingerprint(source, row)
@@ -105,7 +117,7 @@ def verify(db: Session, tenant_id: int, limit: int = 20) -> dict[str, Any]:
             problems.append({**where, "problem": "does not follow the entry before it"})
         if entry.hash != entry_hash(entry.prev_hash, entry.tenant_id, entry.seq, entry.source, entry.source_id, entry.record_sha256):
             problems.append({**where, "problem": "the entry was changed"})
-        model = SOURCES.get(entry.source, (None,))[0]
+        model = _sources().get(entry.source, (None,))[0]
         record = db.get(model, entry.source_id) if model is not None else None
         if record is None:
             problems.append({**where, "problem": "the record was deleted"})

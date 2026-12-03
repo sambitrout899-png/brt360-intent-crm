@@ -142,6 +142,7 @@ def _row(log: IntentExecutionLog, names: _Names) -> dict[str, Any]:
     records = records_of(log)
     duration = (log.completed_at - log.created_at).total_seconds() if log.completed_at and log.created_at else None
     return {
+        "key": str(log.id), "kind": "intent",
         "id": log.id, "brt_id": log.brt_id, "at": log.created_at, "code": log.intent_type, "label": names.label(log.intent_type),
         "icon": names.icon(log.intent_type), "status": STATUS.get(log.status, log.status), "raw_status": log.status,
         "user": names.user(log.user_id), "channel": log.channel, "confidence": round(log.confidence or 0, 2), "text": log.raw_text,
@@ -150,9 +151,47 @@ def _row(log: IntentExecutionLog, names: _Names) -> dict[str, Any]:
     }
 
 
+def _flow_rows(db: Session, tenant_id: int, days: int | None, q: str | None, record: str | None) -> list[dict[str, Any]]:
+    """Every flow run in the period (Flow Studio's run log), as audit items - through the capability registry."""
+    try:
+        from app import capabilities
+
+        return capabilities.service("flow.audit_rows")(db, tenant_id, days=days, q=q, record=record)
+    except Exception:  # noqa: BLE001 - no Flow Studio: the trail has the intents
+        return []
+
+
 def feed(db: Session, tenant_id: int, *, q: str | None = None, status: str | None = None, code: str | None = None, user_id: int | None = None,
-         channel: str | None = None, days: int | None = 30, record: str | None = None, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+         channel: str | None = None, days: int | None = 30, record: str | None = None, limit: int = 50, offset: int = 0,
+         kind: str | None = None) -> dict[str, Any]:
+    """kind: None/"all" - intents and flow runs together; "actions" - intents only; "flows" - flow runs only."""
     names = _Names(db, tenant_id)
+    flows = [] if kind == "actions" or (channel and channel != "flow") else _flow_rows(db, tenant_id, days, q, record)
+    flow_stats = Counter(f["status"] for f in flows)
+    flow_facets = Counter((f["code"], f["label"]) for f in flows)
+    if status:
+        flows = [f for f in flows if f["status"] == status]
+    if code:
+        flows = [f for f in flows if f["code"] == code]
+    if user_id:
+        flows = [f for f in flows if (f.get("user") or {}).get("id") == user_id]
+    result = _intent_feed(db, tenant_id, names, q=q, status=status, code=code, user_id=user_id, channel=channel, days=days, record=record)
+    logs = [] if kind == "flows" or channel == "flow" or (code or "").startswith("FLOW-") else result.pop("logs")
+    result.pop("logs", None)
+    merged = sorted([(log.created_at, "i", log) for log in logs] + [(f["at"], "f", f) for f in flows], key=lambda t: (t[0], t[1]), reverse=True)
+    page = merged[offset:offset + limit]
+    result["total"] = len(merged)
+    result["items"] = [_row(obj, names) if tag == "i" else obj for _, tag, obj in page]
+    result["stats"].update(flows=sum(flow_stats.values()), flows_done=flow_stats.get("done", 0), flows_failed=flow_stats.get("failed", 0),
+                           flows_waiting=flow_stats.get("waiting", 0), flows_undone=flow_stats.get("undone", 0))
+    result["facets"]["flows"] = [{"code": c, "label": label, "count": n} for (c, label), n in flow_facets.most_common()]
+    if flows or flow_stats:
+        result["facets"]["channels"] = [*result["facets"]["channels"], {"channel": "flow", "count": sum(flow_stats.values())}]
+    return result
+
+
+def _intent_feed(db: Session, tenant_id: int, names: "_Names", *, q: str | None = None, status: str | None = None, code: str | None = None,
+                 user_id: int | None = None, channel: str | None = None, days: int | None = 30, record: str | None = None) -> dict[str, Any]:
     query = db.query(IntentExecutionLog).filter(IntentExecutionLog.tenant_id == tenant_id)
     if days:
         query = query.filter(IntentExecutionLog.created_at >= utcnow() - dt.timedelta(days=days))
@@ -188,7 +227,7 @@ def feed(db: Session, tenant_id: int, *, q: str | None = None, status: str | Non
 
     total = sum(stats.values())
     return {
-        "total": len(logs), "items": [_row(log, names) for log in logs[offset:offset + limit]],
+        "logs": logs,
         "stats": {"total": total, "done": stats.get("done", 0), "review": stats.get("review", 0), "failed": stats.get("failed", 0),
                   "automation": round(stats.get("done", 0) / total * 100, 1) if total else None,
                   "avg_ms": round(sum(durations) / len(durations) * 1000) if durations else None},
@@ -245,8 +284,14 @@ def story(db: Session, tenant_id: int, log: IntentExecutionLog) -> dict[str, Any
     rationale = log.rationale or ""
     engine = "AI model" if re.search(r"\bLLM\b|model", rationale) else "Phrase rules" if re.search(r"Matched|phrase|keyword", rationale, re.I) \
         else "Form" if "Structured" in rationale else "—"
+    try:
+        from app import capabilities
+
+        flow_runs = capabilities.service("flow.runs_of")(db, tenant_id, log.id)
+    except Exception:  # noqa: BLE001 - no Flow Studio
+        flow_runs = []
     return {
-        **row, "description": entry["description"] if entry else "", "completed_at": log.completed_at, "engine": engine,
+        **row, "flow_runs": flow_runs, "description": entry["description"] if entry else "", "completed_at": log.completed_at, "engine": engine,
         "understood": _pairs(_loads(log.entities_json, {}), names, log.intent_type), "checks": checks, "rationale": rationale,
         "steps": steps, "records": records_of(log), "events": events, "override": _loads(log.human_override_json, None),
         "rerun": {"code": log.intent_type, "entities": _loads(log.entities_json, {})} if log.intent_type and log.status != "executed" else None,

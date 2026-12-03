@@ -1,0 +1,1624 @@
+{
+ "states": {
+  "party": [
+   "prospect",
+   "account",
+   "customer"
+  ],
+  "lead": [
+   "pending_qualification",
+   "qualified",
+   "rejected"
+  ],
+  "opportunity": [
+   "draft",
+   "qualified",
+   "quoted",
+   "won",
+   "lost",
+   "configured",
+   "in_feasibility",
+   "feasibility_failed",
+   "feasible"
+  ],
+  "quote": [
+   "draft",
+   "pending_approval",
+   "approved",
+   "rejected",
+   "cancelled",
+   "superseded"
+  ],
+  "order": [
+   "completed",
+   "created",
+   "activating",
+   "active",
+   "changed",
+   "suspended",
+   "pending_cancellation",
+   "cancelled",
+   "terminated",
+   "pending_approval",
+   "rejected"
+  ]
+ },
+ "models": {
+  "party": {
+   "states": [
+    {
+     "code": "prospect",
+     "label": "Prospect",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "account",
+     "label": "Account",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "customer",
+     "label": "Customer",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "inactive",
+     "label": "Inactive",
+     "editable": false,
+     "is_terminal": false,
+     "built_in": false
+    }
+   ],
+   "transitions": [
+    {
+     "from_state": "prospect",
+     "to_state": "inactive",
+     "action": "deactivate",
+     "intent_type": null,
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "customer",
+     "to_state": "inactive",
+     "action": "deactivate",
+     "intent_type": null,
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "inactive",
+     "to_state": "prospect",
+     "action": "reactivate",
+     "intent_type": null,
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "inactive",
+     "to_state": "customer",
+     "action": "reactivate",
+     "intent_type": null,
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "prospect",
+     "to_state": "account",
+     "action": "convert_to_account",
+     "intent_type": "INT-35",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "account",
+     "to_state": "inactive",
+     "action": "deactivate",
+     "intent_type": null,
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "inactive",
+     "to_state": "account",
+     "action": "reactivate",
+     "intent_type": null,
+     "allowed_roles": ""
+    }
+   ]
+  },
+  "lead": {
+   "states": [
+    {
+     "code": "pending_qualification",
+     "label": "Pending Qualification",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "qualified",
+     "label": "Qualified",
+     "editable": false,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "rejected",
+     "label": "Rejected",
+     "editable": false,
+     "is_terminal": true,
+     "built_in": true
+    }
+   ],
+   "transitions": [
+    {
+     "from_state": "pending_qualification",
+     "to_state": "qualified",
+     "action": "approve",
+     "intent_type": "INT-17",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "pending_qualification",
+     "to_state": "rejected",
+     "action": "reject",
+     "intent_type": "INT-17",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "rejected",
+     "to_state": "pending_qualification",
+     "action": "reopen",
+     "intent_type": null,
+     "allowed_roles": ""
+    }
+   ]
+  },
+  "opportunity": {
+   "states": [
+    {
+     "code": "draft",
+     "label": "Draft",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "qualified",
+     "label": "Qualified",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "quoted",
+     "label": "Quoted",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "won",
+     "label": "Won",
+     "editable": false,
+     "is_terminal": true,
+     "built_in": true
+    },
+    {
+     "code": "lost",
+     "label": "Lost",
+     "editable": false,
+     "is_terminal": true,
+     "built_in": true
+    },
+    {
+     "code": "configured",
+     "label": "Configured",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "in_feasibility",
+     "label": "With Presales",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "feasibility_failed",
+     "label": "Not feasible",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "feasible",
+     "label": "Feasible",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    }
+   ],
+   "transitions": [
+    {
+     "from_state": "draft",
+     "to_state": "qualified",
+     "action": "qualify",
+     "intent_type": null,
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "draft",
+     "to_state": "quoted",
+     "action": "quote",
+     "intent_type": "INT-05",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "qualified",
+     "to_state": "quoted",
+     "action": "quote",
+     "intent_type": "INT-05",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "quoted",
+     "to_state": "won",
+     "action": "close_won",
+     "intent_type": null,
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "*",
+     "to_state": "lost",
+     "action": "close_lost",
+     "intent_type": null,
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "lost",
+     "to_state": "draft",
+     "action": "reopen",
+     "intent_type": null,
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "draft",
+     "to_state": "configured",
+     "action": "configure",
+     "intent_type": "INT-37",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "qualified",
+     "to_state": "configured",
+     "action": "configure",
+     "intent_type": "INT-37",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "feasibility_failed",
+     "to_state": "configured",
+     "action": "reconfigure",
+     "intent_type": "INT-37",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "configured",
+     "to_state": "in_feasibility",
+     "action": "send_to_presales",
+     "intent_type": "INT-38",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "feasibility_failed",
+     "to_state": "in_feasibility",
+     "action": "send_to_presales",
+     "intent_type": "INT-38",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "in_feasibility",
+     "to_state": "feasible",
+     "action": "pass_feasibility",
+     "intent_type": "INT-18",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "in_feasibility",
+     "to_state": "feasibility_failed",
+     "action": "fail_feasibility",
+     "intent_type": "INT-18",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "feasible",
+     "to_state": "quoted",
+     "action": "quote",
+     "intent_type": "INT-05",
+     "allowed_roles": ""
+    }
+   ]
+  },
+  "quote": {
+   "states": [
+    {
+     "code": "draft",
+     "label": "Draft",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "pending_approval",
+     "label": "Pending Approval",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "approved",
+     "label": "Approved",
+     "editable": false,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "rejected",
+     "label": "Rejected",
+     "editable": false,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "cancelled",
+     "label": "Cancelled",
+     "editable": false,
+     "is_terminal": true,
+     "built_in": true
+    },
+    {
+     "code": "superseded",
+     "label": "Superseded",
+     "editable": false,
+     "is_terminal": true,
+     "built_in": true
+    }
+   ],
+   "transitions": [
+    {
+     "from_state": "draft",
+     "to_state": "pending_approval",
+     "action": "submit",
+     "intent_type": "INT-06",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "pending_approval",
+     "to_state": "approved",
+     "action": "approve",
+     "intent_type": "INT-06",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "pending_approval",
+     "to_state": "rejected",
+     "action": "reject",
+     "intent_type": "INT-06",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "draft",
+     "to_state": "cancelled",
+     "action": "cancel",
+     "intent_type": "INT-20",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "pending_approval",
+     "to_state": "cancelled",
+     "action": "cancel",
+     "intent_type": "INT-20",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "approved",
+     "to_state": "superseded",
+     "action": "revise",
+     "intent_type": "INT-30",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "rejected",
+     "to_state": "superseded",
+     "action": "revise",
+     "intent_type": "INT-30",
+     "allowed_roles": ""
+    }
+   ]
+  },
+  "order": {
+   "states": [
+    {
+     "code": "created",
+     "label": "Created",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "activating",
+     "label": "Activating",
+     "editable": true,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "completed",
+     "label": "Completed",
+     "editable": false,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "active",
+     "label": "Active",
+     "editable": false,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "changed",
+     "label": "Changed",
+     "editable": false,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "suspended",
+     "label": "Suspended",
+     "editable": false,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "pending_cancellation",
+     "label": "Pending Cancellation",
+     "editable": false,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "cancelled",
+     "label": "Cancelled",
+     "editable": false,
+     "is_terminal": true,
+     "built_in": true
+    },
+    {
+     "code": "terminated",
+     "label": "Terminated",
+     "editable": false,
+     "is_terminal": true,
+     "built_in": true
+    },
+    {
+     "code": "pending_approval",
+     "label": "Awaiting discount approval",
+     "editable": false,
+     "is_terminal": false,
+     "built_in": true
+    },
+    {
+     "code": "rejected",
+     "label": "Rejected",
+     "editable": false,
+     "is_terminal": true,
+     "built_in": true
+    }
+   ],
+   "transitions": [
+    {
+     "from_state": "pending_approval",
+     "to_state": "active",
+     "action": "approve",
+     "intent_type": "INT-36",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "pending_approval",
+     "to_state": "rejected",
+     "action": "reject",
+     "intent_type": "INT-36",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "created",
+     "to_state": "active",
+     "action": "approve",
+     "intent_type": "INT-25",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "active",
+     "to_state": "changed",
+     "action": "change",
+     "intent_type": "INT-08",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "active",
+     "to_state": "suspended",
+     "action": "suspend",
+     "intent_type": "INT-09",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "active",
+     "to_state": "pending_cancellation",
+     "action": "cancel",
+     "intent_type": "INT-09",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "changed",
+     "to_state": "pending_cancellation",
+     "action": "cancel",
+     "intent_type": "INT-09",
+     "allowed_roles": ""
+    },
+    {
+     "from_state": "*",
+     "to_state": "terminated",
+     "action": "terminate",
+     "intent_type": "INT-09",
+     "allowed_roles": ""
+    }
+   ]
+  }
+ },
+ "next": {
+  "INT-15": [
+   [
+    "INT-46",
+    "Generate a lead for them"
+   ],
+   [
+    "INT-13",
+    "Verify their identity"
+   ]
+  ],
+  "INT-46": [
+   [
+    "INT-17",
+    "Qualify the lead"
+   ],
+   [
+    "INT-16",
+    "Add another product they want"
+   ]
+  ],
+  "INT-47": [
+   [
+    "INT-38",
+    "Send to Presales for feasibility"
+   ],
+   [
+    "INT-05",
+    "Quote it"
+   ]
+  ],
+  "INT-49": [
+   [
+    "INT-46",
+    "Generate a lead for what they can buy"
+   ]
+  ],
+  "INT-35": [
+   [
+    "INT-04",
+    "Qualify a lead for the account"
+   ]
+  ],
+  "INT-04": [
+   [
+    "INT-37",
+    "Configure the product"
+   ],
+   [
+    "INT-18",
+    "Check feasibility for the new opportunity"
+   ],
+   [
+    "INT-05",
+    "Quote a product"
+   ],
+   [
+    "INT-16",
+    "Note the product they want"
+   ]
+  ],
+  "INT-16": [
+   [
+    "INT-17",
+    "Approve the lead"
+   ]
+  ],
+  "INT-17": [
+   [
+    "INT-37",
+    "Configure the product"
+   ],
+   [
+    "INT-18",
+    "Check feasibility"
+   ],
+   [
+    "INT-05",
+    "Quote a product"
+   ]
+  ],
+  "INT-37": [
+   [
+    "INT-38",
+    "Send it to Presales for feasibility"
+   ]
+  ],
+  "INT-38": [
+   [
+    "INT-18",
+    "Presales: record the feasibility check"
+   ]
+  ],
+  "INT-18": [
+   [
+    "INT-05",
+    "Feasible - prepare the quote"
+   ]
+  ],
+  "INT-05": [
+   [
+    "INT-06",
+    "Send the quote for approval"
+   ],
+   [
+    "INT-19",
+    "Adjust discount or quantity"
+   ],
+   [
+    "INT-116",
+    "Set the price negotiated with the customer"
+   ]
+  ],
+  "INT-19": [
+   [
+    "INT-06",
+    "Approve the revised quote"
+   ]
+  ],
+  "INT-30": [
+   [
+    "INT-06",
+    "Approve the new revision"
+   ]
+  ],
+  "INT-06": [
+   [
+    "INT-109",
+    "Generate the proposal - a PDF on the quote"
+   ],
+   [
+    "INT-39",
+    "Attach the customer's PO"
+   ],
+   [
+    "INT-22",
+    "Send the proposal to the customer"
+   ],
+   [
+    "INT-07",
+    "Activate the order directly"
+   ]
+  ],
+  "INT-39": [
+   [
+    "INT-40",
+    "Sales Ops: match all"
+   ]
+  ],
+  "INT-40": [
+   [
+    "INT-25",
+    "Approve the order"
+   ]
+  ],
+  "INT-41": [
+   [
+    "INT-104",
+    "Place their order"
+   ],
+   [
+    "INT-13",
+    "Verify their identity"
+   ]
+  ],
+  "INT-42": [
+   [
+    "INT-48",
+    "Release the product model so sellers get it"
+   ],
+   [
+    "INT-43",
+    "Price it on a pricelist"
+   ]
+  ],
+  "INT-08": [
+   [
+    "INT-50",
+    "Change its configured options instead (checked against the product's rules)"
+   ]
+  ],
+  "INT-24": [
+   [
+    "INT-25",
+    "Approve the order"
+   ],
+   [
+    "INT-45",
+    "Set the technical attributes provisioning needs"
+   ]
+  ],
+  "INT-22": [
+   [
+    "INT-23",
+    "Record the customer's answer"
+   ],
+   [
+    "INT-39",
+    "Attach the customer's PO - it accepts the proposal"
+   ]
+  ],
+  "INT-23": [
+   [
+    "INT-24",
+    "Create the order"
+   ],
+   [
+    "INT-39",
+    "Attach the customer's PO"
+   ]
+  ],
+  "INT-25": [
+   [
+    "INT-26",
+    "Complete the installation"
+   ]
+  ],
+  "INT-26": [
+   [
+    "INT-27",
+    "Complete the connectivity test"
+   ]
+  ],
+  "INT-27": [
+   [
+    "INT-28",
+    "Attach the acceptance letter"
+   ]
+  ],
+  "INT-07": [
+   [
+    "INT-14",
+    "Provision each site"
+   ],
+   [
+    "INT-08",
+    "Change the service later"
+   ]
+  ],
+  "INT-10": [
+   [
+    "INT-11",
+    "Diagnose the ticket"
+   ]
+  ],
+  "INT-11": [
+   [
+    "INT-12",
+    "Send a technician"
+   ]
+  ],
+  "INT-01": [
+   [
+    "INT-02",
+    "Adjust the new product"
+   ],
+   [
+    "INT-42",
+    "Design its pricing and technical attributes"
+   ]
+  ],
+  "INT-51": [
+   [
+    "INT-53",
+    "Verify it"
+   ],
+   [
+    "INT-52",
+    "Discount a line"
+   ],
+   [
+    "INT-54",
+    "Check availability"
+   ]
+  ],
+  "INT-52": [
+   [
+    "INT-53",
+    "Verify it"
+   ]
+  ],
+  "INT-54": [
+   [
+    "INT-55",
+    "Set the shipping details"
+   ]
+  ],
+  "INT-55": [
+   [
+    "INT-56",
+    "Calculate tax"
+   ]
+  ],
+  "INT-56": [
+   [
+    "INT-57",
+    "Add a payment"
+   ]
+  ],
+  "INT-57": [
+   [
+    "INT-59",
+    "Submit the order"
+   ]
+  ],
+  "INT-58": [
+   [
+    "INT-59",
+    "Submit the order"
+   ]
+  ],
+  "INT-53": [
+   [
+    "INT-59",
+    "Submit the order"
+   ]
+  ],
+  "INT-59": [
+   [
+    "INT-64",
+    "Ship the equipment"
+   ],
+   [
+    "INT-68",
+    "Add the installation activities"
+   ],
+   [
+    "INT-71",
+    "Track it"
+   ]
+  ],
+  "INT-60": [
+   [
+    "INT-71",
+    "Track the order"
+   ]
+  ],
+  "INT-62": [
+   [
+    "INT-71",
+    "Track the revised order"
+   ]
+  ],
+  "INT-63": [
+   [
+    "INT-59",
+    "Submit the follow-on order"
+   ]
+  ],
+  "INT-64": [
+   [
+    "INT-71",
+    "Track the order"
+   ]
+  ],
+  "INT-65": [
+   [
+    "INT-24",
+    "Create the order"
+   ]
+  ],
+  "INT-66": [
+   [
+    "INT-06",
+    "Send the quote for approval"
+   ]
+  ],
+  "INT-69": [
+   [
+    "INT-53",
+    "Verify it"
+   ]
+  ],
+  "INT-72": [
+   [
+    "INT-73",
+    "Add a contact"
+   ],
+   [
+    "INT-74",
+    "Set up its billing profile"
+   ]
+  ],
+  "INT-73": [
+   [
+    "INT-74",
+    "Set up a billing profile"
+   ]
+  ],
+  "INT-74": [
+   [
+    "INT-84",
+    "Run a bill"
+   ]
+  ],
+  "INT-77": [
+   [
+    "INT-78",
+    "Register a premises hookup"
+   ]
+  ],
+  "INT-84": [
+   [
+    "INT-90",
+    "Explain the bill"
+   ],
+   [
+    "INT-85",
+    "Take a payment"
+   ],
+   [
+    "INT-89",
+    "Send a copy"
+   ]
+  ],
+  "INT-90": [
+   [
+    "INT-86",
+    "Adjust the bill"
+   ],
+   [
+    "INT-87",
+    "Offer a payment arrangement"
+   ]
+  ],
+  "INT-86": [
+   [
+    "INT-88",
+    "Record the customer's decision"
+   ]
+  ],
+  "INT-87": [
+   [
+    "INT-88",
+    "Record the customer's decision"
+   ]
+  ],
+  "INT-91": [
+   [
+    "INT-92",
+    "Work a credit alert"
+   ]
+  ],
+  "INT-92": [
+   [
+    "INT-85",
+    "Take a payment"
+   ],
+   [
+    "INT-87",
+    "Agree a payment arrangement"
+   ],
+   [
+    "INT-09",
+    "Suspend the service"
+   ]
+  ],
+  "INT-93": [
+   [
+    "INT-94",
+    "Work the fraud alert"
+   ],
+   [
+    "INT-76",
+    "Change the thresholds"
+   ]
+  ],
+  "INT-94": [
+   [
+    "INT-09",
+    "Disconnect the service"
+   ],
+   [
+    "INT-76",
+    "Change the thresholds"
+   ]
+  ],
+  "INT-95": [
+   [
+    "INT-96",
+    "Resolve the parent ticket"
+   ]
+  ],
+  "INT-96": [
+   [
+    "INT-97",
+    "Record a satisfaction survey"
+   ]
+  ],
+  "INT-98": [
+   [
+    "INT-96",
+    "Resolve the fallout ticket"
+   ],
+   [
+    "INT-71",
+    "Track the order"
+   ]
+  ],
+  "INT-99": [
+   [
+    "INT-96",
+    "Resolve the ticket with it"
+   ]
+  ],
+  "INT-100": [
+   [
+    "INT-101",
+    "Generate the agreement document"
+   ]
+  ],
+  "INT-102": [
+   [
+    "INT-71",
+    "Track the order"
+   ]
+  ],
+  "INT-82": [
+   [
+    "INT-83",
+    "Profile the opportunity"
+   ]
+  ],
+  "INT-103": [
+   [
+    "INT-103",
+    "Change it further"
+   ]
+  ],
+  "INT-159": [
+   [
+    "INT-25",
+    "Feasible - start fulfilment"
+   ],
+   [
+    "INT-105",
+    "Tell the customer - log the interaction"
+   ]
+  ],
+  "INT-104": [
+   [
+    "INT-25",
+    "Start fulfilment - installation, activation, billing"
+   ],
+   [
+    "INT-57",
+    "Take a payment"
+   ],
+   [
+    "INT-105",
+    "Log the customer's next contact, on any channel"
+   ]
+  ],
+  "INT-105": [
+   [
+    "INT-71",
+    "Track the order"
+   ],
+   [
+    "INT-105",
+    "Log another interaction"
+   ]
+  ],
+  "INT-109": [
+   [
+    "INT-22",
+    "Send the proposal to the customer"
+   ],
+   [
+    "INT-109",
+    "Generate a new version"
+   ]
+  ],
+  "INT-107": [
+   [
+    "INT-108",
+    "Confirm fulfillment once the change is done in the network"
+   ],
+   [
+    "INT-111",
+    "Revise the change order"
+   ],
+   [
+    "INT-110",
+    "Cancel the change instead"
+   ]
+  ],
+  "INT-110": [
+   [
+    "INT-107",
+    "Order another change"
+   ],
+   [
+    "INT-113",
+    "See the service's history"
+   ]
+  ],
+  "INT-111": [
+   [
+    "INT-108",
+    "Confirm fulfillment once orchestration completes"
+   ],
+   [
+    "INT-110",
+    "Cancel the change instead"
+   ]
+  ],
+  "INT-112": [
+   [
+    "INT-108",
+    "Confirm fulfillment of each change order"
+   ]
+  ],
+  "INT-113": [
+   [
+    "INT-107",
+    "Change the service"
+   ],
+   [
+    "INT-114",
+    "Quote a change first"
+   ]
+  ],
+  "INT-114": [
+   [
+    "INT-115",
+    "Order the quoted change"
+   ],
+   [
+    "INT-114",
+    "Quote another option"
+   ]
+  ],
+  "INT-115": [
+   [
+    "INT-108",
+    "Confirm fulfillment once orchestration completes"
+   ],
+   [
+    "INT-111",
+    "Revise the change order"
+   ]
+  ],
+  "INT-116": [
+   [
+    "INT-06",
+    "Submit the negotiated price for approval"
+   ],
+   [
+    "INT-116",
+    "Counter with another price"
+   ]
+  ],
+  "INT-117": [
+   [
+    "INT-71",
+    "Track the order"
+   ]
+  ],
+  "INT-118": [
+   [
+    "INT-118",
+    "Resolve the next fallout"
+   ]
+  ],
+  "INT-119": [
+   [
+    "INT-117",
+    "Send an order to it"
+   ]
+  ],
+  "INT-120": [
+   [
+    "INT-126",
+    "Analyse the impact of one of them"
+   ]
+  ],
+  "INT-121": [
+   [
+    "INT-122",
+    "Receive more equipment"
+   ],
+   [
+    "INT-127",
+    "Add a resource pool"
+   ]
+  ],
+  "INT-122": [
+   [
+    "INT-121",
+    "Check capacity"
+   ]
+  ],
+  "INT-123": [
+   [
+    "INT-117",
+    "Send the order to fulfillment"
+   ]
+  ],
+  "INT-124": [
+   [
+    "INT-121",
+    "Check capacity"
+   ]
+  ],
+  "INT-125": [
+   [
+    "INT-126",
+    "Analyse its impact"
+   ]
+  ],
+  "INT-126": [
+   [
+    "INT-125",
+    "Put it into maintenance"
+   ]
+  ],
+  "INT-127": [
+   [
+    "INT-121",
+    "Check capacity"
+   ]
+  ],
+  "INT-128": [
+   [
+    "INT-122",
+    "Receive equipment of the new type"
+   ]
+  ],
+  "INT-136": [
+   [
+    "INT-130",
+    "Add a pack"
+   ],
+   [
+    "INT-129",
+    "Recharge a prepaid line"
+   ],
+   [
+    "INT-141",
+    "Put the lines on a shared plan"
+   ]
+  ],
+  "INT-129": [
+   [
+    "INT-130",
+    "Buy a pack with it"
+   ],
+   [
+    "INT-131",
+    "Check the balance"
+   ]
+  ],
+  "INT-130": [
+   [
+    "INT-131",
+    "Check what is left"
+   ]
+  ],
+  "INT-131": [
+   [
+    "INT-129",
+    "Recharge"
+   ],
+   [
+    "INT-130",
+    "Add a pack"
+   ]
+  ],
+  "INT-133": [
+   [
+    "INT-129",
+    "Recharge - the credit is recovered first"
+   ]
+  ],
+  "INT-134": [
+   [
+    "INT-135",
+    "Set the spend limit"
+   ],
+   [
+    "INT-148",
+    "Take a deposit"
+   ]
+  ],
+  "INT-135": [
+   [
+    "INT-148",
+    "Take a deposit for a higher limit"
+   ]
+  ],
+  "INT-137": [
+   [
+    "INT-139",
+    "Lift a barring once the customer is safe"
+   ]
+  ],
+  "INT-139": [
+   [
+    "INT-137",
+    "Swap the SIM of a lost or stolen phone"
+   ]
+  ],
+  "INT-140": [
+   [
+    "INT-130",
+    "Add a roaming pack"
+   ]
+  ],
+  "INT-143": [
+   [
+    "INT-131",
+    "Check the line"
+   ]
+  ],
+  "INT-144": [
+   [
+    "INT-131",
+    "Check the balance and what is left"
+   ]
+  ],
+  "INT-145": [
+   [
+    "INT-129",
+    "Redeem a voucher on a line"
+   ]
+  ],
+  "INT-146": [
+   [
+    "INT-136",
+    "Activate lines under the partner's brand"
+   ],
+   [
+    "INT-145",
+    "Generate vouchers for a dealer"
+   ]
+  ],
+  "INT-147": [
+   [
+    "INT-146",
+    "Change the partner's rates"
+   ]
+  ],
+  "INT-149": [
+   [
+    "INT-150",
+    "Follow the bulk order"
+   ]
+  ],
+  "INT-150": [
+   [
+    "INT-118",
+    "Resolve a fulfilment fallout on one of its orders"
+   ]
+  ],
+  "INT-151": [
+   [
+    "INT-153",
+    "Move it on"
+   ],
+   [
+    "INT-154",
+    "Assign it"
+   ],
+   [
+    "INT-155",
+    "Link a related record"
+   ]
+  ],
+  "INT-152": [
+   [
+    "INT-153",
+    "Move it on"
+   ]
+  ],
+  "INT-153": [
+   [
+    "INT-154",
+    "Assign it"
+   ]
+  ],
+  "INT-154": [
+   [
+    "INT-153",
+    "Move it on"
+   ]
+  ],
+  "INT-155": [
+   [
+    "INT-156",
+    "Find related records"
+   ]
+  ],
+  "INT-156": [
+   [
+    "INT-151",
+    "Create another"
+   ]
+  ],
+  "INT-158": [
+   [
+    "INT-151",
+    "Create the first record"
+   ]
+  ],
+  "INT-166": [
+   [
+    "INT-167",
+    "Enrich it with AI"
+   ],
+   [
+    "INT-169",
+    "Map it to its services"
+   ],
+   [
+    "INT-170",
+    "Submit it for review"
+   ]
+  ],
+  "INT-167": [
+   [
+    "INT-172",
+    "Check its readiness"
+   ],
+   [
+    "INT-170",
+    "Submit it for review"
+   ]
+  ],
+  "INT-168": [
+   [
+    "INT-169",
+    "Map a product to it"
+   ],
+   [
+    "INT-168",
+    "Define another"
+   ]
+  ],
+  "INT-169": [
+   [
+    "INT-172",
+    "Check its readiness"
+   ],
+   [
+    "INT-169",
+    "Map another service"
+   ]
+  ],
+  "INT-170": [
+   [
+    "INT-171",
+    "Publish the catalog"
+   ],
+   [
+    "INT-172",
+    "Check its readiness"
+   ]
+  ],
+  "INT-171": [
+   [
+    "INT-172",
+    "See what is still blocked"
+   ],
+   [
+    "INT-174",
+    "Sync the connected systems"
+   ]
+  ],
+  "INT-172": [
+   [
+    "INT-167",
+    "Let AI fill the gaps"
+   ],
+   [
+    "INT-171",
+    "Publish the catalog"
+   ]
+  ],
+  "INT-173": [
+   [
+    "INT-175",
+    "Reconcile it - link what it already holds"
+   ],
+   [
+    "INT-174",
+    "Sync the catalog with it"
+   ]
+  ],
+  "INT-174": [
+   [
+    "INT-175",
+    "Reconcile with what it holds"
+   ],
+   [
+    "INT-172",
+    "See what is held back"
+   ]
+  ],
+  "INT-175": [
+   [
+    "INT-174",
+    "Sync what is missing or changed"
+   ]
+  ],
+  "INT-176": [
+   [
+    "INT-178",
+    "Give an ETA or the cause"
+   ],
+   [
+    "INT-179",
+    "Notify the affected customers"
+   ]
+  ],
+  "INT-177": [
+   [
+    "INT-179",
+    "Preview the customer notice"
+   ],
+   [
+    "INT-178",
+    "Start or cancel it"
+   ]
+  ],
+  "INT-178": [
+   [
+    "INT-179",
+    "Tell the customers"
+   ],
+   [
+    "INT-178",
+    "Update it again"
+   ]
+  ],
+  "INT-179": [
+   [
+    "INT-178",
+    "Update the incident"
+   ]
+  ]
+ }
+}

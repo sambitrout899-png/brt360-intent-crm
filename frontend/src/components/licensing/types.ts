@@ -37,6 +37,10 @@ export interface LicEdition {
   is_active: boolean;
   sort_order: number;
   monthly_estimate: number;
+  per_user_monthly: number;
+  support_pct: number;
+  support_estimate: number;
+  total_estimate: number;
   currency: string;
   modules: string[];
 }
@@ -53,6 +57,7 @@ export interface LicSettings {
   seller_address: string;
   seller_tax_id: string;
   payment_terms_days: number;
+  support_pct: number;
 }
 
 export interface LicCatalog {
@@ -92,6 +97,10 @@ export interface Pricing {
   subtotal_monthly: number;
   discount_pct: number;
   discount_monthly: number;
+  subscription_monthly: number;
+  support_pct: number;
+  support_monthly: number;
+  support_annual: number;
   net_monthly: number;
   tax_name: string;
   tax_pct: number;
@@ -135,6 +144,8 @@ export interface Subscription {
   auto_renew: boolean;
   discount_pct: number;
   tax_pct: number | null;
+  support_pct: number | null;
+  effective_support_pct: number;
   grace_days: number | null;
   effective_grace_days: number;
   auto_assign_seats: boolean;

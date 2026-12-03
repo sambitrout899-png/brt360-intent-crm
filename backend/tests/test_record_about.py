@@ -56,10 +56,14 @@ def test_about_customer_counts_the_service_a_completed_order_installed(client):
     assert summary["Live services"] == 1 and summary["Monthly revenue"] == 1000
 
 
-def test_about_b2c_order_shows_channels_and_order_module_feasibility(client):
+def test_about_b2c_order_shows_channels_and_order_module_feasibility(client, monkeypatch):
+    from tests.test_b2c_direct_order import one_step
+
+    one_step(monkeypatch)  # the one-step order checks feasibility as it is placed
     _launch(client, "Home Fiber 100", "B2C")
     out = _run(client, "INT-15", name="Priya Sharma", segment="B2C", products=["Home Fiber 100"], order_channel="whatsapp",
-               installation_address="4 Park Street, Kolkata")
+               installation_address="4 Park Street, Kolkata", phone="98450 12345",
+               details={"id_type": "Aadhaar", "id_number": "2345 6789 0123"})  # a B2C prospect's mobile and ID (CRM-BUG-016/017)
     order = out["result"]["order_id"]
     a = client.get(f"/api/records/order/{order}/about").json()
     keys = {s["key"] for s in a["sections"]}

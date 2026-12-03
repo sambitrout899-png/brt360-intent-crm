@@ -203,13 +203,12 @@ def test_approval_cancel_credit_activity_plan_and_resume(client):
     assert _stock(client, "Router CPE")[1] == 0  # reservation released
     assert client.get(f"/api/orders/{order_id}").json()["status"] == "cancelled"
 
-    # resume: a live consumer service, suspended, then resumed
+    # an installed consumer service is suspended and resumed from its asset - "resume order N" points there
     party = run(client, "INT-41", name="Resume Person", email="r@example.com")["result"]["party_id"]
     live = run(client, "INT-07", party_id=party, offering_name="Fiber 900")
     live_order = live["result"]["order_id"]
-    assert run(client, "INT-09", order_id=live_order, action="suspend")["result"]["status"] == "suspended"
     resumed = say(client, f"Resume order {live_order}")
-    assert resumed["intent_type"] == "INT-70" and resumed["result"]["status"] == "active"
+    assert resumed["intent_type"] == "INT-70" and resumed["status"] == "failed" and "INT-107" in resumed["rationale"], resumed
 
 
 def test_order_management_setup_lists(client):

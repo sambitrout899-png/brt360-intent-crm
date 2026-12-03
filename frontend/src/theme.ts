@@ -6,9 +6,12 @@
 export type AppTheme = "dark" | "light" | "dim" | "system";
 export type ResolvedTheme = "dark" | "light" | "dim";
 
+/** What an organization gets until its platform admin picks otherwise - the Classic look (backend schemas/admin.DEFAULT_THEME). */
+export const DEFAULT_THEME: AppTheme = "light";
+
 export const THEMES: { value: AppTheme; label: string; hint: string }[] = [
   { value: "dark", label: "Midnight", hint: "Dark - deep navy surfaces, the classic look" },
-  { value: "light", label: "Daylight", hint: "Light - white surfaces, best in bright offices and for printing screenshots" },
+  { value: "light", label: "Classic", hint: "Light - white surfaces, a solid colour top bar; clean and easy to read (the default)" },
   { value: "dim", label: "Dusk", hint: "Soft dark - charcoal surfaces, easier on the eyes over long shifts" },
   { value: "system", label: "Match device", hint: "Automatic - light or dark, following each user's computer or phone setting" },
 ];
@@ -28,6 +31,7 @@ export const ACCENTS: { value: AppAccent; label: string; swatch: [string, string
   { value: "amber", label: "Saffron", swatch: ["#f59e0b", "#f43f5e"] },
   { value: "brand", label: "Brand colour", swatch: ["#64748b", "#94a3b8"] },
 ];
+export const DEFAULT_ACCENT: AppAccent = "blue";
 const isAccent = (v: unknown): v is AppAccent => ACCENTS.some((a) => a.value === v);
 
 /** The Tailwind family closest in hue to a brand colour (greys fall back to Ocean). */
@@ -86,7 +90,7 @@ export function resolveTheme(theme: AppTheme): ResolvedTheme {
 
 const CHOICE_KEY = "brt360.theme.choice"; // whether the organization allows that
 
-let org: AppTheme = read(ORG_KEY) ?? "dark";
+let org: AppTheme = read(ORG_KEY) ?? DEFAULT_THEME;
 let userChoice = (() => {
   try {
     return localStorage.getItem(CHOICE_KEY) === "1";
@@ -121,7 +125,7 @@ const writeKey = (key: string, v: string | null) => {
 };
 let orgAccent: AppAccent = (() => {
   const v = readKey(ACCENT_KEY);
-  return isAccent(v) ? v : "sky";
+  return isAccent(v) ? v : DEFAULT_ACCENT;
 })();
 let brandColor: string | null = readKey(BRAND_KEY);
 
@@ -169,11 +173,11 @@ media?.addEventListener?.("change", () => activeTheme() === "system" && paint())
 /** Called at start-up (last known theme) and when the organization's branding arrives. */
 export function applyOrganizationTheme(theme?: AppTheme | null, allowUserChoice?: boolean, accent?: AppAccent | null, brand?: string | null) {
   if (theme !== undefined) {
-    org = isTheme(theme) ? theme : "dark";
+    org = isTheme(theme) ? theme : DEFAULT_THEME;
     write(ORG_KEY, org);
   }
   if (accent !== undefined) {
-    orgAccent = isAccent(accent) ? accent : "sky";
+    orgAccent = isAccent(accent) ? accent : DEFAULT_ACCENT;
     writeKey(ACCENT_KEY, orgAccent);
   }
   if (brand !== undefined) {

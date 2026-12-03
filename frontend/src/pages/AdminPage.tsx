@@ -1,6 +1,7 @@
 import { getWorkspace, onWorkspaceChange, request } from "../api/client";
 import WorkspaceBar from "../components/admin/WorkspaceBar";
 import AdminReleasesSection from "./AdminReleasesSection";
+import AdminPromotionSection from "./AdminPromotionSection";
 import { getInventorySync, saveInventorySync, runInventorySync, type InventorySyncSettings } from "../api/client";
 import { useEffect, useState } from "react";
 import {
@@ -19,6 +20,7 @@ import {
   deactivatePonrPolicy,
   deactivateSlaPolicy,
   deactivateUser,
+  deleteUser,
   deleteAttributeConstraintRule,
   deleteFeasibilityCheckType,
   deleteIdentityProvider,
@@ -46,6 +48,7 @@ import {
   setSecurityPolicy,
   triggerTestRun,
   unlockUser,
+  updateUser,
   type SecurityPolicy,
 } from "../api/client";
 import { problem } from "../api/customRecords";
@@ -73,14 +76,18 @@ import FlowStudioSection from "./FlowStudio";
 import AdminFunctionMap from "./AdminFunctionMap";
 import AdminConflictsSection from "./AdminConflictsSection";
 import { intentLabel } from "../intentLabels";
+import { emailProblem, nameProblem } from "../formats";
 import NotificationLog from "../components/NotificationLog";
-import { ApprovalsSection, BroadcastsSection, PriceListsSection, ProcessRolesSection, QuoteDocumentsSection } from "./AdminProcessSections";
+import RevisionPolicy from "../components/RevisionPolicy";
+import { ApprovalsSection, BroadcastsSection, PriceListsSection, QuoteDocumentsSection } from "./AdminProcessSections";
 import AdminPageDesignerSection from "./AdminPageDesignerSection";
 import AdminRecordTypesSection from "./AdminRecordTypesSection";
 import SystemTestsPanel from "../components/SystemTestsPanel";
 import SecurityTestsPanel from "../components/SecurityTestsPanel";
+import { MasterDataSection } from "../components/MasterDataEditor";
 import AdminBimSection from "./AdminBimSection";
 import AdminIntegrationHub from "./AdminIntegrationHub";
+import AdminSalesCostRates from "./AdminSalesCostRates";
 import AdminOrderMgmtSection from "./AdminOrderMgmtSection";
 import AdminFulfillmentSection from "./AdminFulfillmentSection";
 import AdminCommsSection from "./AdminCommsSection";
@@ -89,7 +96,7 @@ import AdminLicensesSection from "./AdminLicensesSection";
 import AttributeLibrary from "./AdminAttributeLibrary";
 import AdminReportDesignSection from "./AdminReportDesignSection";
 
-type Section = "releases" | "functionmap" | "conflicts" | "org" | "access" | "intents" | "pages" | "bim" | "integrationhub" | "productmodel" | "lifecycle" | "assignment" | "customfields" | "recordtypes" | "flows" | "approvals" | "broadcasts" | "roles" | "pricelists" | "productconfig" | "sla" | "attributes" | "identity" | "ponr" | "feasibility" | "orchestration" | "ai" | "users" | "tests" | "ordermgmt" | "fulfillment" | "comms" | "quotedocs" | "licenses" | "reportdesign";
+type Section = "promotion" | "releases" |"functionmap" | "conflicts" | "org" | "access" | "intents" | "pages" | "bim" | "integrationhub" | "productmodel" | "lifecycle" | "assignment" | "customfields" | "recordtypes" | "flows" | "approvals" | "broadcasts" | "pricelists" | "productconfig" | "sla" | "attributes" | "identity" | "ponr" | "feasibility" | "orchestration" | "ai" | "users" | "tests" | "ordermgmt" | "fulfillment" | "comms" | "quotedocs" | "licenses" | "reportdesign" | "masterdata" | "salescost";
 
 const CLOCK_STATUS_STYLES: Record<string, string> = {
   running: "bg-sky-500/15 text-sky-400 border-sky-500/30",
@@ -622,6 +629,7 @@ function PonrPoliciesSection() {
 
   return (
     <div className="space-y-6">
+      <RevisionPolicy />
       <p className="text-sm text-slate-400">
         The Point of No Return: once a quote or order reaches one of these statuses, "Revise this quote"/"Revise this
         order" and "Cancel this quote" are blocked - use "Change this live service" or "Suspend, cancel or terminate"
@@ -945,6 +953,14 @@ function emptyUserForm() {
   return { email: "", password: "", name: "", role: USER_ROLES[1] as string };
 }
 
+/** What's wrong with a user's name or email (the server's rules, formats.ts) - null when both are fine. */
+function userProblem(name: string, email: string): string | null {
+  const badEmail = emailProblem(email);
+  if (badEmail) return `Email ${badEmail}.`;
+  const badName = nameProblem(name);
+  return badName ? `Name ${badName}.` : null;
+}
+
 function UsersSection() {
   const [users, setUsers] = useState<User[]>([]);
   const [form, setForm] = useState(emptyUserForm());
@@ -962,6 +978,11 @@ function UsersSection() {
       setError("Email, name, and a password (8+ characters) are all required.");
       return;
     }
+    const wrong = userProblem(form.name, form.email);
+    if (wrong) {
+      setError(wrong);
+      return;
+    }
     try {
       await createUser({ email: form.email.trim(), password: form.password, name: form.name.trim(), role: form.role });
       setForm(emptyUserForm());
@@ -971,19 +992,57 @@ function UsersSection() {
     }
   }
 
-  async function deactivate(id: number) {
-    await deactivateUser(id);
-    load();
-  }
+  // the user being edited, and the edit form's values (a blank password = keep the current one)
+  const [editing, setEditing] = useState<number | null>(null);
+  const [edit, setEdit] = useState({ name: "", email: "", role: "", password: "" });
 
   async function act(run: () => Promise<unknown>) {
     setError(null);
     try {
       await run();
       load();
+      return true;
     } catch (e) {
       setError(problem(e, "That didn't work."));
+      return false;
     }
+  }
+
+  async function remove(u: User) {
+    if (!window.confirm(`Delete ${u.name} (${u.email})? They can no longer sign in, their licence is freed, and the records they own become unassigned. This can't be undone.`)) return;
+    await act(() => deleteUser(u.id));
+  }
+
+  function startEdit(u: User) {
+    setError(null);
+    setEditing(u.id);
+    setEdit({ name: u.name, email: u.email, role: u.role, password: "" });
+  }
+
+  async function saveEdit(u: User) {
+    if (!edit.name.trim() || !edit.email.trim()) {
+      setError("Name and email can't be blank.");
+      return;
+    }
+    const wrong = userProblem(edit.name, edit.email);
+    if (wrong) {
+      setError(wrong);
+      return;
+    }
+    if (edit.password && edit.password.length < 8) {
+      setError("A new password needs 8+ characters (leave it blank to keep the current one).");
+      return;
+    }
+    const change: Parameters<typeof updateUser>[1] = {};
+    if (edit.name.trim() !== u.name) change.name = edit.name.trim();
+    if (edit.email.trim() !== u.email) change.email = edit.email.trim();
+    if (edit.role !== u.role) change.role = edit.role;
+    if (edit.password) change.password = edit.password;
+    if (Object.keys(change).length === 0) {
+      setEditing(null);
+      return;
+    }
+    if (await act(() => updateUser(u.id, change))) setEditing(null);
   }
 
   const locked = (u: User) => !!u.locked_until && new Date(u.locked_until.endsWith("Z") ? u.locked_until : `${u.locked_until}Z`) > new Date();
@@ -1000,7 +1059,33 @@ function UsersSection() {
       <SignInPolicy onError={setError} />
 
       <div className="space-y-2">
-        {users.map((u) => (
+        {users.map((u) => editing === u.id ? (
+          <div key={u.id} className="flex flex-wrap items-end gap-2 rounded-lg border border-sky-500/40 bg-slate-900/60 px-4 py-3 text-sm">
+            <label className="text-xs text-slate-400">
+              Name
+              <input value={edit.name} onChange={(e) => setEdit((f) => ({ ...f, name: e.target.value }))} className="mt-1 w-40 rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200" />
+            </label>
+            <label className="text-xs text-slate-400">
+              Email
+              <input type="email" value={edit.email} onChange={(e) => setEdit((f) => ({ ...f, email: e.target.value }))} className="mt-1 w-48 rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200" />
+            </label>
+            <label className="text-xs text-slate-400">
+              Role
+              <select value={edit.role} onChange={(e) => setEdit((f) => ({ ...f, role: e.target.value }))} className="mt-1 w-28 rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200">
+                {USER_ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
+              </select>
+            </label>
+            <label className="text-xs text-slate-400">
+              New password
+              <input type="password" value={edit.password} onChange={(e) => setEdit((f) => ({ ...f, password: e.target.value }))} placeholder="leave blank to keep" autoComplete="new-password"
+                className="mt-1 w-40 rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200" />
+            </label>
+            <span className="ml-auto flex gap-2">
+              <button onClick={() => saveEdit(u)} className="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-sky-500">Save</button>
+              <button onClick={() => setEditing(null)} className="rounded-md border border-slate-700 px-3 py-1.5 text-xs font-bold text-slate-300">Cancel</button>
+            </span>
+          </div>
+        ) : (
           <div key={u.id} className={`flex flex-wrap items-center gap-3 rounded-lg border px-4 py-3 text-sm ${u.is_active ? "border-slate-700 bg-slate-900/60" : "border-slate-800 bg-slate-950/60 opacity-60"}`}>
             <span className="font-semibold text-slate-200">{u.name}</span>
             <span className="font-mono text-xs text-slate-500">{u.email}</span>
@@ -1021,8 +1106,25 @@ function UsersSection() {
                     Reset two-step
                   </button>
                 )}
-                <button onClick={() => deactivate(u.id)} className="rounded-md border border-slate-700 px-2.5 py-1 text-xs font-bold text-slate-300 hover:border-red-500 hover:text-red-400">
+                <button onClick={() => startEdit(u)} className="rounded-md border border-slate-700 px-2.5 py-1 text-xs font-bold text-slate-300 hover:border-sky-500 hover:text-sky-300">
+                  Edit
+                </button>
+                <button onClick={() => act(() => deactivateUser(u.id))} className="rounded-md border border-slate-700 px-2.5 py-1 text-xs font-bold text-slate-300 hover:border-red-500 hover:text-red-400">
                   Deactivate
+                </button>
+                <button onClick={() => remove(u)} className="rounded-md border border-red-500/40 px-2.5 py-1 text-xs font-bold text-red-400 hover:border-red-500 hover:bg-red-500/10">
+                  Delete
+                </button>
+              </span>
+            )}
+            {!u.is_active && (
+              <span className="ml-auto flex gap-2">
+                <button onClick={() => act(() => updateUser(u.id, { is_active: true }))} title="Lets them sign in again - takes a user licence"
+                  className="rounded-md border border-slate-700 px-2.5 py-1 text-xs font-bold text-slate-300 hover:border-emerald-500 hover:text-emerald-300">
+                  Reactivate
+                </button>
+                <button onClick={() => remove(u)} className="rounded-md border border-red-500/40 px-2.5 py-1 text-xs font-bold text-red-400 hover:border-red-500 hover:bg-red-500/10">
+                  Delete
                 </button>
               </span>
             )}
@@ -1249,7 +1351,7 @@ const NAV: NavGroup[] = [
       { id: "org", label: "Org Structure", icon: "🌳", hint: "Departments, positions and who holds them", wide: "lg" },
       { id: "users", label: "Users", icon: "👥", hint: "Sign-ins and their built-in role" },
       { id: "access", label: "Roles & Access", icon: "🔐", hint: "Pages each role opens and data each position sees" },
-      { id: "roles", label: "Process Roles", icon: "🎭", hint: "Account Manager, Presales, Sales Ops, CPMO, BSD" },
+      { id: "salescost", label: "Sales cost rates", icon: "💸", hint: "Hourly cost, rate per km and base of each salesperson - set many at once or import a sheet", wide: "lg" },
     ],
   },
   {
@@ -1277,13 +1379,14 @@ const NAV: NavGroup[] = [
       { id: "broadcasts", label: "Broadcasts", icon: "📣", hint: "Messages in the running bar on the Dashboard, My Work and Customer 360 - and the notification delivery log" },
       { id: "assignment", label: "Assignment Rules", icon: "📌", hint: "Who records are handed to" },
       { id: "sla", label: "SLA Policies", icon: "⏱️", hint: "Clocks and what happens on breach" },
-      { id: "ponr", label: "PONR Policies", icon: "🚧", hint: "Points of no return for orders" },
+      { id: "ponr", label: "Revisions & PONR", icon: "🚧", hint: "Quote and order revisions, points of no return" },
       { id: "orchestration", label: "Orchestration Mode", icon: "🎼", hint: "Saga vs choreography per intent" },
     ],
   },
   {
     title: "Data & Pages", icon: "🗂️", blurb: "What each record holds, how its pages look, and how data gets in.",
     items: [
+      { id: "masterdata", label: "Master data", icon: "🗄️", hint: "Correct any value of a prospect, customer, contact, billing profile, address or premises - with a change history", wide: "lg" },
       { id: "pages", label: "Page Designer", icon: "🖼️", hint: "B2B/B2C pages, mandatory fields and rules", wide: "xl" },
       { id: "customfields", label: "Custom Fields", icon: "➕", hint: "Extra fields on records" },
       { id: "recordtypes", label: "Record Types", icon: "🗃️", hint: "Record types of your own (Site Survey, Contract ...) and their fields", wide: "lg" },
@@ -1295,6 +1398,7 @@ const NAV: NavGroup[] = [
     title: "Platform", icon: "🛠️", blurb: "AI, identity verification and quality.",
     items: [
       { id: "licenses", label: "Licenses & Billing", icon: "💳", hint: "Your subscription, seats and who holds them, limits, invoices - ask for more", wide: "lg" },
+      { id: "promotion", label: "Promote to production", icon: "🚢", hint: "Approve what was tested on staging and deploy it to production - the only way customizations reach it", wide: "lg" },
       { id: "releases", label: "Releases & Workspaces", icon: "🚀", hint: "Admins' workspaces, locks, and the releases the root administrator deploys or rolls back", wide: "lg" },
       { id: "reportdesign", label: "Report Design", icon: "📑", hint: "Your logo, colours, header, footer and watermark on every PDF report", wide: "xl" },
       { id: "ai", label: "AI Settings", icon: "🤖", hint: "Which AI model the platform uses" },
@@ -1308,7 +1412,8 @@ const REMEMBER = "brt360.admin.section";
 
 function remembered(): Section | "home" {
   try {
-    const saved = localStorage.getItem(REMEMBER);
+    const kept = localStorage.getItem(REMEMBER);
+    const saved = kept === "roles" ? "functionmap" : kept; // Process Roles moved into the Functional Map's processes
     return saved && (saved === "home" || ITEMS.some((i) => i.id === saved)) ? (saved as Section | "home") : "home";
   } catch {
     return "home";
@@ -1351,7 +1456,7 @@ export default function AdminPage({ onAccessChanged }: { onAccessChanged?: () =>
   const [moduleError, setModuleError] = useState('');
   useEffect(() => { request<{key:string; enabled:boolean}[]>('/api/modules').then(rows => setModules(rows.filter(r => r.enabled).map(r => r.key))).catch(e => setModuleError(String(e))); }, []);
   const allowed = (id: Section) => {
-    if (['org','access','users','ai','broadcasts','approvals','roles','lifecycle','assignment','releases','reportdesign','tests'].includes(id)) return true;
+    if (['org','access','users','ai','broadcasts','approvals','lifecycle','assignment','releases','reportdesign','tests'].includes(id)) return true;
     const module = id==='flows' ? 'flow_studio' : id==='pages' ? 'page_designer' : ['intents','customfields','recordtypes','functionmap','conflicts'].includes(id) ? 'custom_development' : 'telecom_crm';
     return modules.includes(module);
   };
@@ -1460,6 +1565,7 @@ export default function AdminPage({ onAccessChanged }: { onAccessChanged?: () =>
             </>
           )}
           {section === "releases" && <AdminReleasesSection />}
+          {section === "promotion" && <AdminPromotionSection />}
           {section === "conflicts" && <AdminConflictsSection onOpenFlowStudio={() => setSection("flows")} />}
           {section === "functionmap" && (
             <>
@@ -1468,9 +1574,11 @@ export default function AdminPage({ onAccessChanged }: { onAccessChanged?: () =>
             </>
           )}
           {section === "pages" && <AdminPageDesignerSection />}
+          {section === "masterdata" && <MasterDataSection />}
           {section === "bim" && <AdminBimSection />}
           {section === "integrationhub" && <AdminIntegrationHub />}
-      {section === "ordermgmt" && <AdminOrderMgmtSection />}
+          {section === "salescost" && <AdminSalesCostRates />}
+      {section === "ordermgmt" && <AdminOrderMgmtSection onOpen={(s) => setSection(s)} />}
       {section === "fulfillment" && <AdminFulfillmentSection />}
       {section === "comms" && <AdminCommsSection />}
           {section === "lifecycle" && <StateModelsSection />}
@@ -1481,7 +1589,6 @@ export default function AdminPage({ onAccessChanged }: { onAccessChanged?: () =>
           )}
           {section === "approvals" && <ApprovalsSection />}
           {section === "broadcasts" && <><BroadcastsSection /><NotificationLog /></>}
-          {section === "roles" && <ProcessRolesSection />}
           {section === "pricelists" && <PriceListsSection />}
           {section === "quotedocs" && <QuoteDocumentsSection />}
           {section === "productmodel" && <AdminProductModelSection />}

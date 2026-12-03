@@ -120,6 +120,33 @@ def test_bill_run_payments_adjustments_arrangements_and_duplicates(client):
 
     explained = say(client, f"Explain bill {inv['invoice_number']}")
     assert explained["intent_type"] == "INT-90" and explained["result"]["top_destinations"], explained
+    story = explained["result"]["explanation"]  # in plain words, from the bill's own figures
+    assert explained["summary"] == story["headline"] and inv["invoice_number"] in story["headline"]
+    assert any("made up of" in p for p in story["points"]) and any("Biggest items" in p for p in story["points"])
+    assert any("Most usage charges went to 0551234567" in p for p in story["points"])  # where the usage charges went
+    import json
+
+    # with an AI model: its explanation is used - built from the bill's figures it was given
+    from app.crm_core import llm
+
+    seen = {}
+
+    def fake_chat(target, system, user, **_):
+        seen["data"] = json.loads(user)
+        return {"headline": f"Your bill {inv['invoice_number']} is {inv['total']}.", "points": ["Mostly your monthly plan.", "Some calls to Germany."]}
+
+    import pytest
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(llm, "resolve", lambda db, tenant_id, live=False: llm.local_target("test-model", tenant_id))
+    mp.setattr(llm, "chat_json", fake_chat)
+    try:
+        ai = say(client, f"Explain bill {inv['invoice_number']}")
+    finally:
+        mp.undo()
+    assert ai["result"]["explanation"] == {"headline": f"Your bill {inv['invoice_number']} is {inv['total']}.",
+                                           "points": ["Mostly your monthly plan.", "Some calls to Germany."], "by": "ai"}
+    assert seen["data"]["bill"]["total"] == inv["total"] and seen["data"]["lines"]
 
     total = inv["total"]
     leak = run(client, "INT-85", invoice=inv["invoice_number"], payment_method="credit_card", card_last4="4111 1111 1111 1111")

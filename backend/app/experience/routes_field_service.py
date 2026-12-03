@@ -332,6 +332,22 @@ def list_engineers(region_id: int | None = None, db: Session = Depends(get_db), 
     return _read(db, lambda: [fs.engineer_out(db, t, p) for t, p in fs.engineers(db, tenant_id, region_id)])
 
 
+@router.get("/roster")
+def engineer_roster(db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)):
+    """Who the field engineers are and why (the position / role they hold), and who was retired from the roster."""
+    from app.crm_core import fs_roster
+
+    return _read(db, lambda: fs_roster.roster(db, tenant_id))
+
+
+@router.put("/roster", dependencies=[Depends(require_roles(UserRole.admin))])
+def save_engineer_roster(payload: Payload = Body(...), db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)):
+    """Which positions and roles make someone a field engineer, and whether one is enough or both are needed."""
+    from app.crm_core import fs_roster
+
+    return _do(db, lambda: fs_roster.save_policy(db, tenant_id, payload))
+
+
 @router.post("/engineers", dependencies=[_write])
 def create_engineer(payload: Payload = Body(...), db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)):
     def run():

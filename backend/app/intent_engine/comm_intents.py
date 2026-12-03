@@ -125,7 +125,7 @@ SPECS: dict[str, tuple[str, str, str, str, str, list[str], list[str]]] = {
                ["Link tickets 12, 15 and 19 to parent ticket 10", "parent ticket 10 is the outage on exchange RYD-04 - link its tickets"]),
     "INT-96": ("Resolve a trouble ticket", "Close a ticket with its resolution (or a solution) and tell the customer - child tickets wait "
                "for verification or close too; or reopen it.", "service", "🏁", "ticket",
-               ["ticket_id", "ticket_action", "resolution", "solution", "save_solution", "notify", "close_children"],
+               ["ticket_id", "ticket_action", "resolution", "solution", "save_solution", "notify", "close_children", "reopen_reason"],
                ["Resolve ticket 10 - cable repaired and tested", "reopen ticket 12"]),
     "INT-97": ("Record a satisfaction survey", "The customer's ratings after a ticket - overall, timeliness, professionalism, resolved, "
                "would recommend.", "service", "⭐", "ticket",
@@ -242,6 +242,7 @@ LIB: dict[str, dict[str, Any]] = {
     "service_item": {"label": "Service item", "placeholder": "e.g. exchange RYD-04, circuit C-778"},
     "ticket_action": {"label": "Action", "type": "picklist", "values": ["resolve", "reopen"], "default": "resolve"},
     "resolution": {"label": "Resolution", "type": "textarea"},
+    "reopen_reason": {"label": "Why it is reopened", "type": "textarea", "placeholder": "e.g. the customer says the line dropped again"},
     "solution": {"label": "Solution", "placeholder": "Its # or title"},
     "save_solution": {"label": "Save as a solution", "type": "boolean"},
     "notify": {"label": "Tell the customer", "type": "boolean", "default": True},
@@ -263,6 +264,8 @@ LIB: dict[str, dict[str, Any]] = {
 }
 
 OVERRIDES: dict[tuple[str, str], dict[str, Any]] = {
+    ("INT-96", "reopen_reason"): {"show_when": {"field": "ticket_action", "in": ["reopen"]}},
+    ("INT-96", "resolution"): {"show_when": {"field": "ticket_action", "in": ["", "resolve"]}},
     ("INT-74", "payment_method"): {"values": ["bill_me", "credit_card", "auto_debit"], "default": None},
     ("INT-85", "payment_method"): {"values": ["credit_card", "upi", "net_banking", "wallet", "eft", "bank_transfer", "cash", "cheque", "reference"],
                                    "default": None},
@@ -727,7 +730,9 @@ def extract(code: str, text: str, fields: dict[str, Any], loose: dict[str, Any])
         e.pop("ticket_id", None)
     elif code == "INT-96":
         e.setdefault("ticket_action", "reopen" if re.search(r"\bre-?open\b", text, re.I) else "resolve")
-        if (r := _after_dash(text)) and "resolution" not in e:
+        if e["ticket_action"] == "reopen" and "reopen_reason" not in e and (r := _after_dash(text) or (m.group(1).strip() if (m := re.search(r"(?:because|as|since)\s+(.+)$", text, re.I)) else None)):
+            e["reopen_reason"] = r
+        elif (r := _after_dash(text)) and "resolution" not in e:
             e["resolution"] = r
         elif m := re.search(r":\s*(.+)$", text):
             e.setdefault("resolution", m.group(1).strip())

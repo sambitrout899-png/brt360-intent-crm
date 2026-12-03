@@ -25,7 +25,8 @@ from app.intent_engine import intent_registry
 from app.models.auth import UserRole
 from app.models.flows import FlowDefinition
 from app.models.intent_catalog import IntentSetting
-from app.models.org import AppRole
+from app.models.lifecycle import Position
+from app.models.org import AppRole, Department
 from app.orchestration import flow_ai, flow_engine, flow_schema
 from app.orchestration.function_map import PROCESSES
 from app.schemas.intent_catalog import IntentCreateIn, IntentFieldIn, IntentUpdateIn
@@ -56,6 +57,15 @@ def _check_roles(db: Session, tenant_id: int, role_ids: list[int]) -> str:
     if unknown:
         raise HTTPException(400, f"Unknown role id(s): {', '.join(map(str, unknown))}")
     return ",".join(str(r) for r in dict.fromkeys(role_ids))
+
+
+def _check_positions(db: Session, tenant_id: int, position_ids: list[int]) -> str:
+    """Positions an intent is given to - departments can't be given one (access is by role or position)."""
+    known = {p.id for p in db.query(Position).filter(Position.tenant_id == tenant_id).all()}
+    unknown = [p for p in position_ids if p not in known]
+    if unknown:
+        raise HTTPException(400, f"Unknown position id(s): {', '.join(map(str, unknown))}")
+    return ",".join(str(p) for p in dict.fromkeys(position_ids))
 
 
 def _check_category(category: str | None) -> None:
@@ -100,10 +110,14 @@ def list_intents(db: Session = Depends(get_db), tenant_id: int = Depends(get_cur
     entries = intent_registry.all_intents(db, tenant_id)
     categories = {e["category"] for e in entries} | {"custom"}
     roles = db.query(AppRole).filter(AppRole.tenant_id == tenant_id).order_by(AppRole.name).all()
+    departments = {d.id: d.name for d in db.query(Department).filter(Department.tenant_id == tenant_id).all()}
+    positions = db.query(Position).filter(Position.tenant_id == tenant_id).order_by(Position.name).all()
     return {
         "intents": entries,
         "categories": [{"key": k, "label": v} for k, v in intent_registry.CATEGORIES if k in categories],
         "roles": [{"id": r.id, "name": r.name, "is_active": r.is_active} for r in roles],
+        # the department is only shown to tell positions apart - an intent is never given to a department
+        "positions": [{"id": p.id, "name": p.name, "department": departments.get(p.department_id)} for p in positions],
         "field_types": _CUSTOM_FIELD_TYPES,
         "field_library": [f for f in intent_registry.library() if entity_available(db, tenant_id, f.get("record_type")) and ("telecom_crm" in enabled(db, tenant_id) or not f.get("source"))],
         "entity_types": [e for e in lifecycle_service.ENTITY_MODELS if entity_available(db, tenant_id, e)],
@@ -124,6 +138,7 @@ def create_intent(
     fields = _clean_fields(payload.fields, entity_type)
     phrases = _phrases(payload.phrases) or payload.label.strip().lower()
     role_ids = _check_roles(db, tenant_id, payload.role_ids)
+    position_ids = _check_positions(db, tenant_id, payload.position_ids)
 
     flow = FlowDefinition(
         tenant_id=tenant_id,
@@ -165,6 +180,7 @@ def create_intent(
     setting.icon = payload.icon.strip()[:16] or "✨"
     setting.is_active = payload.is_active
     setting.role_ids = role_ids
+    setting.position_ids = position_ids
     setting.fields_json = json.dumps(fields)
     db.commit()
     return {
@@ -195,6 +211,8 @@ def update_intent(
         setting.icon = payload.icon.strip()[:16] or None
     if payload.role_ids is not None:
         setting.role_ids = _check_roles(db, tenant_id, payload.role_ids)
+    if payload.position_ids is not None:
+        setting.position_ids = _check_positions(db, tenant_id, payload.position_ids)
     if payload.defaults is not None:
         keys = {f["key"] for f in current["fields"]}
         unknown = [k for k in payload.defaults if k not in keys]
@@ -262,7 +280,7 @@ def bulk_roles(payload: BulkRolesIn, db: Session = Depends(get_db), tenant_id: i
             after = before + [r for r in payload.role_ids if r not in before]
         else:
             after = [r for r in before if r not in payload.role_ids]
-            if not after and before:
+            if not after and before and not current.get("position_ids"):
                 skipped.append({"code": code, "reason": "it would be left with no role, which means everyone could use it"})
                 continue
         if after == before:

@@ -31,6 +31,33 @@ DEFAULT_TEST_PLATFORM_ADMIN_EMAIL = "test-platform-admin@brt360.local"
 # empty database to throw away (it is wiped). TEST_RLS=1 also turns the row-level
 # security policies on (app/rls.py), and every request works as its user's tenant.
 POSTGRES_URL = os.environ.get("TEST_DATABASE_URL", "")
+
+# The field engineers every test can send: real users holding the Installer Engineer position (crm_core/fs_roster.py) -
+# nothing seeds engineers any more. Names, skills and regions are the ones the suite has always used.
+FIELD_ENGINEERS = [
+    ("Dev Prakash", "dev.prakash@field.test", "fiber_install,network", "North"),
+    ("Simran Kaur", "simran.kaur@field.test", "fiber_install,network,mobile", "South"),
+    ("general", "general.engineer@field.test", "general", "ALL"),
+]
+
+
+def add_field_engineers(db, tenant_id: int) -> None:
+    from app.crm_core import fs_roster
+    from app.models.assurance import Technician
+    from app.models.lifecycle import Position, PositionMember
+
+    position = Position(tenant_id=tenant_id, name="Installer Engineer", data_scope="own")
+    db.add(position)
+    db.flush()
+    for name, email, _, _ in FIELD_ENGINEERS:
+        user = get_or_create_user(db, tenant_id=tenant_id, email=email, password="test-password-not-used", name=name, role=UserRole.agent)
+        db.add(PositionMember(position_id=position.id, user_id=user.id, is_primary=True))
+    db.flush()
+    fs_roster.sync(db, tenant_id, force=True)
+    for name, email, skills, region in FIELD_ENGINEERS:
+        tech = db.query(Technician).filter(Technician.tenant_id == tenant_id, Technician.name == name).one()
+        tech.skills, tech.region = skills, region
+    db.flush()
 RLS_ROLE = "brt360_app_test"
 _postgres = None  # the owner: builds and empties the schema
 _postgres_app = None  # what the tests' sessions use - the plain role under RLS, as in production
@@ -111,6 +138,8 @@ def client():
         name="Test Platform Admin",
         role=UserRole.platform_admin,
     )
+    # after the admins: tests that take "the first user" of the tenant mean the admin
+    add_field_engineers(db, tenant.id)
     db.commit()
     default_user_id = default_user.id
     db.close()

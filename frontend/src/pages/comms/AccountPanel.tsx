@@ -3,38 +3,8 @@ import { commsApi } from "../../api/client";
 import { useIntentRefresh, useWorkspace } from "../../workspace";
 import { BTN, Chip, Empty, Panel } from "../fieldservice/ui";
 import { money } from "../fieldservice/style";
-import type { AccountView, TreeNode } from "./types";
-
-const CLASS_LABEL: Record<string, string> = {
-  customer: "Customer", service: "Service", billing: "Billing", service_aggregator: "Service aggregator", billing_aggregator: "Billing aggregator",
-};
-const CLASS_TONE: Record<string, "sky" | "emerald" | "violet" | "amber" | "slate"> = {
-  customer: "sky", service: "emerald", billing: "violet", service_aggregator: "emerald", billing_aggregator: "violet",
-};
-
-function Tree({ node, current, depth = 0 }: { node: TreeNode; current: number; depth?: number }) {
-  return (
-    <li>
-      <div className={`flex flex-wrap items-center gap-2 rounded-lg px-2 py-1.5 ${node.party_id === current ? "bg-sky-500/10" : ""}`} style={{ marginLeft: depth * 16 }}>
-        <span className="text-slate-600">{depth ? "└" : "●"}</span>
-        <span className={`text-sm ${node.party_id === current ? "font-semibold text-sky-200" : "text-slate-200"}`}>{node.name}</span>
-        <Chip tone={CLASS_TONE[node.account_class] ?? "slate"}>{CLASS_LABEL[node.account_class] ?? node.account_class}</Chip>
-        {!node.good_standing && <Chip tone="red">blocked</Chip>}
-        {node.site && <span className="text-[11px] text-slate-500">{node.site}</span>}
-        <span className="ml-auto text-[11px] text-slate-500">
-          {node.rollup_services} service{node.rollup_services === 1 ? "" : "s"} · {money(node.rollup_balance)}
-        </span>
-      </div>
-      {node.children.length > 0 && (
-        <ul>
-          {node.children.map((c) => (
-            <Tree key={c.party_id} node={c} current={current} depth={depth + 1} />
-          ))}
-        </ul>
-      )}
-    </li>
-  );
-}
+import AccountHierarchy from "./AccountHierarchy";
+import type { AccountView } from "./types";
 
 const PROFILE_TITLES: Record<string, string> = {
   exemption: "Exemption", financial: "Financial", site: "Site", statement: "Statement", customer: "Customer", fraud: "Fraud thresholds",
@@ -58,25 +28,10 @@ export default function AccountPanel({ partyId, name }: { partyId: number; name:
   const loyalty = view.loyalty;
   return (
     <div className="space-y-4">
+      <AccountHierarchy tree={view.hierarchy} current={partyId} />
+      {!view.account.good_standing && <p className="text-xs text-red-300">Blocked: {view.account.block_reason}</p>}
+
       <div className="grid gap-4 lg:grid-cols-2">
-        <Panel
-          title="Account hierarchy"
-          action={
-            <span className="flex gap-2">
-              {canRun("INT-72") ? <button type="button" className={BTN} onClick={() => runIntent("INT-72", { parent_id: partyId, account_class: "service" })}>
-                + Child account
-              </button> : null}
-              {canRun("INT-72") ? <button type="button" className={BTN} onClick={() => runIntent("INT-72", party)}>
-                Move / classify
-              </button> : null}
-            </span>
-          }
-        >
-          <ul className="space-y-0.5">
-            <Tree node={view.hierarchy} current={partyId} />
-          </ul>
-          {!view.account.good_standing && <p className="mt-2 text-xs text-red-300">Blocked: {view.account.block_reason}</p>}
-        </Panel>
         <Panel title="Loyalty" action={(canRun("INT-75") ? <button type="button" className={BTN} onClick={() => runIntent("INT-75", { ...party, profile_kind: "loyalty" })}>Re-score</button> : null)}>
           <div className="grid grid-cols-3 gap-3 text-center">
             <div>

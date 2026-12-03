@@ -3,10 +3,15 @@ import { omApi } from "../../api/client";
 import { useIntentRefresh, useWorkspace } from "../../workspace";
 import { BTN, BTN_DANGER, BTN_GO, BTN_PRIMARY, BTN_WARN, CARD, Chip, Empty, Panel, Tabs } from "../../pages/fieldservice/ui";
 import { fmtDate, fmtWhen, money } from "../../pages/fieldservice/style";
+import ConsumerJourney, { type Journey } from "./ConsumerJourney";
+import OrderMaterials from "../materials/OrderMaterials";
+import { lineTree } from "./lineTree";
 
 export interface OmLineView {
   id: number;
   line_number: number;
+  /** the line it sits under (a child product under its parent, as the product hierarchy has it) */
+  parent_id?: number | null;
   product_name: string;
   kind: string;
   price_type: string;
@@ -77,6 +82,8 @@ interface OrderView {
   history: { line_id: number; revision: number; field: string; old: string; new: string; at: string }[];
   recommendations: Recommendation[];
   next_steps: string[];
+  /** a consumer order on the eTOM journey (step by step) */
+  journey?: Journey | null;
 }
 interface QuoteView {
   quote_id: number;
@@ -136,11 +143,12 @@ function Lines({ lines }: { lines: OmLineView[] }) {
           </tr>
         </thead>
         <tbody className="divide-y divide-slate-800/70">
-          {lines.map((l) => (
+          {lineTree(lines).map(({ row: l, depth, number }) => (
             <tr key={l.id} className={l.action_code === "Delete" ? "text-slate-600 line-through" : "text-slate-300"}>
-              <td className="px-2 py-2 text-slate-500">{l.line_number}</td>
-              <td className="px-2 py-2">
-                <span className="font-semibold text-slate-100">{l.product_name}</span>
+              <td className="whitespace-nowrap px-2 py-2 text-slate-500">{number}</td>
+              <td className="px-2 py-2" style={depth > 1 ? { paddingLeft: `${0.5 + (depth - 1) * 1.25}rem` } : undefined}>
+                {depth > 1 && <span className="mr-1 text-slate-600" aria-hidden>└</span>}
+                <span className={depth > 1 ? "text-slate-200" : "font-semibold text-slate-100"}>{l.product_name}</span>
                 <span className="ml-1 text-[10px] text-slate-500">
                   {l.kind === "write_in" ? "write-in" : l.kind}
                   {l.main ? " · main" : ""}
@@ -264,6 +272,8 @@ export function OrderWorkbench({ orderId }: { orderId: number }) {
         )}
       </div>
 
+      {o.journey && <ConsumerJourney journey={o.journey} />}
+      <OrderMaterials orderId={o.order_id} />
       <Totals t={o.totals} />
       <Issues issues={o.issues} />
 

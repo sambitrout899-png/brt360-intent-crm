@@ -23,10 +23,21 @@ def build_int18_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         if opportunity is None:
             raise ValueError(f"Opportunity {opportunity_id} not found")
         on_presales_path = opportunity.stage == OpportunityStage.in_feasibility
-        config = opportunity.config
-        assessment = feasibility_service.run_assessment(
-            db, tenant_id, opportunity_id, locator or (config.site_address if config is not None else None) or ""
-        )
+        # the site is the opportunity's own (or its customer's address) - typed only to check somewhere else
+        from app.crm_core import comm_mobile
+
+        mobile = comm_mobile.opportunity_site_free(db, tenant_id, opportunity)
+        if mobile:
+            site = ""  # a mobile product installs nothing - no site is checked or kept
+        else:
+            site = " ".join(str(locator).split()).strip(" ,") or feasibility_service.opportunity_site(db, tenant_id, opportunity)[0]
+        if site and opportunity.config is None:
+            from app.models.crm import OpportunityConfig
+
+            opportunity.config = OpportunityConfig(opportunity_id=opportunity.id)
+        if site and not (opportunity.config.site_address or "").strip():
+            opportunity.config.site_address = site[:300]  # kept: the quote, order and fulfilment use the same site
+        assessment = feasibility_service.run_assessment(db, tenant_id, opportunity_id, site, site_free=mobile)
         event_bus.publish(
             db,
             execution_id,
@@ -37,6 +48,7 @@ def build_int18_steps(db: Session, tenant_id: int, execution_id: int, entities: 
             "opportunity_id": opportunity_id,
             "assessment_id": assessment.id,
             "outcome": assessment.outcome.value,
+            "site_address": site,
             "results": [
                 {"check_type_name": r.check_type_name, "outcome": r.outcome.value, "detail": r.detail}
                 for r in assessment.results

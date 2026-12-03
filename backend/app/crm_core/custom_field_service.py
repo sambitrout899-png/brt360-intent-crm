@@ -13,10 +13,17 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.db import cached
-from app.models.custom_fields import CustomFieldDefinition, CustomFieldValue
+from app.models.custom_fields import JOINED, CustomFieldDefinition, CustomFieldValue
 
 _TRUE = {"true", "yes", "y", "1", "on"}
 _FALSE = {"false", "no", "n", "0", "off"}
+
+# a text field's character rule: (what it accepts, the check) - spaces are allowed between words
+CHAR_TYPES: dict[str, tuple[str, Any]] = {
+    "letters": ("letters", lambda s: all(c.isalpha() or c in " .'-" for c in s)),
+    "digits": ("digits", lambda s: s.isdigit()),
+    "alphanumeric": ("letters and digits", lambda s: all(c.isalnum() or c in " -" for c in s)),
+}
 
 
 def list_definitions(db: Session, tenant_id: int, entity_type: str, active_only: bool = True) -> list[CustomFieldDefinition]:
@@ -51,17 +58,35 @@ def allowed_values(defn: CustomFieldDefinition) -> list[str]:
 
 def coerce(defn: CustomFieldDefinition, raw: Any) -> str | None:
     """Validates raw input and returns its canonical stored text."""
+    if defn.data_type == JOINED:
+        from app.crm_core import joined_fields
+
+        raise ValueError(f"{defn.label or defn.key} is shown from a related record ({joined_fields.describe(defn)}) - change it there")
     if raw is None or (isinstance(raw, str) and raw.strip() == ""):
         if defn.required:
             raise ValueError(f"Custom field '{defn.key}' is required")
         return None
     text = str(raw).strip()
+    name = defn.label or defn.key
     if defn.data_type == "number":
         try:
             number = float(text)
         except ValueError:
             raise ValueError(f"Custom field '{defn.key}' must be a number, got '{text}'")
+        low, high = getattr(defn, "min_value", None), getattr(defn, "max_value", None)
+        if low is not None and number < low:
+            raise ValueError(f"{name} must be at least {low:g}")
+        if high is not None and number > high:
+            raise ValueError(f"{name} must be at most {high:g}")
         return str(int(number)) if number.is_integer() else str(number)
+    if defn.data_type in ("text", "textarea"):
+        limit = getattr(defn, "max_length", None)
+        if limit and len(text) > limit:
+            raise ValueError(f"{name} can be at most {limit} characters (got {len(text)})")
+        kind = getattr(defn, "char_type", None)
+        if kind and not CHAR_TYPES.get(kind, (None, lambda _s: True))[1](text):
+            raise ValueError(f"{name} accepts {CHAR_TYPES[kind][0]} only")
+        return text
     if defn.data_type == "boolean":
         lowered = text.lower()
         if lowered in _TRUE:
@@ -85,6 +110,12 @@ def coerce(defn: CustomFieldDefinition, raw: Any) -> str | None:
         if match is None:
             raise ValueError(f"Custom field '{defn.key}' must be one of: {', '.join(options)} (got '{text}')")
         return match
+    if defn.data_type in ("email", "phone"):
+        from app.crm_core import contact_format  # the one rule for contact details
+
+        problem = contact_format.email_problem(text) if defn.data_type == "email" else contact_format.phone_problem(text)
+        if problem:
+            raise ValueError(f"Custom field '{defn.key}' {problem}")
     return text
 
 
@@ -117,10 +148,24 @@ def get_values(db: Session, tenant_id: int, entity_type: str, entity_id: int) ->
         )
     }
     values: dict[str, Any] = {}
+    joined = []
     for defn in definitions:
+        if defn.data_type == JOINED:
+            joined.append(defn)
+            continue
         raw = stored.get(defn.id, defn.default_value)
         values[defn.key] = typed(defn, raw)
+    if joined:
+        # read through the record's links each time - a parent's or grandparent's field (crm_core/joined_fields.py)
+        from app.crm_core import joined_fields
+
+        values.update(joined_fields.values_of(db, tenant_id, entity_type, entity_id, joined))
     return values
+
+
+def is_stored(defn: CustomFieldDefinition) -> bool:
+    """False for a joined field - it shows a related record's value and keeps none of its own."""
+    return defn.data_type != JOINED
 
 
 def set_value(db: Session, tenant_id: int, entity_type: str, entity_id: int, defn: CustomFieldDefinition, raw: Any) -> Any:

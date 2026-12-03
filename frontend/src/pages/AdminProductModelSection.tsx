@@ -24,6 +24,7 @@ import { INPUT_CLS } from "../components/intent/intentUi";
 import { ModelLifecycle, ProductClassesPanel } from "./AdminModelLifecycle";
 import InheritancePanel from "../components/products/InheritancePanel";
 import PriceFormulaBuilder from "../components/products/PriceFormulaBuilder";
+import PriceSheetPanel from "../components/products/PriceSheetPanel";
 import ModelGuidancePanel from "../components/products/ModelGuidancePanel";
 import ProductPictureView from "../components/products/ProductPictureView";
 import { applyProductDesign, catalogProduct, planProductDesign, type ProductPicture } from "../api/client";
@@ -32,6 +33,8 @@ import { useIntentRefresh } from "../workspace";
 
 const clean = (e: unknown) => String((e as Error).message).replace(/^\d+ [^:]*: /, "").replace(/^\{"detail":"(.*)"\}$/, "$1");
 const REFERENCE_TYPES = ["IP Address", "Place", "Logical Device", "Physical Device", "Device Interface", "Port", "VLAN", "Location", "Site", "Circuit"];
+const OP_WORDS: Record<string, string> = { eq: "is", ne: "is not", gt: "is more than", gte: "is at least", lt: "is less than", lte: "is at most", any: "is set" };
+
 const RULE_HELP: Record<string, { title: string; what: string; examples: string[] }> = {
   eligibility: {
     title: "Eligibility",
@@ -84,9 +87,19 @@ function attrDraft(a: ModelAttribute | null, component: string | null): AttrDraf
     domain: a.min !== null || a.max !== null ? "range" : a.reference_type ? "reference" : yesno ? "yesno" : a.values.length ? "values" : "text",
     values: a.values.join(", "), min: a.min?.toString() ?? "", max: a.max?.toString() ?? "", unit: a.unit ?? "", reference_type: a.reference_type ?? "IP Address",
     default: a.default ?? "", description: a.description ?? "", at_installation: a.capture_stage === "installation",
-    impacts: a.price_impacts.map((i) => `${i.value}: ${i.type === "per_unit" ? `${i.amount} each` : `${i.amount >= 0 ? "+" : ""}${i.amount}${i.type === "percent" ? "%" : ""}`}`).join("; "),
+    impacts: a.price_impacts
+      .map((i) => `${i.value}: ${i.type === "per_unit" ? `${i.amount} each` : `${i.amount >= 0 ? "+" : ""}${i.amount}${i.type === "percent" ? "%" : ""}`}${i.charge === "one_time" ? " one-time" : ""}`)
+      .join("; "),
   };
 }
+
+// "Fiber: +500", "DSL: -10%", "*: 2 each", "Router: +999 one-time" - "+499 per month" is a monthly price, never per unit (as the server reads it)
+const TIME = "(?:month|mo|year|yr|annum|week|day|quarter)s?\\b";
+const IMPACT_RE = new RegExp(
+  `^(.+?)\\s*[:=]\\s*([+-])?\\s*(?:₹|rs\\.?|inr)?\\s*(\\d[\\d,]*(?:\\.\\d+)?)\\s*(%)?\\s*(each|per\\s+(?!${TIME})\\w+)?\\s*` +
+    `(?:(one[- ]?time|once|setup|nrc|one[- ]?off)|monthly|mrc|(?:a|per|/)\\s*${TIME})?\\s*$`,
+  "i",
+);
 
 function parseImpacts(text: string) {
   return text
@@ -94,11 +107,22 @@ function parseImpacts(text: string) {
     .map((p) => p.trim())
     .filter(Boolean)
     .map((p) => {
-      const m = /^(.+?)\s*[:=]\s*([+-])?\s*(\d[\d,]*(?:\.\d+)?)\s*(%)?\s*(each|per\s+\w+)?$/i.exec(p);
-      if (!m) throw new Error(`Price impact "${p}" - write it like "Fiber: +500", "DSL: -10%" or "*: 2 each"`);
+      const m = IMPACT_RE.exec(p);
+      if (!m) throw new Error(`Price impact "${p}" - write it like "Fiber: +500", "DSL: -10%", "*: 2 each" or "Router: +999 one-time"`);
       const amount = Number(m[3].replace(/,/g, "")) * (m[2] === "-" ? -1 : 1);
-      return { value: m[1].trim(), type: m[5] ? "per_unit" : m[4] ? "percent" : "flat", amount };
+      return { value: m[1].trim(), type: m[5] ? "per_unit" : m[4] ? "percent" : "flat", amount, charge: m[6] ? "one_time" : "recurring" };
     });
+}
+
+/** How many prices a product has - base, each priced child product, each option price, each formula. */
+function pricePoints(t: ProductTree): number {
+  let n = 1 + t.rules.filter((r) => r.rule_type === "price").length + t.attributes.reduce((s, a) => s + (a.affects_price ? a.price_impacts.length : 0), 0);
+  const walk = (c: ModelComponent) => {
+    n += (c.price ? 1 : 0) + c.attributes.reduce((s, a) => s + (a.affects_price ? a.price_impacts.length : 0), 0);
+    c.children.forEach(walk);
+  };
+  t.children.forEach(walk);
+  return n;
 }
 
 function AttributeEditor({ draft, product, onDone, onCancel }: { draft: AttrDraft; product: string; onDone: (t: ProductTree, msg: string) => void; onCancel: () => void }) {
@@ -597,8 +621,8 @@ export default function AdminProductModelSection() {
               <div className="flex gap-1 border-b border-slate-800">
                 {(["overview", "structure", "pricing", "rules", "lifecycle"] as const).map((t) => (
                   <button key={t} type="button" onClick={() => setTab(t)} className={`px-3 py-1.5 text-sm font-semibold ${tab === t ? "border-b-2 border-sky-500 text-sky-400" : "text-slate-400"}`}>
-                    {t === "overview" ? "Overview" : t === "structure" ? "Hierarchy" : t === "pricing" ? `Pricing (${tree.rules.filter((r) => r.rule_type === "price").length})`
-                      : t === "rules" ? `Rules (${tree.rules.filter((r) => r.rule_type !== "price").length})` : "Configure & Release"}
+                    {t === "overview" ? "Overview" : t === "structure" ? "Hierarchy" : t === "pricing" ? `Pricing (${pricePoints(tree)})`
+                      : t === "rules" ? `Rules (${tree.rules.filter((r) => r.rule_type !== "price").length + (tree.attribute_rules ?? []).length})` : "Configure & Release"}
                   </button>
                 ))}
               </div>
@@ -687,12 +711,44 @@ export default function AdminProductModelSection() {
                 </div>
               )}
 
-              {tab === "pricing" && <PriceFormulaBuilder key={tree.name} product={tree.name} rules={tree.rules} onChanged={() => (open(tree.name), loadList())} />}
+              {tab === "pricing" && <PriceSheetPanel key={`sheet-${tree.name}`} product={tree.name} onChanged={() => (open(tree.name), loadList())} />}
+              {tab === "pricing" && (
+                <div className="space-y-1">
+                  <p className="pt-2 text-xs font-semibold uppercase tracking-wide text-slate-500">Price formulas - when a price depends on several choices</p>
+                  <PriceFormulaBuilder key={tree.name} product={tree.name} rules={tree.rules} onChanged={() => (open(tree.name), loadList())} />
+                </div>
+              )}
 
               {tab === "overview" && (picture ? <ProductPictureView p={picture} inModeller onChanged={() => open(tree.name)} /> : <p className="text-xs text-slate-500">Loading…</p>)}
 
               {tab === "lifecycle" && <ModelLifecycle key={tree.name} product={tree.name} onChanged={() => (open(tree.name), loadList())} />}
 
+              {tab === "rules" && (
+                <div className="space-y-2 rounded-xl border border-slate-800 p-3">
+                  <div>
+                    <p className="text-sm font-semibold text-slate-200">Attribute rules ({(tree.attribute_rules ?? []).length})</p>
+                    <p className="text-xs text-slate-500">
+                      "If one value is chosen, another value is required, must be or can't be …" - the configurator applies these too; an option they rule
+                      out is crossed out with the rule as the reason.
+                    </p>
+                  </div>
+                  {(tree.attribute_rules ?? []).map((r) => (
+                    <div key={r.id} className="flex items-start gap-2 rounded-lg border border-slate-800 px-3 py-2 text-xs">
+                      <p className="min-w-0 flex-1 text-slate-200">
+                        If {r.if_attribute} {OP_WORDS[r.operator] ?? r.operator} {r.if_value ?? ""}, then {r.then_attribute}{" "}
+                        {r.effect === "required" ? "is required" : r.effect === "requires" ? `must be ${r.then_value}` : `can't be ${r.then_value}`}
+                        {r.message ? <span className="text-slate-500"> · says "{r.message}"</span> : null}
+                      </p>
+                      <button type="button" title="Remove this rule"
+                        onClick={() => applyProductDesign(tree.name, [{ op: "remove_rule", id: r.id }]).then(() => (open(tree.name), loadList())).catch((e) => setError(clean(e)))}
+                        className="text-slate-500 hover:text-red-400">
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                  {(tree.attribute_rules ?? []).length === 0 && <p className="text-xs text-slate-500">None. Add them in plain English on the Hierarchy tab (e.g. "if Contract is 12 months then Static IP can't be 32").</p>}
+                </div>
+              )}
               {tab === "rules" &&
                 (["eligibility", "compatibility", "constraint"] as const).map((type) => (
                   <div key={type} className="space-y-2 rounded-xl border border-slate-800 p-3">

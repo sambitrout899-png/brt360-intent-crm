@@ -15,8 +15,10 @@ const KIND: Record<string, { icon: string; label: string; tone: string }> = {
   kpi: { icon: "📈", label: "KPI", tone: "from-emerald-500/15 to-emerald-500/0 border-emerald-500/30 text-emerald-300" },
   prediction: { icon: "🔮", label: "Prediction", tone: "from-violet-500/15 to-violet-500/0 border-violet-500/30 text-violet-300" },
   record: { icon: "🗂️", label: "Record", tone: "from-amber-500/15 to-amber-500/0 border-amber-500/30 text-amber-300" },
+  people: { icon: "🧑‍💼", label: "People", tone: "from-cyan-500/15 to-cyan-500/0 border-cyan-500/30 text-cyan-300" },
   mywork: { icon: "📥", label: "Your work", tone: "from-teal-500/15 to-teal-500/0 border-teal-500/30 text-teal-300" },
   knowledge: { icon: "📚", label: "Telecom knowledge", tone: "from-indigo-500/15 to-indigo-500/0 border-indigo-500/30 text-indigo-300" },
+  leads: { icon: "🎯", label: "Lead insights", tone: "from-amber-500/15 to-amber-500/0 border-amber-500/30 text-amber-300" },
   ai: { icon: "✨", label: "AI analyst", tone: "from-fuchsia-500/15 to-fuchsia-500/0 border-fuchsia-500/30 text-fuchsia-300" },
   hello: { icon: "👋", label: "Hello", tone: "from-sky-500/15 to-sky-500/0 border-sky-500/30 text-sky-300" },
 };
@@ -34,9 +36,16 @@ function cell(v: unknown, fmt?: string | null): string {
 export default function InsightAnswer({ insight, onAsk }: { insight: AssistantInsight; onAsk: (question: string) => void }) {
   const ws = useContext(WorkspaceContext);
   const [rows, setRows] = useState(12);
+  const [chips, setChips] = useState(12);
   const kind = KIND[insight.kind] ?? KIND.data;
   const chart = insight.chart && insight.chart.labels.length > 1 ? insight.chart : null;
   const openable = (t: string): t is EntityType => (ENTITY_TYPES as readonly string[]).includes(t);
+  // a list answer: each table row is a record and opens it
+  const rowType = insight.table?.record_type && openable(insight.table.record_type) && ws ? (insight.table.record_type as EntityType) : null;
+  const rowIds = insight.table?.ids ?? [];
+  const records = insight.records ?? [];
+  // the table already lists every record (and opens each) - the chips then only need the first few
+  const chipCap = rowType ? Math.min(chips, 12) : chips;
 
   return (
     <div className="space-y-4">
@@ -67,11 +76,24 @@ export default function InsightAnswer({ insight, onAsk }: { insight: AssistantIn
             )}
           </div>
         )}
+        {insight.advice && insight.advice.length > 0 && (
+          <div className="border-t border-slate-800/80 bg-slate-950/20 px-5 py-4">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-400">💡 What I'd do</p>
+            <ul className="mt-2 space-y-1.5 text-sm leading-relaxed text-slate-200">
+              {insight.advice.map((a, i) => (
+                <li key={i} className="flex gap-2">
+                  <span className="mt-0.5 text-xs font-semibold text-slate-500">{i + 1}.</span>
+                  <span>{a}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </article>
 
-      {insight.records && insight.records.length > 0 && (
+      {records.length > 0 && (
         <div className="flex flex-wrap gap-2">
-          {insight.records.slice(0, 12).map((r) => {
+          {records.slice(0, chipCap).map((r) => {
             const canOpen = ws && openable(r.type);
             return (
               <button key={`${r.type}-${r.id}`} type="button" disabled={!canOpen}
@@ -83,6 +105,13 @@ export default function InsightAnswer({ insight, onAsk }: { insight: AssistantIn
               </button>
             );
           })}
+          {!rowType && records.length > chipCap && (
+            <button type="button" onClick={() => setChips(records.length)}
+              className="rounded-lg border border-dashed border-slate-700 px-3 py-1.5 text-xs font-semibold text-sky-300 hover:border-sky-500">
+              Show all {records.length}
+            </button>
+          )}
+          {rowType && records.length > chipCap && <span className="self-center text-xs text-slate-500">All {records.length} are in the table below - click a row to open it.</span>}
         </div>
       )}
 
@@ -91,18 +120,27 @@ export default function InsightAnswer({ insight, onAsk }: { insight: AssistantIn
           <div className="max-h-[420px] overflow-auto">
             <table className="w-full text-left text-xs">
               <thead className="sticky top-0 bg-slate-900 text-[11px] uppercase tracking-wide text-slate-500">
-                <tr>{insight.table.columns.map((c) => <th key={c.key} className="whitespace-nowrap px-3 py-2 font-semibold">{c.label}</th>)}</tr>
+                <tr>
+                  {insight.table.columns.map((c) => <th key={c.key} className="whitespace-nowrap px-3 py-2 font-semibold">{c.label}</th>)}
+                  {rowType && <th className="px-3 py-2" />}
+                </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/80">
-                {insight.table.rows.slice(0, rows).map((r, i) => (
-                  <tr key={i} className="hover:bg-slate-800/40">
-                    {insight.table!.columns.map((c) => (
-                      <td key={c.key} className={`whitespace-nowrap px-3 py-1.5 ${typeof r[c.key] === "number" ? "text-right tabular-nums text-slate-200" : "text-slate-300"}`}>
-                        {cell(r[c.key], c.fmt)}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
+                {insight.table.rows.slice(0, rows).map((r, i) => {
+                  const id = rowType ? rowIds[i] : undefined;
+                  const open = id !== undefined && rowType ? () => ws!.openRecord(rowType, id) : undefined;
+                  return (
+                    <tr key={i} onClick={open} title={open ? "Open this record" : undefined}
+                      className={`hover:bg-slate-800/40 ${open ? "cursor-pointer hover:text-sky-300" : ""}`}>
+                      {insight.table!.columns.map((c) => (
+                        <td key={c.key} className={`whitespace-nowrap px-3 py-1.5 ${typeof r[c.key] === "number" && c.key !== "id" ? "text-right tabular-nums text-slate-200" : "text-slate-300"}`}>
+                          {c.key === "id" && open ? <span className="font-semibold text-sky-300">#{String(r[c.key])}</span> : cell(r[c.key], c.fmt)}
+                        </td>
+                      ))}
+                      {open && <td className="px-3 py-1.5 text-right text-sky-400">Open ↗</td>}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

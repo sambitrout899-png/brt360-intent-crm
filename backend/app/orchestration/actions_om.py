@@ -192,6 +192,7 @@ def _resume(db: Session, tenant_id: int, e: dict[str, Any]) -> dict[str, Any]:
 
     order = om.order_of(db, tenant_id, e.get("order_id"))
     if abo_service.installed(order):
+        abo_service.order_based_refusal(db, tenant_id, order)  # resumed from its asset (INT-107, resume)
         if not any(a.status.value == "suspended" for a in abo_service.live_assets_of_order(db, tenant_id, order.id)):
             raise ValueError(f"The service of order {order.id} is not suspended - only a suspended service resumes")
         changes = abo_service.live_change_all(db, tenant_id, order, "resume")  # every suspended service of the order
@@ -202,8 +203,34 @@ def _resume(db: Session, tenant_id: int, e: dict[str, Any]) -> dict[str, Any]:
 
 
 def _track(db: Session, tenant_id: int, e: dict[str, Any]) -> dict[str, Any]:
+    """Track the order - and where a customer asking about an order revises it or raises a follow-on (an installed
+    service's other changes start from its asset). Shows the order's asset link (O -> A)."""
+    from app.crm_core import abo_service, ponr_service
+    from app.models.orders import OrderStatus
+
     order = om.order_of(db, tenant_id, e.get("order_id"))
-    return {"order_id": order.id, **om.track(db, tenant_id, order)}
+    out = {"order_id": order.id, **om.track(db, tenant_id, order)}
+    action, asset_id = abo_service.order_actions(db, tenant_id, [order.id]).get(order.id, (None, None))
+    out["order_type"] = action or {"new": "New", "change": "Change", "cancel": "Cancel", "suspend": "Suspend"}.get(order.order_type.value, order.order_type.value)
+    if asset_id:
+        out["asset_id"] = asset_id  # the asset this asset-based order changes
+    elif order.status == OrderStatus.completed:
+        try:
+            out["asset_ids"] = [a.id for a in abo_service.live_assets_of_order(db, tenant_id, order.id)]
+        except ValueError:
+            pass
+    past_ponr = ponr_service.has_reached_ponr(db, tenant_id, "order", order.status.value)
+    done = order.status in (OrderStatus.completed, OrderStatus.cancelled)
+    can: list[dict[str, str]] = []
+    if order.status != OrderStatus.cancelled:
+        if abo_service.change_of_order(db, tenant_id, order) is not None and not past_ponr:
+            can += [{"code": "INT-111", "label": "Revise this change order"}, {"code": "INT-110", "label": "Cancel this change order"}]
+        elif not done and not past_ponr and not asset_id:
+            can += [{"code": "INT-62", "label": "Revise this order"}]
+        if past_ponr or order.status == OrderStatus.completed:
+            can.append({"code": "INT-63", "label": "Raise a follow-on order"})
+    out["after_sales"] = can
+    return out
 
 
 BUILDERS: dict[str, Builder] = {

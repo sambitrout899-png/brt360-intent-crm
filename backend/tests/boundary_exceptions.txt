@@ -3,6 +3,8 @@
 # removing the crossing; never add one by hand - rerun
 #   python -m app.boundaries --write
 app.access -> intent
+app.analytics.role_dashboards -> bim
+app.analytics.role_dashboards -> intent
 app.c360.data -> flow
 app.crm_core.access_service -> crm
 app.crm_core.access_service -> metadata
@@ -20,6 +22,7 @@ app.crm_core.customer_overview -> flow
 app.crm_core.customer_overview -> telecom
 app.crm_core.dashboard_service -> intent
 app.crm_core.dashboard_service -> telecom
+app.crm_core.deal_revision -> flow
 app.crm_core.identity_service -> crm
 app.crm_core.identity_service -> telecom
 app.crm_core.inventory_service -> flow
@@ -37,7 +40,6 @@ app.crm_core.page_service -> flow
 app.crm_core.page_service -> intent
 app.crm_core.page_service -> product
 app.crm_core.process_service -> crm
-app.crm_core.process_service -> product
 app.crm_core.process_service -> telecom
 app.crm_core.product_config_service -> crm
 app.crm_core.product_config_service -> flow
@@ -137,22 +139,24 @@ app.orchestration.actions_l2q -> telecom
 app.orchestration.actions_lifecycle -> crm
 app.orchestration.actions_lifecycle -> flow
 app.orchestration.actions_lifecycle -> intent
-app.orchestration.actions_lifecycle -> product
 app.orchestration.actions_mobile -> intent
 app.orchestration.actions_o2a -> flow
 app.orchestration.actions_o2a -> intent
 app.orchestration.actions_offering_order -> intent
 app.orchestration.actions_om -> intent
 app.orchestration.actions_pages -> intent
+app.orchestration.actions_product_master -> intent
 app.orchestration.actions_prospect -> flow
 app.orchestration.actions_prospect -> intent
 app.orchestration.actions_prospect -> telecom
 app.orchestration.actions_records -> crm
 app.orchestration.actions_records -> intent
+app.orchestration.actions_revision -> intent
 app.orchestration.actions_sales -> flow
 app.orchestration.actions_sales -> intent
 app.orchestration.actions_sales -> telecom
 app.orchestration.actions_site -> intent
+app.orchestration.actions_svcops -> intent
 app.orchestration.actions_t2r -> intent
 app.orchestration.agent -> crm
 app.orchestration.assistant -> flow
@@ -162,9 +166,7 @@ app.orchestration.conflicts -> flow
 app.orchestration.conflicts -> telecom
 app.orchestration.flow_engine -> crm
 app.orchestration.flow_engine -> telecom
-app.orchestration.flow_parameters -> product
 app.orchestration.flow_schema -> crm
-app.orchestration.flow_schema -> product
 app.orchestration.fulfillment_ai -> intent
 app.orchestration.fulfillment_engine -> flow
 app.orchestration.fulfillment_engine -> intent

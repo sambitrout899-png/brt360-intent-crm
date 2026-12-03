@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { lookupRecords, notOfferedProducts, priceSelection, recordLifecycle, type NotOfferedProduct } from "../../api/client";
-import type { EntityType, PreparedField, PriceQuote, RecordLifecycle, RecordOption } from "../../api/types";
+import type { EntityType, PageProblems, PreparedField, PriceQuote, RecordLifecycle, RecordOption } from "../../api/types";
 import Configurator from "../configurator/Configurator";
 import PageDetailsInput from "../pages/PageFields";
 import { useWorkspace } from "../../workspace";
@@ -288,6 +288,11 @@ function AttributesEditor({ field, values, onChange }: { field: PreparedField; v
               {" "}= {(price.base_price ?? 0).toLocaleString()} ({price.price_source})
               {(price.lines ?? []).map((l) => ` ${l.amount >= 0 ? "+" : "−"} ${Math.abs(l.amount).toLocaleString()} ${l.label.split(":")[0]}`).join("")}
               {(price.total ?? 0) !== (price.configured_price ?? 0) && <> · total {(price.total ?? 0).toLocaleString()}</>}
+              {price.configuration_priced === false && (
+                <span className="mt-1 block text-[11px] text-amber-300/90">
+                  These choices don't change {offering}'s price - no price impacts are set for its attributes. Add them in Admin → Product Modeller (e.g. 1 Gbps +₹2,000).
+                </span>
+              )}
             </span>
           ) : (
             price.errors.map((e) => <p key={e} className="text-red-400">{e}</p>)
@@ -358,8 +363,9 @@ function InterestPicker({ field, items, chosen, onChange, partyId }: {
   const eligible = all.filter((o) => !reasons.has(o.value.toLowerCase()));
   const others = all.filter((o) => reasons.has(o.value.toLowerCase()));
   const visible = [...eligible, ...others.filter((o) => showOthers || chosen.has(o.value.toLowerCase()))];
+  // For now a lead takes one product of interest: picking one replaces the last (multi-product leads come in a later release)
   const toggle = (value: string, selected: boolean) =>
-    onChange(selected ? items.filter((item) => item.offering_name.toLowerCase() !== value.toLowerCase()) : [...items, { offering_name: value, quantity: 1 }]);
+    onChange(selected ? [] : [{ offering_name: value, quantity: 1 }]);
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap gap-2">
@@ -369,7 +375,8 @@ function InterestPicker({ field, items, chosen, onChange, partyId }: {
           return (
             <label key={option.value} title={reason ? `Not offered to this prospect: ${reason}` : option.hint}
               className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm ${selected ? "border-sky-500 bg-sky-500/15 text-sky-100" : reason ? "border-dashed border-amber-500/40 text-slate-400" : "border-slate-700 text-slate-300"}`}>
-              <input type="checkbox" checked={selected} className="accent-sky-500" onChange={() => toggle(option.value, selected)} />
+              <input type="radio" name={`${field.key}-interest`} checked={selected} className="accent-sky-500"
+                onChange={() => toggle(option.value, selected)} onClick={() => selected && toggle(option.value, true)} />
               {option.label}
               {reason && <span className="text-[11px] text-amber-300/80">not offered</span>}
             </label>
@@ -377,7 +384,7 @@ function InterestPicker({ field, items, chosen, onChange, partyId }: {
         })}
       </div>
       <p className="text-xs text-slate-400">
-        {all.length === 0 ? "No products in the catalog yet." : eligible.length === 0 && !showOthers ? "No products are offered to this prospect under the product rules." : `${items.length} selected`}
+        {all.length === 0 ? "No products in the catalog yet." : eligible.length === 0 && !showOthers ? "No products are offered to this prospect under the product rules." : items.length > 1 ? "Select a single product - a lead has one product of interest" : items.length ? "1 selected - a lead has one product of interest" : "Select one product"}
         {others.length > 0 && (
           <button type="button" onClick={() => setShowOthers(!showOthers)} className="ml-3 text-sky-400 hover:text-sky-300">
             {showOthers ? "Hide products not offered" : `Show ${others.length} product${others.length === 1 ? "" : "s"} not offered to this prospect`}
@@ -408,7 +415,10 @@ function ProductsInput({ field, onChange, partyId, segment, interestOnly = false
     )
     .filter((i) => i.offering_name);
   const chosen = new Set(items.map((i) => i.offering_name.toLowerCase()));
-  const left = field.options.filter((o) => !chosen.has(o.value.toLowerCase()));
+  const [search, setSearch] = useState("");
+  const all = field.options.filter((o) => !chosen.has(o.value.toLowerCase()));
+  const needle = search.trim().toLowerCase();
+  const left = needle ? all.filter((o) => `${o.label} ${o.hint ?? ""}`.toLowerCase().includes(needle)) : all;
   if (interestOnly) return <InterestPicker field={field} items={items} chosen={chosen} onChange={onChange} partyId={partyId} />;
   return (
     <div className="space-y-2">
@@ -428,8 +438,18 @@ function ProductsInput({ field, onChange, partyId, segment, interestOnly = false
           </button>
         </div>
       ))}
-      {left.length > 0 ? (
-        <div className="flex flex-wrap gap-1.5">
+      {all.length > 10 && (
+        <input
+          type="search"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder={`Find a product (${all.length})…`}
+          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+        />
+      )}
+      {needle && left.length === 0 && <p className="text-xs text-slate-500">No product matches “{search}”.</p>}
+      {all.length > 0 ? (
+        <div className="flex max-h-56 flex-wrap gap-1.5 overflow-y-auto pr-1">
           {left.map((o) => (
             <button
               key={o.value}
@@ -492,11 +512,14 @@ export default function FieldInput({
   intentCode,
   values,
   onChange,
+  pageProblems,
 }: {
   field: PreparedField;
   intentCode: string;
   values: Record<string, unknown>;
   onChange: (value: unknown) => void;
+  /** a page field: the problems with the page's own fields, shown under each of them */
+  pageProblems?: PageProblems;
 }) {
   const value = field.value;
   const [unlocked, setUnlocked] = useState(false);
@@ -631,7 +654,8 @@ export default function FieldInput({
       }
       const { details: _ignored, ...outer } = values;
       void _ignored;
-      control = <PageDetailsInput entity={entity} segment={segment} partyId={partyId} value={value} outer={outer} onChange={onChange} />;
+      control = <PageDetailsInput entity={entity} segment={segment} partyId={partyId} value={value} outer={outer} onChange={onChange}
+        problems={pageProblems} hide={field.hide_keys} />;
       break;
     }
     default:

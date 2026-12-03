@@ -103,7 +103,8 @@ def _attribute_out(row: OfferingAttribute, components: dict[int, dict[str, Any]]
         "help": row.help,
         "visible_when": loads(row.visible_when_json) or None,
         "sequence": row.sequence,
-        "price_impacts": [{"value": i.value, "type": i.impact_type, "amount": i.amount} for i in row.price_impacts],
+        "price_impacts": [{"value": i.value, "type": i.impact_type, "amount": i.amount, "charge": i.charge or "recurring"}
+                          for i in row.price_impacts],
         "capture_stage": row.capture_stage or "sales",
     }
 
@@ -199,7 +200,7 @@ def _merge(parent: dict[str, Any], row: OfferingAttribute, child: dict[str, Any]
         out["affects_provisioning"] = bool(row.affects_provisioning)
     mine = {_key(i["value"]): i for i in child["price_impacts"]}
     impacts = [mine.pop(_key(i["value"]), i) for i in parent.get("price_impacts", [])] + list(mine.values())
-    out["price_impacts"] = [i for i in impacts if i["value"] == "*" or not keys or _key(i["value"]) in keys]
+    out["price_impacts"] = [i for i in impacts if i["value"] == "*" or not keys or _key(i["value"]) in keys or band(i["value"]) is not None]
     out.update(id=row.id, sequence=row.sequence, overrides=parent_level, class_values=parent_values)
     out.pop("inherited_from", None)
     return out
@@ -409,6 +410,85 @@ def in_unit(value: Any, unit: str | None) -> float | None:
     return number
 
 
+def magnitude(value: Any, unit: str | None = None) -> float | None:
+    """A value as a comparable number: a rate in any unit ('1 Gbps', '100 Mbps', '512 kbps') on one scale -
+    so '1 Gbps' is more than '500 Mbps' whatever the attribute's own unit (a plain number is taken in the
+    attribute's unit); anything else, its number. None = not a number."""
+    m = re.match(r"^\s*(-?\d[\d,]*(?:\.\d+)?)\s*([a-zA-Z/]*)\s*$", str(value))
+    if not m:
+        return _num(value)
+    number = float(m.group(1).replace(",", ""))
+    given = m.group(2).lower() or (unit or "").lower().replace("(", "").replace(")", "")
+    if given in _RATE:
+        steps = {1 / 1000: -1, 1: 0, 1000: 1, 1_000_000: 2}
+        return number * (1024 ** steps[_RATE[given]])  # in kbps, 1024 per step - as in_unit counts
+    return number
+
+
+_BAND = re.compile(r"^\s*(?:(?P<lo>\d[\d,]*(?:\.\d+)?)\s*(?P<lo_u>[a-zA-Z/]*)\s*(?:-|–|to)\s*(?P<hi>\d[\d,]*(?:\.\d+)?)\s*(?P<hi_u>[a-zA-Z/]*)"
+                   r"|(?P<min>\d[\d,]*(?:\.\d+)?)\s*(?P<min_u>[a-zA-Z/]*)\s*\+"
+                   r"|(?P<op>>=|<=|>|<|≥|≤|over|above|from|up\s+to|under|below)\s*(?P<n>\d[\d,]*(?:\.\d+)?)\s*(?P<n_u>[a-zA-Z/]*))\s*$", re.I)
+
+
+def band(text: Any) -> tuple[str, str, str] | None:
+    """A price band an impact names instead of one option: ('100', '200', unit), ('301', '', unit) for '301+'
+    / '>= 301', ('', '100', unit) for 'up to 100'. None = an ordinary option name."""
+    m = _BAND.match(str(text or ""))
+    if not m:
+        return None
+    if m.group("lo"):
+        return m.group("lo"), m.group("hi"), m.group("hi_u") or m.group("lo_u") or ""
+    if m.group("min"):
+        return m.group("min"), "", m.group("min_u") or ""
+    op = m.group("op").lower().replace(" ", "")
+    n, u = m.group("n"), m.group("n_u") or ""
+    if op in (">", "over", "above"):
+        return f">{n}", "", u
+    if op in (">=", "≥", "from"):
+        return n, "", u
+    if op in ("<", "under", "below"):
+        return "", f"<{n}", u
+    return "", n, u  # <=, ≤, up to
+
+
+def _usual_unit(options: list[Any] | None) -> str:
+    """The unit most of an attribute's options are in ('Mbps' for 100 Mbps ... 500 Mbps, 1 Gbps)."""
+    units = [m.group(1) for o in options or [] if (m := re.match(r"^\s*-?\d[\d,]*(?:\.\d+)?\s*([a-zA-Z/]+)\s*$", str(o)))]
+    return max(set(units), key=units.count) if units else ""
+
+
+def impact_applies(impact_value: Any, value: Any, unit: str | None = None, options: list[Any] | None = None) -> bool:
+    """Whether a price impact applies to the chosen value: '*' (any value), the option's own name - or a band
+    the value falls in ('100-200: +10%' applies to '200 Mbps'). A band's bounds without a unit are in the
+    attribute's unit, else the unit its options are mostly in, else the value's own."""
+    if impact_value == "*":
+        return True
+    if _key(impact_value) == _key(value):
+        return True
+    b = band(impact_value)
+    if b is None or value in (None, ""):
+        return False
+    m = re.match(r"^\s*-?\d[\d,]*(?:\.\d+)?\s*([a-zA-Z/]*)\s*$", str(value))
+    if not m:
+        return False
+    own_unit = b[2] or unit or _usual_unit(options) or m.group(1) or ""
+    actual = magnitude(value, unit)
+    if actual is None:
+        return False
+    lo, hi = b[0], b[1]
+    if lo:
+        strict = lo.startswith(">")
+        bound = magnitude(f"{lo.lstrip('>')} {own_unit}".strip(), unit)
+        if bound is None or (actual <= bound if strict else actual < bound):
+            return False
+    if hi:
+        strict = hi.startswith("<")
+        bound = magnitude(f"{hi.lstrip('<')} {own_unit}".strip(), unit)
+        if bound is None or (actual >= bound if strict else actual > bound):
+            return False
+    return True
+
+
 def _visible(attr: dict[str, Any], chosen: dict[str, Any], design: dict[str, Any] | None = None) -> bool:
     if attr.get("component") and design is not None and component_qty(design, chosen, attr["component"]) == 0:
         return False
@@ -533,12 +613,13 @@ def _normalize(attrs: list[dict[str, Any]], raw: Any, kind: str, designed: bool,
     return out
 
 
-def _compare(op: str, actual: Any, expected: Any) -> bool:
+def _compare(op: str, actual: Any, expected: Any, unit: str | None = None) -> bool:
+    """An attribute rule's test. More / less than compares the values with their units ('1 Gbps' > '100 Mbps')."""
     if op == "any":
         return actual not in (None, "")
     if actual in (None, ""):
         return False
-    a, b = _num(actual), _num(expected)
+    a, b = magnitude(actual, unit), magnitude(expected, unit)
     if op in ("gt", "gte", "lt", "lte") and a is not None and b is not None:
         return {"gt": a > b, "gte": a >= b, "lt": a < b, "lte": a <= b}[op]
     same = _key(actual) == _key(expected)
@@ -564,7 +645,8 @@ def validate(design: dict[str, Any], pricing: dict[str, Any], technical: dict[st
             errors.append(f"{attr['name']} is required")
     for rule in design["rules"]:
         actual = next((v for k, v in chosen.items() if _key(k) == _key(rule["if_attribute"])), None)
-        if not _compare(rule["operator"], actual, rule["if_value"]):
+        source = _find(design["attributes"], rule["if_attribute"])
+        if not _compare(rule["operator"], actual, rule["if_value"], source.get("unit") if source else None):
             continue
         target = _find(design["attributes"], rule["then_attribute"])
         if target is not None and target["kind"] == "technical" and not require_technical:
@@ -580,7 +662,26 @@ def validate(design: dict[str, Any], pricing: dict[str, Any], technical: dict[st
         elif rule["effect"] == "excludes" and then is not None and _key(then) == _key(rule["then_value"]):
             errors.append(f"{rule['then_attribute']} can't be {rule['then_value']} when {why}")
     errors += constraint_errors(design, chosen, require_technical, installation)
+    if require_technical:
+        errors += irinn_errors(design, chosen)
     return errors
+
+
+_IP_BLOCK = re.compile(r"\b(?:ip(?:v4)?\s*(?:block|subnet|range)|static\s+ip\s+block|wan\s+ip\s+block)\b", re.I)
+_IRINN = re.compile(r"\b(?:irinn|ip\s+justification|justification\s+for\s+(?:the\s+)?ip)\b", re.I)
+IRINN_PREFIX = 28  # a /28 or larger IPv4 block is justified to IRINN (the Indian registry) - the reason kept with the order
+
+
+def irinn_errors(design: dict[str, Any], chosen: dict[str, Any]) -> list[str]:
+    """A /28 or larger IPv4 block needs its justification for the IRINN record - when the product carries a
+    justification attribute ("IP justification (IRINN)") it must be filled in."""
+    block = next((v for k, v in chosen.items() if _IP_BLOCK.search(str(k)) and re.fullmatch(r"\s*/?\s*\d{1,2}\s*", str(v or ""))), None)
+    if block is None or int(re.sub(r"\D", "", str(block))) > IRINN_PREFIX:
+        return []
+    why = next((a for a in design["attributes"] if _IRINN.search(a["name"])), None)
+    if why is None or (chosen.get(why["name"]) or "").strip():
+        return []
+    return [f"{why['name']} is required - a {str(block).strip()} IPv4 block is justified to IRINN (how many addresses are used, and for what)"]
 
 
 def resource_use(design: dict[str, Any], chosen: dict[str, Any]) -> dict[str, dict[str, float]]:
@@ -646,7 +747,7 @@ def test_condition(design: dict[str, Any], chosen: dict[str, Any], cond: dict[st
         return (_key(actual) in options) == (op == "in")
     if op in ("gt", "gte", "lt", "lte"):
         unit = attr.get("unit") if attr else None
-        a, b = in_unit(actual, unit), in_unit(expected, unit)
+        a, b = magnitude(actual, unit), magnitude(expected, unit)
         if a is None or b is None:
             return False
         return {"gt": a > b, "gte": a >= b, "lt": a < b, "lte": a <= b}[op]
@@ -683,46 +784,124 @@ def constraint_errors(design: dict[str, Any], chosen: dict[str, Any], require_te
     return list(dict.fromkeys(errors))
 
 
+def charge_of(raw: Any) -> str:
+    """'one_time' (setup, NRC, once) or 'recurring' (monthly, MRC - and anything unsaid: a price is monthly unless
+    it says otherwise, never silently left out)."""
+    text = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return "one_time" if text in ("one_time", "onetime", "once", "nrc", "setup", "one_off") else "recurring"
+
+
+def effective_qty(design: dict[str, Any], chosen: dict[str, Any], name: str | None) -> int:
+    """How many of a child product a configuration really holds, its parents counted: 2 packs inside a child
+    taken 3 times are 6. 0 = not chosen (nor is anything under it)."""
+    if not name:
+        return 1
+    comp = next((c for c in design.get("components", []) if _key(c["name"]) == _key(name)), None)
+    if comp is None:
+        return 0
+    own = component_qty(design, chosen, comp["name"])
+    if own <= 0:
+        return 0
+    return own * (effective_qty(design, chosen, comp["parent"]) if comp.get("parent") else 1)
+
+
+_QUANTITY = re.compile(r"^\s*-?\d[\d,]*(?:\.\d+)?\s*[a-zA-Z/]*\s*$")
+_NONE_WORDS = {"none", "no", "nil", "0", "-"}
+
+
+def quantity_list(options: list[Any] | None) -> bool:
+    """Options that are quantities ('1, 8, 16, 32' static IPs; 'None' allowed) - a price per unit multiplies them.
+    Options that are names ('Up to 100 Mbps', 'Gold') are priced option by option."""
+    real = [str(o).strip() for o in options or [] if str(o).strip()]
+    return all(_QUANTITY.match(o) or o.lower() in _NONE_WORDS for o in real)
+
+
+def per_unit_count(attr: dict[str, Any], value: Any) -> float | None:
+    """The number a per-unit price multiplies: the number the seller entered or picked, in the attribute's unit.
+    An option that is a name ('Up to 100 Mbps') is no quantity - such a list is priced option by option - so None."""
+    if not quantity_list(attr.get("values")):
+        return None
+    if str(value).strip().lower() in _NONE_WORDS:
+        return 0.0
+    return in_unit(value, attr.get("unit"))
+
+
+def _priced(design: dict[str, Any], attr: dict[str, Any], chosen: dict[str, Any]) -> bool:
+    """An attribute's price counts only while it is on the configuration: its child product is chosen and its
+    'shown when' condition (on another pricing choice) holds."""
+    if attr.get("component") and effective_qty(design, chosen, attr["component"]) <= 0:
+        return False
+    cond = attr.get("visible_when") or {}
+    source = _find(design.get("attributes", []), cond.get("attribute") or "") if cond.get("attribute") else None
+    if source is None or source.get("kind") != "pricing":
+        return True
+    actual = next((v for k, v in chosen.items() if _key(k) == _key(cond["attribute"])), None)
+    return actual is not None and _key(actual) == _key(cond.get("equals", ""))
+
+
+def _line(lines: list[dict[str, Any]], label: str, unit: float, qty: int, charge: str, source: str, how: str) -> float:
+    amount = round(unit * qty, 2)
+    if not amount:
+        return 0.0
+    one_time = charge == "one_time"
+    lines.append({"label": f"{label}{f' x {qty}' if qty > 1 else ''}{' (one-time)' if one_time else ''}", "amount": amount,
+                  **({"one_time": True} if one_time else {}), "source": source, "qty": qty, "unit_amount": round(unit, 2), "how": how})
+    return 0.0 if one_time else amount
+
+
 def price(base: float, design: dict[str, Any], pricing: dict[str, Any]) -> tuple[float, list[dict[str, Any]]]:
-    """Base price plus every chosen value's impact: flat add-ons, a % of the
-    base, or an amount per unit of a numeric value."""
+    """The price roll-up - the one every quote, order, change and the modeller's preview use:
+
+      monthly = base
+              + each chosen child product: its price x how many (its parents counted)
+              + each chosen option's price, while it is on the configuration (its child product chosen):
+                    flat      the amount
+                    percent   % of what the attribute belongs to - the product's base, or its child product's price
+                    per unit  the amount x the number entered (only an attribute the seller types a number into)
+                x how many of its child product there are
+              + price formulas
+    Every price is monthly unless it is one-time; one-time lines are listed and kept out of the monthly total."""
     lines: list[dict[str, Any]] = []
     total = base
+    unit_price: dict[str, float] = {}  # a child product's own price - what a % on its attributes is of
     for comp in design.get("components", []):
-        if comp.get("slot"):
-            product = slot_product(comp, next((v for k, v in pricing.items() if _key(k) == _key(comp["name"])), None))
-            if product and component_qty(design, pricing, comp["name"]) > 0 and product["price"]:
-                lines.append({"label": f"{comp['name']}: {product['name']}", "amount": round(product["price"], 2)})
-                total += product["price"]
-            continue
-        if not comp["charge_type"] or not comp["price"]:
-            continue
-        qty = component_qty(design, pricing, comp["name"])
+        qty = effective_qty(design, pricing, comp["name"])
         if qty <= 0:
             continue
-        amount = round(comp["price"] * qty, 2)
-        if comp["charge_type"] == "one_time":
-            lines.append({"label": f"{comp['name']}{f' x {qty}' if qty > 1 else ''} (one-time)", "amount": amount, "one_time": True})
+        charge = charge_of(comp.get("charge_type"))
+        if comp.get("slot"):
+            product = slot_product(comp, next((v for k, v in pricing.items() if _key(k) == _key(comp["name"])), None))
+            if product is None:
+                continue
+            unit, label = float(product.get("price") or 0), f"{comp['name']}: {product['name']}"
         else:
-            lines.append({"label": f"{comp['name']}{f' x {qty}' if qty > 1 else ''}", "amount": amount})
-            total += amount
+            unit, label = float(comp.get("price") or 0), comp["name"]
+        unit_price[_key(comp["name"])] = unit
+        total += _line(lines, label, unit, qty, charge, "child", f"{unit:g} each")
     for attr in design["attributes"]:
-        if attr["kind"] != "pricing" or attr["name"] not in pricing:
+        if attr["kind"] != "pricing" or attr["name"] not in pricing or not _priced(design, attr, pricing):
             continue
         value = pricing[attr["name"]]
+        qty = effective_qty(design, pricing, attr.get("component"))
+        of, of_name = (unit_price.get(_key(attr["component"]), 0.0), attr["component"]) if attr.get("component") else (base, "base price")
         for impact in attr["price_impacts"]:
-            if impact["value"] != "*" and _key(impact["value"]) != _key(value):
+            if not impact_applies(impact["value"], value, attr.get("unit"), attr.get("values")):
                 continue
+            amount = float(impact["amount"] or 0)
             if impact["type"] == "percent":
-                amount = round(base * impact["amount"] / 100, 2)
+                unit, how = of * amount / 100, f"{amount:+g}% of {of_name} ({of:g})"
             elif impact["type"] == "per_unit":
-                units = in_unit(value, attr.get("unit")) if attr.get("unit") else None
-                amount = round((units if units is not None else (_num(value) or 0)) * impact["amount"], 2)
+                count = per_unit_count(attr, value)
+                if impact["value"] != "*" and attr.get("values"):
+                    # "100 Mbps: 1499 each" on a list (a sheet import) is that option's price - never 100 x 1499
+                    unit, how = amount, f"{amount:+g}"
+                elif count is None:
+                    continue  # one "per unit" price for a whole list means nothing - the price check flags it
+                else:
+                    unit, how = count * amount, f"{count:g} x {amount:g}"
             else:
-                amount = round(impact["amount"], 2)
-            if amount:
-                lines.append({"label": f"{attr['name']}: {value}", "amount": amount})
-                total += amount
+                unit, how = amount, f"{amount:+g}"
+            total += _line(lines, f"{attr['name']}: {value}", unit, qty, charge_of(impact.get("charge")), "attribute", how)
     # price formulas (price_formula.py) - impacts worked out of several attributes / child products
     total = price_formula.apply(design, pricing, base, total, lines)
     return round(total, 2), lines
@@ -1060,12 +1239,19 @@ def _upsert_attribute(db: Session, tenant_id: int, offering_name: str, op: dict[
         row.description = op["description"] or None
     if op.get("price_impacts") is not None:
         impacts = []
+        options = values or _split_values(row.allowed_values) or _split_values(definition.allowed_values)
         for impact in op["price_impacts"]:
             impact_type = str(impact.get("type") or "flat")
             if impact_type not in IMPACT_TYPES:
                 raise ValueError(f"{name}: price impact type is one of {', '.join(IMPACT_TYPES)}")
+            if impact_type == "per_unit" and options and not quantity_list(options):
+                # a list is priced option by option - x the number in an option's name ('Up to 100 Mbps' -> 100 x) is never meant
+                if str(impact.get("value") or "*") == "*":
+                    raise ValueError(f"{name}: a price per unit is for a number the seller types - {name} is a list "
+                                     f"({', '.join(options[:6])}); give each option its own price")
+                impact_type = "flat"  # "100 Mbps: 1499 each" - that option's price
             impacts.append(AttributePriceImpact(value=str(impact.get("value") or "*"), impact_type=impact_type,
-                                                amount=float(impact.get("amount") or 0)))
+                                                amount=float(impact.get("amount") or 0), charge=charge_of(impact.get("charge"))))
         row.price_impacts.clear()
         db.flush()  # old impacts go before the new ones arrive (one per value)
         row.price_impacts.extend(impacts)
@@ -1117,7 +1303,8 @@ Return JSON: {"ops": [...], "reply": "one sentence"}. Operations:
 {"op":"upsert_attribute","name":str,"kind":"pricing"|"technical","data_type":"enum"|"number"|"string"|"boolean",
  "unit":str|null,"values":[str],"required":bool,"default":str|null,"help":str|null,
  "visible_when":{"attribute":str,"equals":str}|null,
- "price_impacts":[{"value":str ("*" = any value),"type":"flat"|"percent"|"per_unit","amount":number}]}
+ "price_impacts":[{"value":str ("*" = any value),"type":"flat"|"percent"|"per_unit" (per_unit only on a number - no values list),
+   "amount":number,"charge":"recurring"|"one_time"}]}
 {"op":"remove_attribute","name":str}
 {"op":"add_rule","if_attribute":str,"operator":"eq"|"ne"|"gt"|"gte"|"lt"|"lte"|"any","if_value":str|null,
  "then_attribute":str,"effect":"required"|"requires"|"excludes","then_value":str|null}
@@ -1126,7 +1313,9 @@ technical attributes are what network provisioning needs (VLAN, CPE, IP block, p
 Only include fields the user stated or that clearly follow. Keep names as the user wrote them."""
 
 _IMPACT = re.compile(r"^(?P<value>.+?)\s*[\(\[@]?\s*(?P<sign>[+-])\s*(?:rs\.?|inr|₹)?\s*(?P<num>\d[\d,]*(?:\.\d+)?)\s*(?P<pct>%)?\s*[\)\]]?$", re.I)
-_PER_UNIT = re.compile(r"(?:₹|rs\.?|inr)?\s*(?P<num>\d[\d,]*(?:\.\d+)?)\s*(?:each|per\s+(?:unit|ip|site|line|user|port|\w+))", re.I)
+# "50 each", "50 per user" - but "499 per month" is a monthly price, not 499 per unit
+_PER_UNIT = re.compile(r"(?:₹|rs\.?|inr)?\s*(?P<num>\d[\d,]*(?:\.\d+)?)\s*(?:each|per\s+(?!(?:month|mo|year|yr|annum|week|day|quarter)s?\b)"
+                       r"(?:unit|ip|site|line|user|port|\w+))", re.I)
 _RULE = re.compile(
     r"^if\s+(?P<a>.+?)\s+(?:is|=|==)\s+(?P<av>.+?)\s*(?:,|then)\s*(?:then\s+)?(?P<b>.+?)\s+"
     r"(?:(?P<req>is\s+required|is\s+mandatory|required|mandatory)|(?P<neg>must\s+not\s+be|cannot\s+be|can't\s+be|is\s+not)\s+(?P<nv>.+)|"
@@ -1406,7 +1595,10 @@ def _templates(offering: ProductOffering, lines: set[str]) -> list[dict[str, Any
         technical("VLAN ID", data_type="number", required=True),
         technical("CPE type", ["Cisco", "Huawei", "Juniper"], required=True),
         technical("Handoff interface", ["Copper RJ45", "Fiber SFP"], required=True),
-        technical("IP block", ["/30", "/29", "/28"]),
+        # a larger block adds its monthly charge; a /28 is justified to IRINN (irinn_errors)
+        pricing("IP block", ["/30", "/29", "/28"], [{"value": "/29", "type": "flat", "amount": unit * 4}, {"value": "/28", "type": "flat", "amount": unit * 12}],
+                default="/30"),
+        technical("IP justification (IRINN)"),
         technical("Circuit ID"),
     ]
 

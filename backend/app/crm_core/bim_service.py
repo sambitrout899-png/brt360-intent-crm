@@ -312,6 +312,11 @@ def load_row(db: Session, tenant_id: int, spec: Spec, row: dict[str, Any], mode:
             errors.append(f"{ref} {ref_code} is not a {model.__tablename__.rstrip('s')} of this organization")
         else:
             values[attr] = target.id
+    if spec.model is Party:
+        from app.crm_core import contact_format
+
+        errors += contact_format.check({k: values[k] for k in ("name", "phone", "email") if values.get(k)},
+                                       segment=page_service.segment_of(row.get("segment")))
     owner_id = actor_id
     if _str(row.get("owner_brt_id")):
         owner = _find(db, User, _str(row["owner_brt_id"]).upper())
@@ -363,15 +368,19 @@ def load_row(db: Session, tenant_id: int, spec: Spec, row: dict[str, Any], mode:
         if _str(row.get("account_status")):
             process_service.party_profile(obj, create=True).account_status = _str(row["account_status"]).lower()
     if spec.model is Lead and _str(row.get("products")):
+        from app.orchestration import actions_prospect
+
+        wanted = actions_prospect.one_lead_product(_products(row["products"]))
         db.query(LeadProduct).filter(LeadProduct.lead_id == obj.id).delete()
-        for position, (name, qty) in enumerate(_products(row["products"])):
+        for position, (name, qty) in enumerate(wanted):
             db.add(LeadProduct(lead_id=obj.id, offering_name=name, quantity=qty, position=position))
-        if not obj.interested_offering_name:
-            obj.interested_offering_name = _products(row["products"])[0][0]
+        if wanted and (actions_prospect.LEAD_SINGLE_PRODUCT or not obj.interested_offering_name):
+            obj.interested_offering_name = wanted[0][0]
     if spec.entity_type:
         defs = {d.key: d for d in custom_field_service.list_definitions(db, tenant_id, spec.entity_type)}
         for k, v in custom.items():
-            if k in defs and (_str(v) is not None or status == "updated"):
+            # a joined field comes from a related record - an export's column of it is not loaded back
+            if k in defs and custom_field_service.is_stored(defs[k]) and (_str(v) is not None or status == "updated"):
                 custom_field_service.set_value(db, tenant_id, spec.entity_type, obj.id, defs[k], _str(v))
     if spec.entity_type:
         _record_owner(db, tenant_id, spec.entity_type, obj.id, owner_id, new=status == "inserted")

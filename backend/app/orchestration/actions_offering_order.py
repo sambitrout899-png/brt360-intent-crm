@@ -35,8 +35,10 @@ def build_int106_steps(db: Session, tenant_id: int, execution_id: int, entities:
         if quantity < 1:
             raise ValueError("Quantity must be a positive whole number")
         values = {"party_id": party.id, "offering_name": offering.name, "quantity": quantity, "order_mode": mode}
-        if entities.get("service_account_id"):
-            values["service_account_id"] = entities["service_account_id"]
+        # where it is installed, who pays, on which billing profile (the account hierarchy)
+        for key in ("service_account_id", "service_account_party_id", "billing_account_party_id", "billing_profile_id"):
+            if entities.get(key):
+                values[key] = entities[key]
         if mode == "interactive" and entities.get("submit_for_provisioning") is not True:
             values.update({k: entities[k] for k in ("pricing_attributes", "technical_attributes", "requested_discount_pct") if k in entities})
             return {"party_id": party.id, "offering_name": offering.name, "status": "awaiting_configuration",

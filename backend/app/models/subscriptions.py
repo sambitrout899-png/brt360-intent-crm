@@ -95,7 +95,7 @@ class LicensingSettings(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     currencies: Mapped[list | None] = mapped_column(JSON, nullable=True)  # ["INR", "USD"]
-    default_currency: Mapped[str] = mapped_column(String(3), default="INR")
+    default_currency: Mapped[str] = mapped_column(String(3), default="USD")
     tax_name: Mapped[str] = mapped_column(String(30), default="GST")
     tax_pct: Mapped[float] = mapped_column(Float, default=18.0)
     grace_days: Mapped[int] = mapped_column(Integer, default=15)
@@ -105,6 +105,8 @@ class LicensingSettings(Base):
     seller_address: Mapped[str] = mapped_column(Text, default="")
     seller_tax_id: Mapped[str] = mapped_column(String(60), default="")
     payment_terms_days: Mapped[int] = mapped_column(Integer, default=30)
+    # support: this % of a contract's subscription charges (after its discount), charged with them - 15% by default
+    support_pct: Mapped[float | None] = mapped_column(Float, nullable=True, default=15.0)
     updated_at: Mapped[dt.datetime] = mapped_column(default=utcnow, onupdate=utcnow)
 
 
@@ -115,7 +117,7 @@ class TenantSubscription(Base):
     tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"), unique=True)
     edition_code: Mapped[str | None] = mapped_column(String(60), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="trial")  # SUBSCRIPTION_STATUSES
-    currency: Mapped[str] = mapped_column(String(3), default="INR")
+    currency: Mapped[str] = mapped_column(String(3), default="USD")
     billing_cycle: Mapped[str] = mapped_column(String(10), default="annual")  # BILLING_CYCLES
     term_months: Mapped[int] = mapped_column(Integer, default=12)
     term_start: Mapped[dt.date | None] = mapped_column(Date, nullable=True)
@@ -124,6 +126,7 @@ class TenantSubscription(Base):
     auto_renew: Mapped[bool] = mapped_column(Boolean, default=True)
     discount_pct: Mapped[float] = mapped_column(Float, default=0.0)  # on the whole contract, after line discounts
     tax_pct: Mapped[float | None] = mapped_column(Float, nullable=True)  # None = the platform's
+    support_pct: Mapped[float | None] = mapped_column(Float, nullable=True)  # None = the platform's (15%)
     grace_days: Mapped[int | None] = mapped_column(Integer, nullable=True)  # None = the platform's
     auto_assign_seats: Mapped[bool] = mapped_column(Boolean, default=True)  # new users get a free seat of each per-user product
     contract_ref: Mapped[str] = mapped_column(String(80), default="")

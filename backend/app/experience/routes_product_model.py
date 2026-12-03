@@ -397,6 +397,56 @@ class FormulaCheckIn(BaseModel):
     use_ai: bool = True
 
 
+class PriceSheetIn(BaseModel):
+    base: float | None = None
+    components: list[dict[str, Any]] = []
+    attributes: list[dict[str, Any]] = []
+
+
+class PriceTryIn(BaseModel):
+    picks: dict[str, Any] = {}
+
+
+@admin_router.get("/{name}/price-sheet")
+def price_sheet(name: str, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
+    """Every price of the product (base, child products, option prices, formulas), what's wrong with them, and the
+    roll-up of its default configuration - the same roll-up quotes and orders use."""
+    from app.crm_core import product_price_sheet
+
+    try:
+        return product_price_sheet.sheet(db, tenant_id, _root(db, tenant_id, name))
+    except ValueError as exc:
+        raise _bad(exc)
+
+
+@admin_router.post("/{name}/price-sheet/try")
+def price_sheet_try(name: str, payload: PriceTryIn, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
+    """The roll-up of a configuration picked on the sheet."""
+    from app.crm_core import product_price_sheet
+
+    root = _root(db, tenant_id, name)
+    design = config.schema(db, tenant_id, root, workspace=True)
+    try:
+        return product_price_sheet.example(db, tenant_id, root, design, product_price_sheet._base(db, tenant_id, root), payload.picks)
+    except ValueError as exc:
+        raise _bad(exc)
+
+
+@admin_router.put("/{name}/price-sheet")
+def save_price_sheet(name: str, payload: PriceSheetIn, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
+    """Prices and fixes, all or nothing."""
+    from app.crm_core import product_price_sheet
+
+    root = _root(db, tenant_id, name)
+    try:
+        changes = product_price_sheet.save(db, tenant_id, root, payload.model_dump())
+    except (ValueError, KeyError) as exc:
+        db.rollback()
+        raise _bad(exc)
+    db.commit()
+    return {"changes": changes, "sheet": product_price_sheet.sheet(db, tenant_id, root)}
+
+
 @admin_router.get("/{name}/price-formulas/vocabulary")
 def formula_vocabulary(name: str, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
     """What a formula of this product can use - for the builder's palette."""
@@ -480,4 +530,102 @@ def toggle_rule(rule_id: int, active: bool, db: Session = Depends(get_db), tenan
 @admin_router.delete("/rules/{rule_id}", status_code=204)
 def delete_rule(rule_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> None:
     db.delete(_rule(db, tenant_id, rule_id))
+    db.commit()
+
+
+# ---------------------------------------------------------------- features and pictures (crm_core/product_content.py)
+
+
+class FeatureIn(BaseModel):
+    title: str = Field(default="", max_length=500)
+    detail: str = Field(default="", max_length=5000)
+
+
+class FeaturesIn(BaseModel):
+    features: list[FeatureIn] = Field(default_factory=list, max_length=100)
+
+
+class ImageIn(BaseModel):
+    file_name: str = Field(default="picture", max_length=200)
+    content_base64: str = Field(min_length=4, max_length=3_000_000)  # ~2 MB once decoded
+    caption: str = Field(default="", max_length=300)
+
+
+class ImageUpdate(BaseModel):
+    caption: str | None = Field(default=None, max_length=300)
+    is_primary: bool | None = None
+
+
+@router.get("/products/{name}/images/{image_id}")
+def product_image(name: str, image_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> Response:
+    from app.crm_core import product_content
+
+    img = product_content.image(db, tenant_id, name, image_id)
+    if img is None:
+        raise HTTPException(404, "Picture not found")
+    # a picture never changes (a new one gets a new id), so the browser may keep it
+    return Response(img.content, media_type=img.content_type,
+                    headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff",
+                             "Content-Disposition": "inline"})
+
+
+@admin_router.put("/{name}/features")
+def save_features(name: str, payload: FeaturesIn, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> list[dict[str, Any]]:
+    from app.crm_core import product_content
+
+    root = _root(db, tenant_id, name)
+    try:
+        rows = product_content.set_features(db, tenant_id, root, [f.model_dump() for f in payload.features])
+    except ValueError as exc:
+        db.rollback()
+        raise _bad(exc)
+    db.commit()
+    return [product_content.feature_out(f) for f in rows]
+
+
+@admin_router.post("/{name}/images")
+def add_image(name: str, payload: ImageIn, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id),
+              user=Depends(get_current_user)) -> dict[str, Any]:
+    from app.crm_core import product_content
+
+    root = _root(db, tenant_id, name)
+    try:
+        img = product_content.add_image(db, tenant_id, root, payload.file_name, payload.content_base64, payload.caption, user.id)
+    except ValueError as exc:
+        db.rollback()
+        raise _bad(exc)
+    db.commit()
+    return product_content.image_out(img)
+
+
+def _image(db: Session, tenant_id: int, name: str, image_id: int):
+    from app.crm_core import product_content
+
+    img = product_content.image(db, tenant_id, _root(db, tenant_id, name), image_id)
+    if img is None:
+        raise HTTPException(404, "Picture not found")
+    return img
+
+
+@admin_router.patch("/{name}/images/{image_id}")
+def update_image(name: str, image_id: int, payload: ImageUpdate, db: Session = Depends(get_db),
+                 tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
+    from app.crm_core import product_content
+
+    img = _image(db, tenant_id, name, image_id)
+    try:
+        product_content.update_image(db, tenant_id, img.product_name, img, payload.caption, payload.is_primary)
+    except ValueError as exc:
+        db.rollback()
+        raise _bad(exc)
+    db.commit()
+    return product_content.image_out(img)
+
+
+@admin_router.delete("/{name}/images/{image_id}", status_code=204)
+def delete_image(name: str, image_id: int, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> None:
+    from app.crm_core import product_content
+
+    img = _image(db, tenant_id, name, image_id)
+    product_content.delete_image(db, tenant_id, img.product_name, img)
     db.commit()

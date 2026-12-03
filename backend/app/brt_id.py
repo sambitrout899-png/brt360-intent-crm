@@ -43,7 +43,7 @@ PREFIXES: dict[str, str] = {
     "tenants": "TEN", "users": "USR", "parties": "PTY", "party_profiles": "PPR", "leads": "LEA", "opportunities": "OPP",
     "opportunity_configs": "OPC", "quotes": "QUO", "quote_items": "QIT", "orders": "ORD", "order_items": "OIT",
     "service_orders": "SOR", "service_accounts": "SAC", "billing_accounts": "BAC", "product_offerings": "PRD",
-    "product_specifications": "PSP", "work_orders": "WOR", "trouble_tickets": "TKT", "assets": "AST", "proposals": "PRP",
+    "product_specifications": "PSP", "product_features": "PFT", "product_images": "PIM","work_orders": "WOR", "trouble_tickets": "TKT", "assets": "AST", "proposals": "PRP",
     "price_lists": "PRL", "price_list_items": "PLI", "positions": "POS", "departments": "DEP", "approval_chain_templates": "APR",
     "approval_chain_instances": "APQ", "flow_definitions": "FLW", "intent_execution_logs": "IEX", "domain_events": "EVT",
     "bim_jobs": "BIJ", "bim_interfaces": "BIF", "bim_external_refs": "BXR", "page_layouts": "PGL", "validation_rules": "VRL",
@@ -71,9 +71,21 @@ PREFIXES: dict[str, str] = {
     "om_channel_interactions": "OCI", "function_map_versions": "FMV", "use_case_sets": "UCS",
     "change_workspaces": "CWS", "change_locks": "CLK", "change_revisions": "CRV", "change_releases": "REL",
     # the PDFs of a quote and their templates
-    "quote_documents": "QDC", "quote_document_templates": "QDT",
+    "quote_documents": "QDC", "quote_document_templates": "QDT", "quote_changes": "QCH",
+    "master_data_changes": "MDC",
+    "b2c_journeys": "CJY",
+    "campaigns": "CMP", "campaign_members": "CMM", "architecture_versions": "ARV", "portal_accounts": "PAC", "csr_interactions": "CSI",
+    "pm_items": "PMI", "pm_service_specs": "SSP", "pm_links": "SDL", "pm_publications": "PUB", "pm_sync": "PMS",
+    "pm_systems": "CSY", "pm_xrefs": "CXR", "pm_sync_runs": "SYR",
     # inventory
     "inv_item_types": "ITY", "inv_items": "ITM", "inv_relationships": "IRL", "inv_pools": "IPL", "inv_history": "IHS", "inv_reconcile_runs": "IRC",
+    # quote and order revisions
+    "deal_revisions": "RVN", "deal_revision_settings": "RVS",
+    "page_versions": "PGV",
+    # material management
+    "mm_materials": "MAT", "mm_locations": "MLC", "mm_stock": "MSK", "mm_serials": "MSN", "mm_movements": "MMV",
+    "mm_reservations": "MRS", "mm_product_materials": "MPM", "mm_vendors": "VND", "mm_purchase_orders": "MPO",
+    "mm_purchase_order_lines": "MPL", "mm_settings": "MSG", "mm_order_events": "MOE",
 }
 
 # The register of minted numbers.

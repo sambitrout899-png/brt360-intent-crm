@@ -9,6 +9,7 @@ across the codebase.
 
 from __future__ import annotations
 
+import contextlib
 import json
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -32,7 +33,7 @@ from app.intent_engine import (
 from app.models.auth import User, UserRole
 from app.models.intent_log import IntentExecutionLog
 from app import capabilities
-from app.orchestration import actions_lifecycle, conflicts, flow_engine, rehearsal
+from app.orchestration import actions_lifecycle, conflicts, flow_engine, journey_check, rehearsal
 from app.orchestration import fulfillment_engine as _fulfillment_engine
 from app.orchestration.orchestrator import SagaStep, run_saga
 from app.schemas.intent import (
@@ -238,7 +239,20 @@ def submit_intent(
     user: User = Depends(get_current_user),
     access: Access = Depends(get_access),
 ) -> IntentResponse:
-    return _handle(request, db, tenant_id, user, access)
+    return _handle(request, db, tenant_id, user, access, journey=True)
+
+
+def run_structured(db: Session, user: User, access: Access, code: str, entities: dict, text: str) -> dict:
+    """A page's change run as the intent it is (capabilities service "intents.run") - its result, or ValueError with
+    the intent's own reason when it did not run."""
+    request = IntentRequest(text=text, channel="agent", structured={"intent_type": code, "entities": entities})
+    response = _handle(request, db, access.tenant_id, user, access)
+    if response.status not in ("executed", "verification_failed"):
+        why = (response.error or {}).get("message") if response.error else None
+        if not why and response.missing_fields:
+            why = f"Fill in: {', '.join(response.missing_fields)}"
+        raise ValueError(why or response.summary or response.rationale or "It did not run")
+    return response.result or {}
 
 
 @router.post("/rehearse", response_model=IntentResponse)
@@ -255,7 +269,7 @@ def rehearse_intent(
     (see orchestration/rehearsal.py). Nothing persists, not even the audit
     log entry."""
     with rehearsal.capture(db) as rows:
-        response = _handle(request, db, tenant_id, user, access, rehearse=rows)
+        response = _handle(request, db, tenant_id, user, access, rehearse=rows, journey=True)
     db.rollback()
     response.intent_execution_id = 0
     response.rehearsal = True
@@ -286,7 +300,11 @@ def _handle(
     access: Access,
     rehearse: list | None = None,
     hold: bool = False,
+    journey: bool = False,
 ) -> IntentResponse:
+    """journey=True for an action someone runs on its own (POST /api/intents, /rehearse): it is checked against its
+    record's end-to-end journey first (orchestration/journey_check.py). An agent's plan step, a page's change and a
+    flow are already part of a journey and are not checked again."""
     log = audit.start_execution(db, tenant_id, request.text, channel=request.channel)
     log.user_id = user.id
 
@@ -404,13 +422,59 @@ def _handle(
             intent_icon=_icon(db, tenant_id, classification.intent_type),
         )
 
+    # 3b. End to end: an action run on its own is checked against its record's journey. Out of place it doesn't
+    # run - the user gets the journey to run instead; a business administrator may override, with consent.
+    check: dict | None = None
+    in_isolation = contextlib.nullcontext()
+    probe = None  # out of its journey, no override: tried first, kept back if it would go through
+    if journey and custom_flow is None:
+        try:
+            check = journey_check.assess(db, tenant_id, user, classification.intent_type, classification.entities)
+        except Exception:  # noqa: BLE001 - a check that can't be made never stops the action; its own checks still apply
+            check = None
+        if check is not None and not check["in_journey"]:
+            consent = request.journey_override
+            if consent is None or not consent.consent or not check["can_override"]:
+                # an action that refuses anyway says why in its own words (they point to the right action); only one
+                # that would go through - skipping the journey - is held back
+                probe = db.begin_nested()
+                in_isolation = rehearsal.capture(db)
+            else:
+                in_isolation = journey_check.override(db, tenant_id, user, check, consent.reason, log.id)
+                check = {**check, "overridden": True, "override_reason": consent.reason}
+
     # 4. Action Orchestrator
-    if custom_flow is not None:
-        core_steps = actions_lifecycle.build_custom_flow_steps(db, tenant_id, log.id, build_entities, custom_flow)
-    else:
-        core_steps = capabilities.step_builder(classification.intent_type)(db, tenant_id, log.id, build_entities)
-    saga_steps, collected = _compose_steps(db, tenant_id, log.id, classification.intent_type, build_entities, core_steps)
-    saga_result = run_saga(db, saga_steps)
+    with in_isolation:
+        if custom_flow is not None:
+            core_steps = actions_lifecycle.build_custom_flow_steps(db, tenant_id, log.id, build_entities, custom_flow)
+        else:
+            core_steps = capabilities.step_builder(classification.intent_type)(db, tenant_id, log.id, build_entities)
+        saga_steps, collected = _compose_steps(db, tenant_id, log.id, classification.intent_type, build_entities, core_steps)
+        saga_result = run_saga(db, saga_steps)
+    tried = journey_check.outcome_of_try(db, tenant_id, check) if probe is not None and saga_result.ok else None
+    if tried in ("along", "stayed"):
+        # along the tenant's own process (their automation moved it), or its stage untouched: it runs. The try sent
+        # nothing anywhere, so it is run again for real - with the journey as guidance
+        probe.rollback()
+        audit.complete(log, "retried")
+        again = _handle(request, db, tenant_id, user, access, rehearse=rehearse, hold=hold, journey=False)
+        again.journey = {**check, "in_journey": True, "issues": [], "steps": [], "can_override": False} if tried == "along" \
+            else {**check, "advice": True, "can_override": False, "steps": check["steps"]}
+        return again
+    if probe is not None:
+        if saga_result.ok:
+            probe.rollback()  # it would have gone through out of its journey - nothing of it is kept
+            audit.complete(log, "journey_check")
+            _settle(db, rehearse, hold)
+            return IntentResponse(
+                intent_execution_id=log.id, intent_type=classification.intent_type, entities=classification.entities,
+                confidence=reasoning_result.confidence, rationale=journey_check.message(check), status="journey_check", plan=[],
+                intent_label=intent_registry.requirements(db, tenant_id, classification.intent_type)[1],
+                intent_icon=_icon(db, tenant_id, classification.intent_type),
+                summary=f"Not run: {check['issues'][0]}", journey=check,
+            )
+        if probe.is_active:
+            probe.commit()  # it refused on its own (and undid itself): its own reason is the answer - with the journey
     # The lifecycle hook runs after every intent, but only belongs in the
     # visible plan when it actually recorded a state entry.
     saga_result.steps = [s for s in saga_result.steps if not (s["action"] == "lifecycle_sync" and not s["detail"])]
@@ -449,6 +513,7 @@ def _handle(
             intent_icon=_icon(db, tenant_id, classification.intent_type),
             summary=f"Nothing was changed: {saga_result.error}" + (f" (handled by: {', '.join(handled)})" if handled else ""),
             error=error,
+            journey=check,
             next_actions=[] if rehearse is not None else copilot.recovery(db, tenant_id, user, classification.intent_type,
                                                                           classification.entities, saga_result.error),
         )
@@ -477,7 +542,11 @@ def _handle(
         view["summary"] = impact["headline"]
         view["next_actions"] = []
         view["records"] = []  # what they'd point at was never kept
+    if check is not None and check.get("overridden"):
+        view["summary"] = (f"{view.get('summary') or ''} Run on its own by a business administrator's override "
+                           f"({check['override_reason']}).").strip()
     return IntentResponse(
+        journey=check,
         impact=impact,
         intent_execution_id=log.id,
         intent_type=classification.intent_type,

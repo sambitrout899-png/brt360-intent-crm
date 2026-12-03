@@ -145,6 +145,7 @@ export interface FsRequest {
   charges?: Charges;
   candidates?: Entitlement[];
   customer_assets?: { id: number; label: string }[];
+  mobile?: boolean;
 }
 
 export interface Candidate {

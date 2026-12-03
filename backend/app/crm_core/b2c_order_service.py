@@ -12,14 +12,20 @@
            feasible -> submitted and booked; not -> held with the reason
       -> fulfilment (INT-25 onwards: installation, testing, acceptance, billing)
 
-No Presales hand-off (INT-38) and no opportunity feasibility (INT-18). B2C
+No opportunity, so no INT-38 / INT-18 - but an order that installs a fixed-line
+service (or a change that alters how one is built: relocation, product / speed
+change) waits for Presales' feasibility check on the order itself, as B2B fixed
+line does (INT-159; the Functional Map's "presales_check" switch on B2C New
+Connect, on by default; mobile-only orders never go to Presales). B2C
 orders arrive on many channels - IVR, a retail sales point, a store visit,
 WhatsApp, SMS, USSD, web, app, call centre - and one order can start on one
 and continue on another: every touch is kept on the order's timeline
 (OmChannelInteraction, INT-105).
 
-Per tenant switch (cm_settings "b2c_journey"): direct_order defaults ON - the
-vanilla process; switched off, B2C prospects may take the lead path again.
+The sales path (direct order, the vanilla process, or the lead path) is set in
+the Functional Map - process "B2C New Connect" in a map version (function_map.
+PROCESS_OPTIONS) - and goes live when the version is activated. The order rules
+(auto-submit, installation address, channels) are cm_settings "b2c_journey".
 """
 from __future__ import annotations
 
@@ -62,10 +68,21 @@ def settings(db: Session, tenant_id: int) -> dict[str, Any]:
     if isinstance(stored, dict):
         out.update({k: v for k, v in stored.items() if k in DEFAULTS})
     out["channels"] = [c for c in out["channels"] if c in CHANNELS] or list(CHANNELS)
+    out["direct_order"], out["path_from"] = path_source(db, tenant_id)
+    out["presales_check"] = presales_check(db, tenant_id)  # the Functional Map's - shown, changed there
     return out
 
 
+PATH_IN_MAP = ("The B2C sales path is set in the Functional Map - process “B2C New Connect” in a map version; "
+               "it goes live when that version is activated")
+
+
 def save(db: Session, tenant_id: int, data: dict[str, Any]) -> dict[str, Any]:
+    if "direct_order" in data and bool(data["direct_order"]) != direct(db, tenant_id):
+        raise ValueError(PATH_IN_MAP)
+    if "presales_check" in data and data["presales_check"] != presales_check(db, tenant_id):
+        raise ValueError(PATH_IN_MAP.replace("The B2C sales path is", "Whether B2C fixed-line orders go to Presales is"))
+    data = {k: v for k, v in data.items() if k not in ("direct_order", "presales_check", "path_from")}
     unknown = [k for k in data if k not in DEFAULTS]
     if unknown:
         raise ValueError(f"Unknown setting(s): {', '.join(unknown)}")
@@ -81,14 +98,35 @@ def save(db: Session, tenant_id: int, data: dict[str, Any]) -> dict[str, Any]:
         current = json.loads(row.data_json or "{}")
     except ValueError:
         current = {}
-    current[KEY] = {**settings(db, tenant_id), **data}
+    before = current.get(KEY) if isinstance(current.get(KEY), dict) else {}
+    keep = {k: v for k, v in settings(db, tenant_id).items() if k in DEFAULTS and k != "direct_order"}
+    # the sales path is the map's now - a choice saved here earlier is kept only as the fallback (path_source)
+    current[KEY] = {**keep, **data, **({"direct_order": before["direct_order"]} if "direct_order" in before else {})}
     row.data_json = json.dumps(current)
     db.flush()
     return settings(db, tenant_id)
 
 
+def path_source(db: Session, tenant_id: int) -> tuple[bool, str]:
+    """(direct order?, where that comes from): "map" - the Functional Map in use sets the B2C sales path;
+    "earlier" - a choice saved here before the map governed it; "default" - BRT's vanilla direct order."""
+    from app import capabilities
+
+    path = capabilities.service("map.process_option")(db, tenant_id, "b2c", "sales_path")
+    if path is not None:
+        return path == "direct", "map"
+    row = _row(db, tenant_id)
+    try:
+        stored = (json.loads(row.data_json or "{}").get(KEY) or {}) if row else {}
+    except ValueError:
+        stored = {}
+    if isinstance(stored, dict) and "direct_order" in stored:
+        return bool(stored["direct_order"]), "earlier"
+    return True, "default"
+
+
 def direct(db: Session, tenant_id: int) -> bool:
-    return bool(settings(db, tenant_id)["direct_order"])
+    return path_source(db, tenant_id)[0]
 
 
 # ---------------------------------------------------------------- who is B2C
@@ -211,8 +249,6 @@ def place_order(db: Session, tenant_id: int, entities: dict[str, Any], execution
         raise ValueError(f"{party.name} is not a B2C customer - business customers go through lead, opportunity and quote")
     channel = channel_of(entities.get("order_channel") or entities.get("channel_name") or "store", db, tenant_id)
     address = str(entities.get("installation_address") or entities.get("address") or "").strip()
-    if not address and conf["require_installation_address"]:
-        raise ValueError("Give the installation address - the Order Module checks service feasibility there")
     wanted = _products(entities)
     if not wanted:
         raise ValueError("Which product(s) does the customer want?")
@@ -220,10 +256,19 @@ def place_order(db: Session, tenant_id: int, entities: dict[str, Any], execution
     others = [(n, q) for n, q in wanted if (n, q) not in services]
     if not services:
         raise ValueError("Add at least one service from the catalog (equipment such as a router can come with it)")
+    from app.crm_core import b2c_journey
+
+    if b2c_journey.guided(db, tenant_id) and str(entities.get("order_journey") or "") != "one_step":  # bulk ordering asks for one step
+        # the eTOM consumer order journey (Functional Map: B2C New Connect, "Order journey: step by step"): the order is
+        # raised now; configuration, approval, feasibility, reservation, payment, activation and shipping follow as steps
+        return b2c_journey.capture(db, tenant_id, party, channel, address, services, others, entities)
     # mobile plans are activated by the mobile activation (number and SIM from inventory, live at once - no installation visit)
     from app.crm_core import comm_mobile
 
     plans = [(n, q) for n, q in services if comm_mobile.product_kind(db, tenant_id, comm_mobile.offering_of(db, tenant_id, n)) == "plan"]
+    # an installation address only for what is installed - a mobile plan (prepaid or postpaid) has none (CRM-BUG-011)
+    if not address and conf["require_installation_address"] and len(plans) < len(services):
+        raise ValueError("Give the installation address - the Order Module checks service feasibility there")
     for n, _ in plans:
         prof = comm_mobile.plan_of(db, tenant_id, n, party=party)
         if prof["payment_type"] == "prepaid" and prof["price"] > 0 and not entities.get("initial_recharge"):
@@ -252,10 +297,13 @@ def place_order(db: Session, tenant_id: int, entities: dict[str, Any], execution
         unit, _ = product_config.base_price(db, tenant_id, price_list, off, qty)
         priced.append((off, qty, round(float(unit or 0), 2)))
     offering = priced[0][0]
-    billing_account = order_adapter.get_or_create_billing_account(db, tenant_id, party.id)
-    service_account = account_service.get_or_create_service_account(db, tenant_id, billing_account.id, f"{offering.name} Service")
+    from app.crm_core import account_hierarchy
+
+    accounts = account_hierarchy.resolve(db, tenant_id, party, entities, f"{offering.name} Service")
+    service_account = accounts.service_account
     order = order_adapter.create_order(db, tenant_id=tenant_id, party_id=party.id, service_account_id=service_account.id, quote_id=None,
                                        order_type=OrderType.new, monthly_price=round(sum(unit * qty for _, qty, unit in priced), 2))
+    account_hierarchy.stamp(order, accounts)
     for off, qty, unit in priced:
         item = order_adapter.add_order_item(db, order.id, off.id, qty)
         if len(priced) > 1:  # each service carries its own price (one service: the order's price is its price)
@@ -280,6 +328,15 @@ def place_order(db: Session, tenant_id: int, entities: dict[str, Any], execution
     if mobile:  # a mixed order: its mobile plans are live already, the rest goes through fulfilment
         out["mobile_lines"] = [l for m in mobile for l in m["lines"]]
         out["mobile_orders"] = [o for m in mobile for o in m["orders"]]
+    if feas["outcome"] != "failed" and needs_presales(db, tenant_id, [off.name for off, _, _ in priced]):
+        # a fixed-line service is installed: Presales checks it, as for B2B fixed line - the order waits, then is
+        # submitted when they mark it feasible (Presales check on an order, INT-159)
+        out.update(to_presales(db, tenant_id, order, f"new connect at {address or 'the customer address'}"))
+        out["feasibility"] = "presales"
+        record(db, tenant_id, channel, "sent_to_presales", party.id, order.id, note="Presales feasibility check", user_id=actor)
+        out["note"] = (f"Order {d.order_number} is with Presales for a feasibility check (a fixed-line service is installed) - "
+                       "it is submitted once they mark it feasible")
+        return out
     if feas["outcome"] != "passed":
         why = "; ".join(feas["reasons"])[:200]
         om.hold(db, tenant_id, order, "hold", ("Not feasible: " if feas["outcome"] == "failed" else "Waiting for feasibility: ") + why)
@@ -302,6 +359,181 @@ def place_order(db: Session, tenant_id: int, entities: dict[str, Any], execution
         out["om_status"] = d.om_status
     out["totals"] = om.totals(db, tenant_id, "order", order)
     return out
+
+
+def mark_consumer_order(order, discount_pct: float | None = None) -> None:
+    """The order's profile: a B2C order (and the discount asked for) - what approvals and fulfilment read."""
+    from app.crm_core import process_service
+
+    profile = process_service.order_profile(order, create=True)
+    profile.segment = "B2C"
+    if discount_pct is not None:
+        profile.requested_discount_pct = discount_pct
+
+
+# ---------------------------------------------------------------- Presales check on a B2C order (INT-159)
+
+PRESALES_HOLD = "Waiting for Presales: feasibility check"
+TECHNICAL_CHANGES = ("relocate", "product_change", "modify")  # what can change how an installed service is built
+
+
+def presales_check(db: Session, tenant_id: int) -> str:
+    """The Functional Map's switch on B2C New Connect: "installed" (fixed-line orders and technical changes go to
+    Presales first - BRT's default) or "off"."""
+    from app import capabilities
+
+    return capabilities.service("map.process_option")(db, tenant_id, "b2c", "presales_check") or "installed"
+
+
+def needs_presales(db: Session, tenant_id: int, product_names: list[str]) -> bool:
+    """A B2C order installs something (fixed line, fibre, broadband - anything but mobile) and the map sends those to Presales."""
+    from app.crm_core import comm_mobile
+
+    names = [n for n in product_names if n]
+    return bool(names) and presales_check(db, tenant_id) == "installed" and not comm_mobile.site_free(db, tenant_id, names)
+
+
+def change_needs_presales(db: Session, tenant_id: int, operation: str, out: dict[str, Any], values: dict[str, Any]) -> bool:
+    """A B2C change to an installed service that changes how it is built: a relocation, a move to another installed
+    product, a modify that changes a technical attribute (access medium, technology ...) or a component that affects
+    provisioning. A modify of a commercial option (a speed / bandwidth, a quantity, a price) is not a new build - it
+    goes straight to fulfilment, which changes the service in the network."""
+    if operation not in TECHNICAL_CHANGES:
+        return False
+    if operation == "modify" and not _changes_the_build(db, out):
+        return False
+    return needs_presales(db, tenant_id, [str(out.get("offering_name") or "")])
+
+
+def _changes_the_build(db: Session, out: dict[str, Any]) -> bool:
+    """Does a modify change a technical attribute or a provisioning component of the installed service (its delta)?"""
+    from app.crm_core import product_config_service as pc
+    from app.models.fulfillment import Asset
+
+    change = out.get("delta") or {}
+    asset = db.get(Asset, int(out["asset_id"])) if out.get("asset_id") else None
+    design = (json.loads(asset.instance_json or "{}") if asset is not None else {}).get("definition") or {}
+    technical = {pc._key(a["name"]) for a in design.get("attributes", []) if a.get("kind") == "technical"}
+    provisioning = {pc._key(c["name"]) for c in design.get("components", []) if c.get("affects_provisioning")}
+    return any(pc._key(a["name"]) in technical for a in change.get("attributes", [])) or \
+        any(pc._key(p["name"]) in provisioning and p.get("action") != "-" for p in change.get("components", []))
+
+
+def awaiting_presales(db: Session, tenant_id: int, order) -> bool:
+    from app.crm_core import om_service as om
+
+    d = om.order_detail(db, tenant_id, order)
+    return bool(d.hold) and str(d.hold_reason or "").startswith(PRESALES_HOLD)
+
+
+def to_presales(db: Session, tenant_id: int, order, what: str) -> dict[str, Any]:
+    """Holds the order (fulfilment won't take a held order) and gives it to the Presales position."""
+    from app.crm_core import om_service as om, process_service
+
+    om.hold(db, tenant_id, order, "hold", f"{PRESALES_HOLD} - {what}")
+    handed = process_service.hand_to_role(db, tenant_id, "order", order.id, "presales", "Feasibility check", "process", process="b2c")
+    d = om.order_detail(db, tenant_id, order)
+    return {"presales": True, "held": True, "assigned_to_presales": bool(handed), "om_status": d.om_status, "hold_reason": d.hold_reason}
+
+
+def presales_decide(db: Session, tenant_id: int, entities: dict[str, Any]) -> dict[str, Any]:
+    """INT-159 - Presales' feasibility check on a B2C order, as INT-18 on a B2B opportunity: feasible / not feasible
+    (blank = the automatic checks decide), an inventory override with a reason, notes, technical attributes.
+    Feasible: a new connect is submitted (fulfilment can take it), a change order goes on to fulfilment.
+    Not feasible: a change order is cancelled (the service stays as it is); a new connect stays on hold, not feasible."""
+    from app.crm_core import feasibility_service, om_service as om
+    from app.models.feasibility import FeasibilityCheckResult, FeasibilityOutcome
+    from app.models.orders import OrderType
+
+    order = om.order_of(db, tenant_id, entities.get("order_id"))
+    d = om.order_detail(db, tenant_id, order)
+    if not awaiting_presales(db, tenant_id, order):
+        raise ValueError(f"Order {d.order_number} isn't waiting for a Presales check")
+    decision = str(entities.get("decision") or "").strip().lower().replace(" ", "_")
+    outcome = {"feasible": "passed", "approve": "passed", "passed": "passed",
+               "not_feasible": "failed", "infeasible": "failed", "reject": "failed", "failed": "failed"}.get(decision)
+    override = str(entities.get("inventory_override") or "").strip().lower() in ("true", "1", "yes", "on")
+    reason = " ".join(str(entities.get("override_reason") or "").split())
+    if override:
+        if outcome == "failed":
+            raise ValueError("The inventory override passes feasibility - it can't go with 'not feasible'")
+        if not reason:
+            raise ValueError("Give the reason for overriding the inventory check")
+        outcome = "passed"
+    site = str(d.installation_address or "")
+    if not site and outcome is None:
+        raise ValueError(f"Order {d.order_number} has no site the checks could look at - record feasible or not feasible")
+    assessment = feasibility_service.run_assessment(db, tenant_id, None, site, order_id=order.id, site_free=not site)
+    if outcome is None:
+        outcome = assessment.outcome.value
+        if outcome == "pending":
+            raise ValueError("The automatic checks can't decide this one - record feasible or not feasible")
+    notes = " ".join(str(entities.get("notes") or "").split())
+    detail = "; ".join(x for x in (f"Presales: {'feasible' if outcome == 'passed' else 'not feasible'}", notes,
+                                    f"inventory check overridden - {reason}" if override else "") if x)
+    db.add(FeasibilityCheckResult(assessment_id=assessment.id, check_type_name="Presales decision", resource_type="presales",
+                                  outcome=FeasibilityOutcome.passed if outcome == "passed" else FeasibilityOutcome.failed, detail=detail[:2000]))
+    assessment.outcome = FeasibilityOutcome.passed if outcome == "passed" else FeasibilityOutcome.failed
+    technical = _add_technical(db, order, entities.get("technical_attributes"))
+    actor = int(entities["_actor_user_id"]) if entities.get("_actor_user_id") else None
+    out: dict[str, Any] = {"order_id": order.id, "order_number": d.order_number, "presales_outcome": outcome, "assessment_id": assessment.id}
+    if technical:
+        out["technical_attributes"] = technical
+    change = order.order_type == OrderType.change
+    if outcome == "failed":
+        if change:
+            from app.crm_core import abo_service
+
+            abo_service.cancel(db, tenant_id, order, f"Not feasible (Presales){': ' + notes if notes else ''}")
+            out.update(status="cancelled", note=f"Change order {d.order_number} cancelled - not feasible; the service stays as it is")
+        else:
+            d.hold_reason = f"Not feasible (Presales){': ' + notes if notes else ''}"[:200]
+            out.update(held=True, note=f"Order {d.order_number} is not feasible - it stays on hold; cancel it or change the order")
+            from app.crm_core import b2c_journey
+
+            b2c_journey.presales_done(db, tenant_id, order, "failed", notes, actor)
+    else:
+        om.hold(db, tenant_id, order, "release")
+        out["released"] = True
+        from app.crm_core import b2c_journey
+
+        if b2c_journey.presales_done(db, tenant_id, order, "passed", notes, actor):
+            network = b2c_journey.network_view(db, tenant_id, order)
+            out["note"] = f"Order {d.order_number} is feasible{b2c_journey._network_words(network)} - next: reserve these resources"
+            out.update(journey=b2c_journey.view(db, tenant_id, order), network=network)
+        elif change:
+            out["note"] = f"Change order {d.order_number} is feasible - it goes on to fulfilment"
+        elif settings(db, tenant_id)["auto_submit"] and d.om_status == "pending":
+            if not d.payment_terms:
+                d.payment_terms = "Billed on first invoice"
+            submitted = om.submit(db, tenant_id, order, actor_user_id=actor)
+            out.update(om_status=submitted["om_status"], note=f"Order {d.order_number} is feasible and {submitted['om_status'].replace('_', ' ')}")
+        else:
+            out["note"] = f"Order {d.order_number} is feasible - submit it when ready"
+    if d.channel:
+        record(db, tenant_id, d.channel, "presales_" + ("feasible" if outcome == "passed" else "not_feasible"), order.party_id, order.id,
+               note=detail[:300], user_id=actor)
+    out.setdefault("om_status", om.order_detail(db, tenant_id, order).om_status)
+    db.flush()
+    return out
+
+
+def _add_technical(db: Session, order, raw: Any) -> dict[str, Any]:
+    """Presales' technical attributes (what provisioning needs) onto each service of the order."""
+    from app.crm_core import product_config_service as pc
+    from app.models.product_config import OrderItemConfig
+
+    values = pc.parse_selection(raw) if raw else {}
+    if not values:
+        return {}
+    for item in order.items:
+        row = db.query(OrderItemConfig).filter(OrderItemConfig.order_item_id == item.id).first()
+        if row is None:
+            row = OrderItemConfig(order_item_id=item.id, pricing_attributes_json="{}", technical_attributes_json="{}")
+            db.add(row)
+        row.technical_attributes_json = json.dumps({**pc.loads(row.technical_attributes_json), **values})
+    db.flush()
+    return values
 
 
 def log_interaction(db: Session, tenant_id: int, entities: dict[str, Any]) -> dict[str, Any]:

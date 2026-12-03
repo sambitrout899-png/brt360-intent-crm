@@ -21,7 +21,11 @@ class Technician(Base):
     name: Mapped[str] = mapped_column(String(200))
     skills: Mapped[str] = mapped_column(String(300))  # comma-separated skill tags
     region: Mapped[str] = mapped_column(String(100), default="ALL")
-    status: Mapped[str] = mapped_column(String(20), default="available")  # available/busy
+    # available / busy / retired (no longer a field engineer - kept for the visits they did, never offered again)
+    status: Mapped[str] = mapped_column(String(20), default="available")
+    # the person this engineer is (crm_core/fs_roster.py): a user holding the Installer Engineer position or the
+    # Network Team role. None = an engineer recorded without a user (the old sample ones) - retired.
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
 
 
 class TroubleTicket(Base):

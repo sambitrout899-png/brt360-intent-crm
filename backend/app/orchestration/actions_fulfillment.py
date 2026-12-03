@@ -121,6 +121,12 @@ def build_int25_steps(db: Session, tenant_id: int, execution_id: int, entities: 
     state: dict[str, Any] = {}
 
     def step1() -> dict[str, Any]:
+        from app.models.order_mgmt import OmOrderDetail
+
+        held = db.query(OmOrderDetail).filter(OmOrderDetail.order_id == int(order_id)).first()
+        if held is not None and held.hold and str(decision).lower() not in ("reject", "rejected"):
+            # e.g. waiting for Presales' feasibility check - approving it for fulfilment comes after
+            raise ValueError(f"Order {held.order_number or order_id} is on hold ({held.hold_reason}) - release it first")
         user_id = int(entities["_actor_user_id"]) if entities.get("_actor_user_id") else None
         result = fulfillment_ops.op_approve_order(db, tenant_id, order_id, decision, reasoning, user_id)
         state["approve_result"] = result
@@ -177,6 +183,15 @@ def build_int25_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         actions_sales.milestone(db, order_id, "wfm1_generated", "WFM1 (installation) raised")
         if result.get("work_order_id"):
             process_service.hand_to_role(db, tenant_id, "order", order_id, "bsd", "Installation (WFM1)", "process")
+        from app import capabilities
+
+        # Material Management (when the organization uses it): set aside, then out with the engineer on WFM1
+        materials = capabilities.service("materials.order_event")
+        materials(db, tenant_id, order, "received", source="INT-25")
+        if result.get("work_order_id"):
+            issued = materials(db, tenant_id, order, "dispatched", source="WFM1", work_order_id=result["work_order_id"])
+            if issued and issued.get("pick_list"):
+                result["materials"] = issued["pick_list"]
         event_bus.publish(db, execution_id, "order.approved_and_submitted", result)
         return result
 
@@ -227,6 +242,11 @@ def build_int26_steps(db: Session, tenant_id: int, execution_id: int, entities: 
             ["activate_network", "create_work_order"],
             deterministic(),
         )
+        from app import capabilities
+
+        # Material Management: what went out with WFM1 is installed
+        capabilities.service("materials.order_event")(db, tenant_id, db.get(Order, order_id), "installed", source="WFM1 closed",
+                                                      work_order_id=int(work_order_id))
         actions_sales.milestone(db, order_id, "wfm1_closed", "WFM1 closed - installation complete")
         actions_sales.milestone(db, order_id, "network_activated", "Network provisioning done", str(result.get("network_activation_ref", "")))
         actions_sales.milestone(db, order_id, "wfm2_generated", "WFM2 (testing) raised")
@@ -348,6 +368,9 @@ def build_int28_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         actions_sales.milestone(db, order_id, "billing_started", "Billing started", str(result.get("billing_initiation_ref", "")))
         actions_sales.milestone(db, order_id, "assets_created", "Assets created", str(result.get("inventory_system_ref", "")))
         actions_sales.milestone(db, order_id, "live", "Service live")
+        from app import capabilities
+
+        capabilities.service("materials.order_event")(db, tenant_id, order, "completed", source="INT-28")
         event_bus.publish(db, execution_id, "order.fulfilled", result)
         return result
 

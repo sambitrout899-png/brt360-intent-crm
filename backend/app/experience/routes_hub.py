@@ -612,10 +612,49 @@ def _message_out(db: Session, row: HubMessage, full: bool = False) -> dict[str, 
     return out
 
 
+@router.get("/simulated")
+def simulated_systems(db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> list[dict[str, Any]]:
+    """The simulated outside systems (Billing, Material Management, Network Activation ...) and their traffic."""
+    from app.integration import stub_systems
+
+    out = stub_systems.systems(db, tenant_id)
+    db.commit()  # their connections are made on first look
+    return out
+
+
+@router.post("/simulated/operations")
+def add_simulated_operations(db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
+    """Ready-made outbound operations on the simulated systems (register a customer in billing, activate a service ...),
+    so Flow Studio's API steps have something to call before the real systems are connected."""
+    from app.integration import stub_systems
+
+    added = stub_systems.standard_operations(db, tenant_id)
+    db.commit()
+    return {"added": added, "operations": [_operation_out(db, r) for r in db.query(HubOperation).filter(HubOperation.tenant_id == tenant_id).order_by(HubOperation.code)]}
+
+
+class SimulatedMode(BaseModel):
+    mode: str = Field(pattern="^(on|off|fail)$")
+
+
+@router.put("/simulated/{code}")
+def set_simulated(code: str, payload: SimulatedMode, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> dict[str, Any]:
+    from app.integration import stub_systems
+
+    try:
+        out = stub_systems.set_mode(db, tenant_id, code, payload.mode)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    db.commit()
+    return out
+
+
 @router.get("/messages")
 def messages(direction: str | None = None, status: str | None = None, q: str = "", limit: int = Query(100, ge=1, le=500), before_id: int | None = None,
-             db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> list[dict[str, Any]]:
+             connection_id: int | None = None, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> list[dict[str, Any]]:
     query = db.query(HubMessage).filter(HubMessage.tenant_id == tenant_id)
+    if connection_id:
+        query = query.filter(HubMessage.connection_id == connection_id)
     if direction:
         query = query.filter(HubMessage.direction == direction)
     if status:

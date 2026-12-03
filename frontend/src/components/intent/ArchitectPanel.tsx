@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { downloadArchitectDocument, processArchitect, processArchitectImplement } from "../../api/client";
+import { downloadArchitectDocument, downloadArchitectTraceability, processArchitect, processArchitectImplement } from "../../api/client";
 import type { FunctionMap } from "../../api/functionMapTypes";
 import type { ArchitectAnalysis, ProcessPlacement } from "../../api/types";
 
@@ -112,6 +112,13 @@ export default function ArchitectPanel({ text, name, placement, onClose }: {
             className="rounded-lg border border-slate-600 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-sky-500">
             ⬇ Design document (Word)
           </button>
+          {(["pdf", "xlsx"] as const).map((f) => (
+            <button key={f} disabled={busy !== ""} title="Every requirement → what implements it → its test case"
+              onClick={async () => { setBusy("doc"); try { await downloadArchitectTraceability(analysis, f); } catch (e) { setError(String(e)); } finally { setBusy(""); } }}
+              className="rounded-lg border border-emerald-600/60 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:border-emerald-400">
+              ⬇ Traceability ({f === "pdf" ? "PDF" : "Excel"})
+            </button>
+          ))}
         </div>
         <p className="mt-3 text-sm text-slate-200">
           <span className="font-semibold">Where it goes:</span>{" "}

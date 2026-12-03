@@ -15,14 +15,15 @@ const STATUS_ACTION: Record<SubStatus, { label: string; danger?: boolean; ask?: 
   expired: { label: "Expire", danger: true, ask: true },
 };
 
-const TERMS = ["currency", "billing_cycle", "term_months", "term_start", "term_end", "discount_pct", "tax_pct", "grace_days", "auto_renew", "auto_assign_seats",
+const TERMS = ["currency", "billing_cycle", "term_months", "term_start", "term_end", "discount_pct", "tax_pct", "support_pct", "grace_days", "auto_renew", "auto_assign_seats",
   "contract_ref", "po_number", "billing_contact", "billing_email", "billing_address", "tax_id", "notes"] as const;
 type Terms = Record<(typeof TERMS)[number], string | boolean>;
 
 function termsOf(s: Subscription): Terms {
   return {
     currency: s.currency, billing_cycle: s.billing_cycle, term_months: String(s.term_months), term_start: s.term_start ?? "", term_end: s.term_end ?? "",
-    discount_pct: String(s.discount_pct), tax_pct: s.tax_pct === null ? "" : String(s.tax_pct), grace_days: s.grace_days === null ? "" : String(s.grace_days),
+    discount_pct: String(s.discount_pct), tax_pct: s.tax_pct === null ? "" : String(s.tax_pct),
+    support_pct: s.support_pct === null || s.support_pct === undefined ? "" : String(s.support_pct), grace_days: s.grace_days === null ? "" : String(s.grace_days),
     auto_renew: s.auto_renew, auto_assign_seats: s.auto_assign_seats, contract_ref: s.contract_ref, po_number: s.po_number, billing_contact: s.billing_contact,
     billing_email: s.billing_email, billing_address: s.billing_address, tax_id: s.tax_id, notes: s.notes ?? "",
   };
@@ -115,7 +116,7 @@ export default function SubscriptionEditor({ tenantId, catalog, onChanged, setEr
     for (const k of TERMS) {
       const val = terms[k];
       if (["term_months", "discount_pct"].includes(k)) body[k] = Number(val || 0);
-      else if (["tax_pct", "grace_days"].includes(k)) body[k] = val === "" ? null : Number(val);
+      else if (["tax_pct", "support_pct", "grace_days"].includes(k)) body[k] = val === "" ? null : Number(val);
       else if (["term_start", "term_end"].includes(k)) body[k] = val || null;
       else body[k] = val;
     }
@@ -232,6 +233,7 @@ export default function SubscriptionEditor({ tenantId, catalog, onChanged, setEr
             <tfoot className="text-sm">
               <tr className="border-t border-slate-700"><td colSpan={6} className="px-3 py-1.5 text-right text-slate-400">Subtotal / month</td><td className="px-3 py-1.5 text-right font-mono text-slate-200">{money(p.subtotal_monthly, cur)}</td><td /></tr>
               {p.discount_monthly > 0 && <tr><td colSpan={6} className="px-3 py-1.5 text-right text-slate-400">Contract discount {p.discount_pct}%</td><td className="px-3 py-1.5 text-right font-mono text-emerald-300">−{money(p.discount_monthly, cur)}</td><td /></tr>}
+              {p.support_pct > 0 && <tr><td colSpan={6} className="px-3 py-1.5 text-right text-slate-400">Support {p.support_pct}% of subscription charges</td><td className="px-3 py-1.5 text-right font-mono text-slate-200">{money(p.support_monthly, cur)}</td><td /></tr>}
               <tr><td colSpan={6} className="px-3 py-1.5 text-right text-slate-400">{p.tax_name} {p.tax_pct}%</td><td className="px-3 py-1.5 text-right font-mono text-slate-200">{money(p.tax_monthly, cur)}</td><td /></tr>
               <tr><td colSpan={6} className="px-3 py-1.5 text-right font-semibold text-slate-200">Total / month</td><td className="px-3 py-1.5 text-right font-mono font-bold text-slate-100">{money(p.total_monthly, cur)}</td><td /></tr>
             </tfoot>
@@ -265,6 +267,7 @@ export default function SubscriptionEditor({ tenantId, catalog, onChanged, setEr
             <Field label="Term start"><input className={INPUT} type="date" value={String(terms.term_start)} onChange={(e) => setTerms({ ...terms, term_start: e.target.value })} /></Field>
             <Field label="Term end"><input className={INPUT} type="date" value={String(terms.term_end)} onChange={(e) => setTerms({ ...terms, term_end: e.target.value })} /></Field>
             <Field label={`Tax % (blank = ${settings.tax_pct}%)`}><input className={INPUT} type="number" min={0} max={100} value={String(terms.tax_pct)} onChange={(e) => setTerms({ ...terms, tax_pct: e.target.value })} /></Field>
+            <Field label={`Support % (blank = ${settings.support_pct ?? 15}%)`}><input className={INPUT} type="number" min={0} max={100} value={String(terms.support_pct)} onChange={(e) => setTerms({ ...terms, support_pct: e.target.value })} /></Field>
             <Field label={`Grace days (blank = ${settings.grace_days})`}><input className={INPUT} type="number" min={0} value={String(terms.grace_days)} onChange={(e) => setTerms({ ...terms, grace_days: e.target.value })} /></Field>
             <Field label="Contract ref"><input className={INPUT} value={String(terms.contract_ref)} onChange={(e) => setTerms({ ...terms, contract_ref: e.target.value })} /></Field>
             <Field label="PO number"><input className={INPUT} value={String(terms.po_number)} onChange={(e) => setTerms({ ...terms, po_number: e.target.value })} /></Field>

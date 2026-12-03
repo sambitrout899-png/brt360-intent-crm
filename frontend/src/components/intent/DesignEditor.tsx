@@ -112,7 +112,8 @@ function AttributeCard({ op, onChange, onRemove }: { op: AttributeOp; onChange: 
             </span>
           );
         })}
-        <button type="button" onClick={() => onChange({ ...op, values: [...values, ""], data_type: "enum" })}
+        {/* a list is priced option by option - a "per unit" price set while it was a number goes, never left hidden */}
+        <button type="button" onClick={() => onChange({ ...op, values: [...values, ""], data_type: "enum", price_impacts: impacts.filter((i) => i.type !== "per_unit") })}
           className="rounded-md border border-dashed border-slate-600 px-2 py-0.5 text-[11px] text-slate-400 hover:border-sky-500 hover:text-sky-300">
           + value
         </button>

@@ -4,6 +4,7 @@ import type { PopupMessage } from "../../api/client";
 import type { EntityType } from "../../api/types";
 import { ENTITY_LABELS } from "../../api/types";
 import { useIntentRefresh, useWorkspace } from "../../workspace";
+import { Modal } from "../ui/Overlay";
 
 const TONE: Record<PopupMessage["level"], { ring: string; badge: string; icon: string; button: string }> = {
   info: { ring: "border-sky-500/40", badge: "bg-sky-500/15 text-sky-300", icon: "ℹ️", button: "bg-sky-600 hover:bg-sky-500" },
@@ -46,18 +47,14 @@ export default function PopupMessages() {
   }
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 px-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="popup-title">
-      <div className={`w-full max-w-md rounded-2xl border ${tone.ring} bg-slate-900 p-6 shadow-2xl shadow-black/50`}>
-        <div className="flex items-start gap-3">
-          <span className="text-2xl leading-none">{tone.icon}</span>
-          <div className="min-w-0 flex-1">
-            <h2 id="popup-title" className="text-base font-semibold text-slate-50">
-              {box.title}
-            </h2>
-            <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-slate-300">{box.message}</p>
-          </div>
-        </div>
-        <div className="mt-6 flex flex-wrap items-center gap-2">
+    <Modal
+      onClose={() => dismiss()}
+      size="sm"
+      stacked
+      icon={tone.icon}
+      title={box.title}
+      footer={
+        <div className="flex w-full flex-wrap items-center gap-2">
           {queue.length > 1 && (
             <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${tone.badge}`}>
               1 of {queue.length}
@@ -85,7 +82,9 @@ export default function PopupMessages() {
             </button>
           </span>
         </div>
-      </div>
-    </div>
+      }
+    >
+      <p className={`whitespace-pre-line border-l-2 pl-3 text-sm leading-relaxed text-slate-300 ${tone.ring}`}>{box.message}</p>
+    </Modal>
   );
 }

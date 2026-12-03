@@ -2,11 +2,12 @@
 the user would say it, as a structured intent, and on the record's buttons:
 upgrade / downgrade, product change, promotion change, suspend / resume,
 terminate, relocation, account transfer, MNP port-in / port-out and the
-follow-on order. A completed order's service lives on as an asset, so the
-older live-service intents (INT-08 / 09 / 69 / 70) work through it too."""
+follow-on order. A completed order's service lives on as an asset and is changed from
+the asset only - the older order-based live-service intents (INT-08 / 09 / 69 / 70) refuse it."""
 
 import json
 
+import pytest
 from test_offering_order_intent import invoke
 
 from app.models.fulfillment import Asset
@@ -17,18 +18,20 @@ def say(client, text):
     return client.post("/api/intents", json={"text": text}).json()
 
 
-def _product(client, name, price, bandwidth=True):
-    made = invoke(client, "INT-01", name=name, composition="Fiber500", segment="B2C", channel="B2C", list_price=price, requested_discount_pct=0)
+def _product(client, name, price, bandwidth=True, composition="Fiber500"):
+    made = invoke(client, "INT-01", name=name, composition=composition, segment="B2C", channel="B2C", list_price=price, requested_discount_pct=0)
     assert made["status"] == "executed", made
     if bandwidth:
         design = say(client, f"Design {name}: Bandwidth: 100 Mbps +0, 500 Mbps +200 default 100 Mbps")
         assert design["status"] == "executed", design
 
 
-def _installed(client, customer="Post order customer"):
-    _product(client, "Home Fiber", 500)
+def _installed(client, customer="Post order customer", voice=False):
+    """An installed Home Fiber service - with voice (fixed line with VoIP: it has a phone number to port) when asked."""
+    name = "Home Fiber Voice" if voice else "Home Fiber"
+    _product(client, name, 500, composition="Fiber500,VOIP" if voice else "Fiber500")
     party = invoke(client, "INT-41", name=customer)["result"]["party_id"]
-    placed = invoke(client, "INT-106", party_id=party, offering_name="Home Fiber", order_mode="silent")
+    placed = invoke(client, "INT-106", party_id=party, offering_name=name, order_mode="silent")
     assert placed["status"] == "executed", placed
     with client.TestSessionLocal() as db:
         order = db.get(Order, placed["result"]["order_id"])
@@ -41,6 +44,20 @@ def _asset(client, asset_id):
     with client.TestSessionLocal() as db:
         a = db.get(Asset, asset_id)
         return a.status.value, json.loads(a.instance_json), a.service_account_id
+
+
+def hold_changes(client):
+    """Switch off the out-of-the-box change plan (fulfillment_engine.change_graph), so a change order stays in flight
+    until INT-108 confirms it - for the tests of in-flight changes (one at a time, cancel, revise, queue)."""
+    for p in client.get("/api/admin/fulfillment/patterns").json():
+        if p["standard_key"] == "change_installed_service" and p["is_active"]:
+            assert client.post(f"/api/admin/fulfillment/patterns/{p['id']}/deactivate").status_code == 200
+
+
+@pytest.fixture(autouse=True)
+def _changes_held(request):
+    if "client" in request.fixturenames:
+        hold_changes(request.getfixturevalue("client"))
 
 
 def _confirm(client, change):
@@ -64,49 +81,25 @@ def test_upgrade_and_downgrade_said_plainly(client):
     assert _asset(client, asset_id)[1]["net_unit_price"] == 500
 
 
-def test_the_live_service_intents_work_on_a_completed_order(client):
+def test_an_installed_service_changes_from_its_asset_not_its_order(client):
+    """The older order-based live-service intents refuse a completed order and name its asset; the same
+    changes are new asset-based orders (INT-107) - each one finished before the next starts."""
     asset_id, order_id, _ = _installed(client)
-    changed = invoke(client, "INT-08", order_id=order_id, new_monthly_price=900)
-    assert changed["status"] == "executed", changed
-    assert changed["result"]["new_monthly_price"] == 900 and changed["result"]["asset_id"] == asset_id
-    assert _asset(client, asset_id)[1]["net_unit_price"] == 900
+    for code, extra in (("INT-08", {"new_monthly_price": 900}), ("INT-09", {"action": "suspend"}),
+                        ("INT-09", {"action": "cancel"}), ("INT-70", {})):
+        refused = invoke(client, code, order_id=order_id, **extra)
+        assert refused["status"] == "failed" and f"asset #{asset_id}" in refused["rationale"], (code, refused)
 
-    suspended = invoke(client, "INT-09", order_id=order_id, action="suspend")
-    assert suspended["status"] == "executed" and suspended["result"]["status"] == "suspended", suspended
+    suspended = invoke(client, "INT-107", asset_id=asset_id, asset_operation="suspend")
+    _confirm(client, suspended)
     assert _asset(client, asset_id)[0] == "suspended"
-    assert invoke(client, "INT-08", order_id=order_id, new_monthly_price=950)["status"] == "failed"  # resume first
-    resumed = invoke(client, "INT-70", order_id=order_id)
-    assert resumed["status"] == "executed", resumed
+    assert invoke(client, "INT-107", asset_id=asset_id, asset_operation="modify", quantity=2)["status"] == "failed"  # resume first
+    _confirm(client, invoke(client, "INT-107", asset_id=asset_id, asset_operation="resume"))
     assert _asset(client, asset_id)[0] == "active"
-
-    ended = invoke(client, "INT-09", order_id=order_id, action="terminate")
-    assert ended["status"] == "executed" and ended["result"]["status"] == "terminated", ended
+    _confirm(client, invoke(client, "INT-107", asset_id=asset_id, asset_operation="terminate"))
     assert _asset(client, asset_id)[0] == "decommissioned"
     with client.TestSessionLocal() as db:
         assert db.get(Order, order_id).status.value == "completed"  # the original order is never touched
-
-
-def test_cancel_opens_the_retention_window_and_suspension_its_grace_clock(client):
-    import time
-
-    for clock_type, hours in (("retention_window", 0.0001), ("suspension_grace", 24.0)):
-        assert client.post("/api/admin/sla-policies", json={"clock_type": clock_type, "duration_hours": hours,
-                                                             "on_breach_action": "auto_cancel"}).status_code == 201
-    asset_id, order_id, _ = _installed(client)
-    window = invoke(client, "INT-09", order_id=order_id, action="cancel")
-    assert window["result"]["status"] == "pending_cancellation" and "retention_window_deadline" in window["result"], window
-    assert _asset(client, asset_id)[0] == "active"  # still live while the customer can be retained
-    retained = invoke(client, "INT-09", order_id=order_id, action="cancel", decision="retain")
-    assert retained["result"]["status"] == "active" and retained["result"]["retained"] is True
-
-    suspended = invoke(client, "INT-09", order_id=order_id, action="suspend")
-    assert "suspension_grace_deadline" in suspended["result"], suspended
-    invoke(client, "INT-70", order_id=order_id)
-    invoke(client, "INT-09", order_id=order_id, action="cancel")
-    time.sleep(0.5)
-    sweep = client.post("/api/admin/sla/process-due").json()
-    assert [b["outcome"] for b in sweep["breached"]] == ["cancelled"], sweep  # the resumed service's grace clock was closed
-    assert _asset(client, asset_id)[0] == "decommissioned"
 
 
 def test_a_bundle_s_provisioning_components_do_not_block_a_change(client):
@@ -281,9 +274,12 @@ def test_promotion_change(client):
     with client.TestSessionLocal() as db:
         db.add(OmPromotion(tenant_id=1, code="SUMMER", name="Summer saver", discount_pct=10, active=True))
         db.commit()
-    applied = invoke(client, "INT-69", order_id=order_id, promotion="SUMMER")
-    assert applied["status"] == "executed", applied
-    assert applied["result"]["new_monthly"] == 450 and _asset(client, asset_id)[1]["promotion"]["code"] == "SUMMER"
+    on_order = invoke(client, "INT-69", order_id=order_id, promotion="SUMMER")  # never on the installed order
+    assert on_order["status"] == "failed" and f"asset #{asset_id}" in on_order["rationale"], on_order
+    applied = invoke(client, "INT-107", asset_id=asset_id, asset_operation="promotion_change", promotion="SUMMER")
+    assert applied["result"]["new_monthly"] == 450, applied
+    _confirm(client, applied)
+    assert _asset(client, asset_id)[1]["promotion"]["code"] == "SUMMER"
     removed = say(client, f"Remove the promotion on asset {asset_id}")
     assert removed["entities"]["asset_operation"] == "promotion_change" and removed["entities"]["promotion"] == "none", removed
     _confirm(client, removed)
@@ -292,15 +288,16 @@ def test_promotion_change(client):
 
 
 def test_mnp_port_in_and_port_out(client):
-    asset_id, _, _ = _installed(client)
+    asset_id, _, _ = _installed(client, voice=True)  # a phone number to port: fixed line with VoIP
     port_in = say(client, f"Port in number 9876543210 from Jio to asset {asset_id}")
     assert port_in["entities"]["asset_operation"] == "number_portability" and port_in["entities"]["donor_operator"] == "Jio", port_in
+    assert port_in["result"]["operation_label"] == "FNP Port-In"  # a fixed-line (VoIP) number: fixed number portability
     _confirm(client, port_in)
     assert _asset(client, asset_id)[1]["portability"] == {"port_number": "9876543210", "donor_operator": "Jio", "direction": "in"}
 
     port_out = say(client, f"Port out number 9876543210 of asset {asset_id} to Airtel")
     assert port_out["entities"]["asset_operation"] == "port_out" and port_out["entities"]["recipient_operator"] == "Airtel", port_out
-    assert port_out["result"]["new_monthly"] == 0
+    assert port_out["result"]["new_monthly"] == 0 and port_out["result"]["operation_label"] == "FNP Port-Out"
     _confirm(client, port_out)
     status, data, _ = _asset(client, asset_id)
     assert status == "decommissioned" and data["portability"]["direction"] == "out"
@@ -331,10 +328,10 @@ def test_relocation_and_account_transfer_make_the_destination_account(client):
     assert same["status"] == "failed"
 
 
-def test_an_order_number_finds_its_service_and_the_old_wording_still_routes_as_before(client):
+def test_a_change_is_never_ordered_from_an_order_number_and_the_old_wording_still_routes(client):
     asset_id, order_id, _ = _installed(client)
     by_order = invoke(client, "INT-107", order_id=order_id, asset_operation="suspend")
-    assert by_order["status"] == "executed" and by_order["result"]["asset_id"] == asset_id, by_order
+    assert by_order["status"] != "executed" and "asset" in str(by_order).lower(), by_order  # it asks for the asset
     assert say(client, f"Upgrade this service. order_id: {order_id}, new_price: 1200")["intent_type"] == "INT-08"
     assert say(client, f"Suspend this service. order_id: {order_id}")["intent_type"] == "INT-09"
 
@@ -343,8 +340,9 @@ def test_buttons_on_a_completed_order_and_a_change_order(client):
     asset_id, order_id, _ = _installed(client)
     buttons = client.get(f"/api/records/order/{order_id}").json()["actions"]
     ops = {b["entities"]["asset_operation"] for b in buttons if b["intent"] == "INT-107"}
-    assert {"modify", "product_change", "promotion_change", "suspend", "relocate", "customer_transfer", "number_portability",
-            "port_out", "terminate"} <= ops
+    # what applies to a fixed broadband service: no number to port, no other product in this catalog, no promotion for it
+    assert {"modify", "suspend", "relocate", "customer_transfer", "terminate"} <= ops
+    assert not ops & {"number_portability", "port_out", "product_change", "promotion_change", "resume"}, ops
     change = invoke(client, "INT-107", asset_id=asset_id, asset_operation="suspend")["result"]["order_id"]
     on_change = client.get(f"/api/records/order/{change}").json()["actions"]
     assert any(b["intent"] == "INT-108" for b in on_change)

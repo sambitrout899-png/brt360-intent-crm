@@ -56,6 +56,9 @@ class Dataset:
     # BRT 360's Network Inventory can answer it - for a tenant that records its network there,
     # unless a connected external system serves the dataset (then that system answers)
     inventory: bool = False
+    # BRT 360's own billing (comm_billing: bills, payments, rated usage) can answer it - for a
+    # tenant that bills in BRT 360, and whenever the external billing system can't be reached
+    billing: bool = False
 
     def field_keys(self) -> list[str]:
         return [f.key for f in self.fields]
@@ -102,14 +105,14 @@ DATASETS: dict[str, Dataset] = {d.key: d for d in [
     Dataset("invoices", "Invoices", "billing", (
         _F("invoice_id", "Invoice"), _F("period", "Period", "date"), _F("amount", "Amount", "money"),
         _F("status", "Status", "status"), _F("due_date", "Due", "date"),
-    ), False, "period", "Invoices from the billing system"),
+    ), False, "period", "Invoices from the billing system", billing=True),
     Dataset("payments", "Payments", "billing", (
         _F("payment_id", "Payment"), _F("date", "Date", "date"), _F("amount", "Amount", "money"), _F("method", "Method"),
-    ), False, "date", "Payments received"),
+    ), False, "date", "Payments received", billing=True),
     Dataset("usage", "Usage", "billing", (
         _F("period", "Period", "date"), _F("data_gb", "Data (GB)", "number"), _F("voice_min", "Voice (min)", "number"),
         _F("sms", "SMS", "number"),
-    ), False, "period", "Rated usage per month"),
+    ), False, "period", "Rated usage per month", billing=True),
     Dataset("network_health", "Network health", "network", (
         _F("element", "Element"), _F("type_name", "Type"), _F("site", "Site"), _F("status", "Status", "status"),
         _F("utilization_pct", "Utilization", "percent"), _F("latency_ms", "Latency (ms)", "number"),

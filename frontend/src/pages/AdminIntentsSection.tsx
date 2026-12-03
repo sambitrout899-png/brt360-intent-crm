@@ -40,33 +40,66 @@ function Switch({ on, onChange, disabled }: { on: boolean; onChange: (on: boolea
   );
 }
 
-function RolesPicker({ roles, value, onChange }: { roles: AdminIntentCatalog["roles"]; value: number[]; onChange: (ids: number[]) => void }) {
-  if (roles.length === 0) return <p className="text-xs text-slate-500">No roles defined yet (Admin → Roles & Access) - everyone can use every intent.</p>;
+/** Who may run an intent: roles and/or positions (whoever holds or manages one) - never a department.
+ * Nothing picked = everyone. */
+function AccessPicker({ data, roleIds, positionIds, onChange }: {
+  data: AdminIntentCatalog;
+  roleIds: number[];
+  positionIds: number[];
+  onChange: (roleIds: number[], positionIds: number[]) => void;
+}) {
+  const positions = data.positions ?? [];
+  const everyone = roleIds.length === 0 && positionIds.length === 0;
+  const chip = (on: boolean) => `rounded-full border px-3 py-1 text-xs font-semibold ${on ? "border-sky-500 bg-sky-500/15 text-sky-300" : "border-slate-700 text-slate-400"}`;
   return (
-    <div className="flex flex-wrap gap-1.5">
+    <div className="space-y-2">
       <button
         type="button"
-        onClick={() => onChange([])}
-        className={`rounded-full border px-3 py-1 text-xs font-semibold ${value.length === 0 ? "border-emerald-500 bg-emerald-500/15 text-emerald-300" : "border-slate-700 text-slate-400"}`}
+        onClick={() => onChange([], [])}
+        className={`rounded-full border px-3 py-1 text-xs font-semibold ${everyone ? "border-emerald-500 bg-emerald-500/15 text-emerald-300" : "border-slate-700 text-slate-400"}`}
       >
         Everyone
       </button>
-      {roles.map((r) => {
-        const on = value.includes(r.id);
-        return (
-          <button
-            key={r.id}
-            type="button"
-            onClick={() => onChange(on ? value.filter((id) => id !== r.id) : [...value, r.id])}
-            className={`rounded-full border px-3 py-1 text-xs font-semibold ${on ? "border-sky-500 bg-sky-500/15 text-sky-300" : "border-slate-700 text-slate-400"} ${r.is_active ? "" : "opacity-50"}`}
-          >
-            {r.name}
-          </button>
-        );
-      })}
+      <div>
+        <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Roles</p>
+        {data.roles.length === 0 ? (
+          <p className="text-xs text-slate-500">No roles defined yet (Admin → Roles & Access).</p>
+        ) : (
+          <div className="flex flex-wrap gap-1.5">
+            {data.roles.map((r) => {
+              const on = roleIds.includes(r.id);
+              return (
+                <button key={r.id} type="button" onClick={() => onChange(on ? roleIds.filter((id) => id !== r.id) : [...roleIds, r.id], positionIds)} className={`${chip(on)} ${r.is_active ? "" : "opacity-50"}`}>
+                  {r.name}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+      <div>
+        <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Positions <span className="normal-case tracking-normal text-slate-600">- whoever holds one, or a position above it</span></p>
+        {positions.length === 0 ? (
+          <p className="text-xs text-slate-500">No positions defined yet (Admin → Organization).</p>
+        ) : (
+          <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+            {positions.map((p) => {
+              const on = positionIds.includes(p.id);
+              return (
+                <button key={p.id} type="button" onClick={() => onChange(roleIds, on ? positionIds.filter((id) => id !== p.id) : [...positionIds, p.id])} className={chip(on)} title={p.department ? `in ${p.department}` : undefined}>
+                  {p.name}
+                  {p.department && <span className="ml-1 font-normal text-slate-500">· {p.department}</span>}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+      <p className="text-[11px] text-slate-500">Access is given by role or position only - a department never gets an intent.</p>
     </div>
   );
 }
+
 
 function IconPicker({ value, onChange }: { value: string; onChange: (icon: string) => void }) {
   return (
@@ -185,6 +218,7 @@ function IntentEditor({ intent, data, onSaved, onClose, onOpenFlowStudio }: {
     category: intent.category,
     icon: intent.icon,
     role_ids: intent.role_ids,
+    position_ids: intent.position_ids ?? [],
     phrases: intent.phrases.join(", "),
     defaults: Object.fromEntries(intent.fields.filter((f) => f.default !== null && f.default !== undefined).map((f) => [f.key, String(f.default)])) as Record<string, string>,
     fields: asInputs(intent),
@@ -203,6 +237,7 @@ function IntentEditor({ intent, data, onSaved, onClose, onOpenFlowStudio }: {
         category: form.category,
         icon: form.icon,
         role_ids: form.role_ids,
+        position_ids: form.position_ids,
         phrases: splitList(form.phrases),
         defaults: Object.fromEntries(Object.entries(form.defaults).filter(([, v]) => v !== "")),
         ...(custom ? { fields: form.fields } : {}),
@@ -269,7 +304,7 @@ function IntentEditor({ intent, data, onSaved, onClose, onOpenFlowStudio }: {
         <div className="text-xs text-slate-400 md:col-span-2">
           Who can use it
           <div className="mt-1">
-            <RolesPicker roles={data.roles} value={form.role_ids} onChange={(role_ids) => setForm({ ...form, role_ids })} />
+            <AccessPicker data={data} roleIds={form.role_ids} positionIds={form.position_ids} onChange={(role_ids, position_ids) => setForm({ ...form, role_ids, position_ids })} />
           </div>
         </div>
         <label className="text-xs text-slate-400 md:col-span-2">
@@ -357,6 +392,7 @@ function NewIntentWizard({ data, onCreated, onClose, onOpenFlowStudio }: {
     phrases: "",
     fields: [] as IntentFieldInput[],
     role_ids: [] as number[],
+    position_ids: [] as number[],
     is_active: true,
   });
   const [busy, setBusy] = useState(false);
@@ -490,7 +526,7 @@ function NewIntentWizard({ data, onCreated, onClose, onOpenFlowStudio }: {
           placeholder="Phrases, comma-separated - e.g. escalate this deal, needs management attention"
           className={INPUT_CLS}
         />
-        <RolesPicker roles={data.roles} value={form.role_ids} onChange={(role_ids) => setForm({ ...form, role_ids })} />
+        <AccessPicker data={data} roleIds={form.role_ids} positionIds={form.position_ids} onChange={(role_ids, position_ids) => setForm({ ...form, role_ids, position_ids })} />
         <label className="flex items-center gap-2 text-xs text-slate-400">
           <Switch on={form.is_active} onChange={(is_active) => setForm({ ...form, is_active })} />
           Switch it on straight away
@@ -698,14 +734,21 @@ export default function AdminIntentsSection({ onOpenFlowStudio }: { onOpenFlowSt
               </div>
               <span className={`text-xs ${style.text}`}>{data.categories.find((c) => c.key === i.category)?.label}</span>
               <span className="flex flex-wrap gap-1">
-                {i.role_ids.length === 0 ? (
+                {i.role_ids.length === 0 && (i.position_ids ?? []).length === 0 ? (
                   <span className="rounded-full border border-slate-700 px-2 py-0.5 text-[10px] text-slate-400">Everyone</span>
                 ) : (
-                  i.role_ids.map((id) => (
-                    <span key={id} className="rounded-full border border-sky-500/40 px-2 py-0.5 text-[10px] text-sky-300">
-                      {roleName(id)}
-                    </span>
-                  ))
+                  <>
+                    {i.role_ids.map((id) => (
+                      <span key={`r${id}`} className="rounded-full border border-sky-500/40 px-2 py-0.5 text-[10px] text-sky-300">
+                        {roleName(id)}
+                      </span>
+                    ))}
+                    {(i.position_ids ?? []).map((id) => (
+                      <span key={`p${id}`} className="rounded-full border border-violet-500/40 px-2 py-0.5 text-[10px] text-violet-300" title="Position">
+                        📍 {data.positions?.find((p) => p.id === id)?.name ?? `#${id}`}
+                      </span>
+                    ))}
+                  </>
                 )}
               </span>
               <button onClick={() => setEditing(i.code)} className="rounded-md border border-slate-700 px-2.5 py-1 text-xs font-semibold text-slate-300 hover:border-sky-500 hover:text-sky-300">

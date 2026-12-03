@@ -8,7 +8,7 @@ from fastapi import APIRouter
 
 PREFIXES = (
     "/api/catalog", "/api/configurator/", "/api/audit", "/api/admin/product-model", "/api/admin/product-config",
-    "/api/admin/product-classes",
+    "/api/admin/product-classes", "/api/product-master",
 )
 # Served, but not published by the web container - the TMF APIs never were;
 # other systems reach them on the server's network until they get an API gateway.
@@ -16,11 +16,12 @@ INTERNAL_PREFIXES = ("/tmf-api/productConfigurationManagement/", "/tmf-api/produ
 
 
 def routers() -> list[APIRouter]:
-    from app.experience import routes_catalog, routes_configurator, routes_product_config, routes_product_model
+    from app.experience import routes_catalog, routes_configurator, routes_product_config, routes_product_master, routes_product_model
 
     return [
         routes_catalog.router,
         routes_product_config.router, routes_product_config.admin_router,
         routes_configurator.router, routes_configurator.tmf_router, routes_configurator.admin_router, routes_configurator.classes_router,
         routes_product_model.router, routes_product_model.admin_router,
+        routes_product_master.router,
     ]

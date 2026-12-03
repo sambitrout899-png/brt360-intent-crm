@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.crm_core import approval_service, lifecycle_service
 from app.models.auth import User
 from app.models.crm import Quote, QuoteStatus
+from app.models.lifecycle import Position, PositionMember
 
 # action -> extra entities the owning intent needs to make that exact move
 _ACTION_ENTITIES: dict[str, dict[str, Any]] = {
@@ -38,6 +39,71 @@ _LIVE_OPS = ("modify", "product_change", "promotion_change", "suspend", "relocat
 
 # moves whose intent decides an approval - shown only to someone who may decide it
 _APPROVAL_INTENTS = {"INT-06", "INT-17", "INT-25", "INT-36"}
+
+
+# records whose work (every move but an approval decision) belongs to whoever the record is assigned to
+_OWNED_WORK = ("opportunity",)
+
+
+def _record_of(entities: dict[str, Any]) -> tuple[str, int] | None:
+    """(entity type, id) of the owned record an intent acts on - None when it acts on none."""
+    from app.crm_core import lifecycle_service
+
+    for entity_type in _OWNED_WORK:
+        raw = entities.get(f"{entity_type}_id")
+        if raw is None and lifecycle_service.normalize_entity_type(entities.get("entity_type")) == entity_type:
+            raw = entities.get("entity_id")
+        if raw is not None and str(raw).lstrip("#").isdigit():
+            return entity_type, int(str(raw).lstrip("#"))
+    return None
+
+
+def holds_or_manages(db: Session, user_id: int, position_id: int) -> bool:
+    """The user holds this position, or one above it (their manager's chain)."""
+    seen: set[int] = set()
+    current: int | None = position_id
+    while current is not None and current not in seen:
+        seen.add(current)
+        if user_id in approval_service.position_holder_ids(db, current):
+            return True
+        position = db.get(Position, current)
+        current = position.parent_position_id if position is not None else None
+    return False
+
+
+def work_problem(db: Session, tenant_id: int, user: User, code: str, entities: dict[str, Any]) -> str | None:
+    """Why this user can't work on the record the intent acts on - None when they can.
+    An administrator always can; otherwise an opportunity is worked by its owner (the user, or someone who
+    holds or manages the owning position), and while an approval is pending on it, it waits - only the
+    decision is open (CRM-BUG-008/009/022)."""
+    if user is None or user.role.value == "admin" or code in approval_service.DECIDING_INTENTS:
+        return None
+    target = _record_of(entities)
+    if target is None:
+        return None
+    entity_type, entity_id = target
+    from app.crm_core import lifecycle_service
+
+    label = entity_type.capitalize()
+    if approval_service.waiting_on(db, tenant_id, entity_type, entity_id, user.id) is not None:
+        return f"{label} #{entity_id} is waiting for an approval - only the approval decision can be made on it now"
+    meta = lifecycle_service.get_meta(db, tenant_id, entity_type, entity_id, create=False)
+    if meta is None or (meta.owner_user_id is None and meta.owner_position_id is None):
+        return None  # nobody's yet: open to the team
+    if meta.owner_user_id == user.id:
+        return None
+    if meta.owner_position_id is not None and holds_or_manages(db, user.id, meta.owner_position_id):
+        return None
+    owner = db.get(User, meta.owner_user_id) if meta.owner_user_id else None
+    if owner is not None and meta.owner_position_id is None:
+        # the owner's manager may step in: someone holding a position above one the owner holds
+        for m in db.query(PositionMember).filter(PositionMember.user_id == owner.id).all():
+            pos = db.get(Position, m.position_id)
+            if pos is not None and pos.parent_position_id and holds_or_manages(db, user.id, pos.parent_position_id):
+                return None
+    pos = db.get(Position, meta.owner_position_id) if meta.owner_position_id else None
+    who = owner.name if owner is not None else pos.name if pos is not None else "someone else"
+    return f"{label} #{entity_id} is assigned to {who} - only its owner (or their manager) can work on it"
 
 
 def _label(action: str, to_label: str) -> str:
@@ -103,6 +169,12 @@ def _process_steps(db: Session, entity_type: str, obj) -> list[dict[str, Any]]:
     if entity_type == "opportunity" and obj.stage.value in ("draft", "qualified", "feasibility_failed", "configured"):
         out.append({"label": "Configure the product", "intent": "INT-37",
                     "entities": {"opportunity_id": obj.id, "offering_name": obj.offering_name}})
+    if entity_type == "opportunity":
+        from app.crm_core import lifecycle_service as lifecycle
+
+        editable, _state = lifecycle.is_editable(db, obj.tenant_id, "opportunity", obj)
+        if editable:  # wherever the deal is shown - the pipeline board, Customer 360 (CRM-BUG-021)
+            out.append({"label": "Edit opportunity", "intent": "INT-29", "entities": {"entity_type": "opportunity", "entity_id": obj.id}})
     return out
 
 
@@ -133,14 +205,15 @@ def for_record(db: Session, tenant_id: int, user: User, entity_type: str, obj) -
         from app.models.fulfillment import Asset
         if intent_registry.availability(db, tenant_id, user, "INT-107"):
             return []
-        from app.crm_core.abo_service import LABELS
+        from app.crm_core.abo_service import LABELS, operations
         out = []
         for asset in db.query(Asset).filter(Asset.tenant_id == tenant_id, Asset.order_item_id.in_([i.id for i in obj.items]),
                                             Asset.superseded_by_asset_id.is_(None), Asset.status.in_(("active", "suspended"))):
-            # every post-order change the installed service allows now
-            ops = _LIVE_OPS if asset.status.value == "active" else ("resume", "terminate")
+            # every post-order change the installed service allows now (its state, its kind, what the catalog offers)
+            offered = {o["operation"]: o["label"] for o in operations(db, tenant_id, asset) if o["applicable"]}
+            ops = [op for op in (_LIVE_OPS if asset.status.value == "active" else ("resume", "terminate")) if op in offered]
             for op in ops:
-                label = f"Change asset #{asset.id}" if op == "modify" else f"{LABELS[op]} - asset #{asset.id}"
+                label = f"Change asset #{asset.id}" if op == "modify" else f"{offered.get(op) or LABELS[op]} - asset #{asset.id}"
                 out.append({"label": label, "intent": "INT-107", "entities": {"asset_id": asset.id, "asset_operation": op}})
             if asset.status.value == "active" and not intent_registry.availability(db, tenant_id, user, "INT-114"):
                 out.append({"label": f"Quote a change - asset #{asset.id}", "intent": "INT-114",
@@ -159,12 +232,22 @@ def for_record(db: Session, tenant_id: int, user: User, entity_type: str, obj) -
                       "entities": {key: obj.id, **extra, **_ACTION_ENTITIES.get(t["action"], {})}}
         else:
             action = {"label": _label(t["action"], t["to_label"]), "intent": "INT-31", "to_state": t["to_state"],
-                      "entities": {"entity_type": entity_type, "entity_id": obj.id, "action": t["action"]}}
+                      # the form shows the target state, not the action - both are sent, so the move the button names
+                      # is the one the form runs (CRM-FEAT-008: "Reopen" on a closed deal did nothing)
+                      "entities": {"entity_type": entity_type, "entity_id": obj.id, "action": t["action"], "to_state": t["to_state"]}}
         if t.get("passed"):  # the deal has gone past this move: shown, but it can't be run
             action.update(disabled=True, reason=t["passed"])
         actions.append(action)
     over = lifecycle_service.taken_over(db, tenant_id, entity_type, obj)
     actions += [{**s, "disabled": True, "reason": over[0]} if over else s for s in _process_steps(db, entity_type, obj)]
+    if entity_type in ("quote", "order"):
+        # revisions (crm_core/deal_revision.py): the revise form starts from what the quote / order has now
+        from app import capabilities
+
+        revision_buttons = capabilities.service("revision.buttons")(db, tenant_id, entity_type, obj)
+        if any(b["intent"] == "INT-30" for b in revision_buttons):
+            actions = [a for a in actions if a["intent"] != "INT-30" or a.get("disabled")]
+        actions += [{**b, "disabled": True, "reason": over[0]} if over else b for b in revision_buttons]
     if entity_type == "opportunity" and obj.stage.value == "feasible":
         actions = _feasible_by_map(db, tenant_id, user, obj, actions)
     if entity_type == "order" and obj.status.value == "activating" and role == "admin":
@@ -200,11 +283,16 @@ def for_record(db: Session, tenant_id: int, user: User, entity_type: str, obj) -
 
     seen: set[tuple] = set()
     out = []
+    from app.crm_core import page_records
+    from app.orchestration.process_journey import record_segment
+
+    actual_segment = record_segment(obj)
+    hidden = page_records.hidden_actions(db, tenant_id, entity_type, actual_segment)  # the record's page hides these
     for a in actions:
         sig = (a["intent"], tuple(sorted((k, str(v)) for k, v in a["entities"].items())))
-        from app.orchestration.process_journey import record_segment
+        if a["intent"] in hidden:
+            continue
         meta = intent_registry.entry(db, tenant_id, a["intent"]) or {}
-        actual_segment = record_segment(obj)
         if meta.get("segment") and actual_segment and meta["segment"] != actual_segment:
             continue
         if sig in seen or intent_registry.availability(db, tenant_id, user, a["intent"], a["entities"]):

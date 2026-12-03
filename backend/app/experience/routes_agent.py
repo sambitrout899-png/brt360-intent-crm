@@ -36,6 +36,9 @@ class AgentStepIn(BaseModel):
     intent_type: str | None = None
     entities: dict[str, Any] = {}
     text: str = ""
+    # a step the goal planner added (and why) - kept when the plan is re-checked
+    added: bool = False
+    why: str = ""
 
 
 class AgentRunIn(BaseModel):

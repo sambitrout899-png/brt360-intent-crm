@@ -148,6 +148,18 @@ def get_or_create_billing_account(db: Session, tenant_id: int, party_id: int) ->
     return account
 
 
+def billing_account_of(db: Session, order: Order) -> BillingAccount:
+    """The billing account that pays for an order: its service account's (the account hierarchy - a service
+    account can be billed to a billing account above it) - for a flat customer, the customer's own."""
+    from app.models.accounts import ServiceAccount
+
+    sa = db.get(ServiceAccount, order.service_account_id) if order.service_account_id else None
+    account = db.get(BillingAccount, sa.billing_account_id) if sa is not None and sa.billing_account_id else None
+    if account is not None and account.tenant_id == order.tenant_id:
+        return account
+    return get_or_create_billing_account(db, order.tenant_id, order.party_id)
+
+
 def apply_billing_adjustment(
     db: Session, billing_account_id: int, order_id: int | None, amount: float, reason: str
 ) -> BillingAdjustment:

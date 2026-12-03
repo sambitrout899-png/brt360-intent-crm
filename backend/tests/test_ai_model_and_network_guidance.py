@@ -73,7 +73,7 @@ def test_guidance_proposes_and_applies_only_what_was_kept(client, monkeypatch):
     attrs = {a["name"]: a for a in client.get("/api/admin/product-model/Fiber 900").json()["attributes"]}
     assert attrs["VLAN ID"]["capture_stage"] == "installation" and attrs["VLAN ID"]["required"]
     assert attrs["Access Medium"]["capture_stage"] == "sales" and attrs["Access Medium"]["kind"] == "technical"
-    assert {"value": "36 months", "type": "percent", "amount": -12.0} in attrs["Contract term"]["price_impacts"]
+    assert {"value": "36 months", "type": "percent", "amount": -12.0, "charge": "recurring"} in attrs["Contract term"]["price_impacts"]
     assert "Static IPs" in attrs  # its removal wasn't kept
 
     # a pricing attribute can't wait for installation; a rule is not an attribute change
@@ -97,6 +97,9 @@ def _order_with_vlan_at_installation(client):
 
 
 def test_network_attributes_are_set_at_installation_not_at_order_approval(client, monkeypatch):
+    from test_sales_to_order import classic_fulfillment
+
+    classic_fulfillment(client)  # INT-26 closes the classic installation work order
     order_id = _order_with_vlan_at_installation(client)
     assert client.get(f"/api/orders/{order_id}").json()["configuration"][0]["missing"] == []
     approved = run(client, "INT-25", order_id=order_id, decision="approve")
@@ -110,7 +113,8 @@ def test_network_attributes_are_set_at_installation_not_at_order_approval(client
     # without an AI engine the modelled attributes are listed, with no defaults
     monkeypatch.setattr(llm, "resolve", lambda *a, **k: None)
     plain = client.get(f"/api/field-service/work-orders/{wo}/network-attributes").json()
-    assert plain["engine"] is None and [a["name"] for a in plain["products"][0]["attributes"]] == ["VLAN ID"]
+    # a fibre product: the engineer also records the ONT serial and the optical power (network_guidance._FIBRE)
+    assert plain["engine"] is None and [a["name"] for a in plain["products"][0]["attributes"]] == ["VLAN ID", "ONT serial", "Optical power (dBm)"]
 
     calls: list[str] = []
     _ai(monkeypatch, {"summary": "Fibre over the serving OLT", "products": [{"product": "Fiber 900", "attributes": [
@@ -126,7 +130,8 @@ def test_network_attributes_are_set_at_installation_not_at_order_approval(client
     assert attrs["VLAN ID"]["value"] == "301" and attrs["VLAN ID"]["modelled"]
     # the model may not invent an inventory identifier: nothing is held or free here, so it's left to the engineer
     assert attrs["OLT Port"]["value"] == "" and any("OLT-9/1/4" in n for n in proposal["notes"])
-    assert not attrs["ONT Serial"]["modelled"]
+    # the AI's "ONT Serial" is the fibre installation's own "ONT serial" row - one row, not two
+    assert not attrs["ONT serial"]["modelled"] and "ONT Serial" not in attrs
 
     item_id = proposal["products"][0]["order_item_id"]
     wrong = client.post(f"/api/field-service/work-orders/{wo}/network-attributes",

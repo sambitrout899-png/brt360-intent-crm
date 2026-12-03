@@ -654,6 +654,32 @@ def lint(design: dict[str, Any]) -> list[dict[str, str]]:
     for a in design.get("attributes", []):
         if a["kind"] == "pricing" and not a["price_impacts"] and not a.get("affects_provisioning") and _key(a["name"]) not in in_formulas:
             add("info", f"{a['name']} is marked as affecting the price but has no price impact")
+        options = [v for v in a.get("values") or [] if str(v).strip()]
+        impacts = [i for i in a.get("price_impacts") or [] if i["value"] != "*"]
+        if options and impacts:
+            # a price impact names an option (or a band of them) - one that matches none never changes a price
+            for i in impacts:
+                if not any(pc.impact_applies(i["value"], v, a.get("unit"), options) for v in options):
+                    add("warning", f"{a['name']}: the price change \"{i['value']}\" matches none of its options ({', '.join(options)}) - "
+                                   "it never applies; name an option (e.g. \"200 Mbps: +10%\") or a band (\"101-200: +10%\")")
+            if any(pc.band(i["value"]) for i in impacts):
+                uncovered = [v for v in options if not any(pc.impact_applies(i["value"], v, a.get("unit"), options) for i in impacts)]
+                if uncovered:
+                    add("info", f"{a['name']}: {', '.join(uncovered)} {'is' if len(uncovered) == 1 else 'are'} in no price band - charged the base price")
+        if options and a.get("default") not in (None, "") and _key(a["default"]) not in {_key(v) for v in options}:
+            add("warning", f"{a['name']}: its default \"{a['default']}\" is not one of its options")
+        if options and a.get("required") and a.get("default") in (None, "") and len(options) > 1:
+            add("info", f"{a['name']} is mandatory and has no default - every quote has to pick it")
+    # the product's name promises a value its options don't offer ("Business Broadband 200 Mbps" sold at 100 Mbps - 1 Gbps)
+    name = str(design.get("offering_name") or "")
+    for m in re.finditer(r"(\d[\d,.]*)\s*(kbps|mbps|gbps|gb|mb|months?)\b", name, re.I):
+        said = f"{m.group(1)} {m.group(2)}"
+        unit_attrs = [a for a in design.get("attributes", []) if a.get("values") and any(re.search(re.escape(m.group(2)), str(v), re.I) for v in a["values"])]
+        for a in unit_attrs:
+            if not any(_key(v) == _key(said) for v in a["values"]):
+                add("info", f"The name says {said} but {a['name']} offers {', '.join(a['values'])}")
+            elif a.get("default") in (None, ""):
+                add("info", f"The name says {said} - make it {a['name']}'s default so a quote starts there")
         if a.get("required") and a.get("component") and not a.get("default"):
             add("info", f"{a['name']} is mandatory inside optional {a['component']} - users must fill it whenever they add {a['component']}")
     for c in design.get("components", []):

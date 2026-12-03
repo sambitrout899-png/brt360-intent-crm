@@ -66,10 +66,12 @@ export function allPanes(root: HTMLElement): HTMLElement[] {
   return out;
 }
 
-/** Stable enough across visits: title text and position among its siblings. */
+/** Stable enough across visits: title text and position among its siblings.
+ * Numbers are left out, so a heading with counts ("2 accounts · 3 assets")
+ * keeps one layout across customers instead of one per count. */
 export function paneId(el: Element): string {
   const head = headOf(el);
-  const text = (head?.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
+  const text = (head?.textContent ?? "").replace(/[\d.,₹%]+/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
   const index = el.parentElement ? Array.prototype.indexOf.call(el.parentElement.children, el) : 0;
   return `${text}|${index}`;
 }

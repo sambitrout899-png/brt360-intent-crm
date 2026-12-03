@@ -14,7 +14,7 @@ from typing import Any
 
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -64,6 +64,17 @@ def _frozen(db, order, offering):
 
 router = APIRouter(prefix="/api", tags=["crm"])
 
+# A list endpoint returns everything unless the screen asks for a page: ?limit=&offset= - the total then
+# comes in the X-Total-Count header (a picker that shows 50 customers asks for 50, not for all of them).
+Limit = Query(default=None, ge=1, le=10000)
+
+
+def _page(query, response: Response, limit: int | None, offset: int = 0) -> list:
+    if limit is None:
+        return query.all()
+    response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    return query.offset(max(0, offset)).limit(limit).all()
+
 
 def _require_visible(db: Session, access: Access, entity_type: str, entity_id: int, label: str) -> None:
     # Same 404 as a missing record - never confirm that a hidden one exists.
@@ -77,6 +88,34 @@ def _visible_party_filter(db: Session, access: Access, column):
 
 
 # ---------- converters (handle the fields that need a join/lookup) ----------
+
+
+def _chunks(ids, size: int = 900):
+    ids = [i for i in dict.fromkeys(ids) if i is not None]
+    for n in range(0, len(ids), size):
+        yield ids[n:n + size]
+
+
+def _session_of(obj) -> Session:
+    from sqlalchemy.orm import object_session
+
+    return object_session(obj)
+
+
+def _sales_names(db: Session, lead_ids=(), opp_ids=(), user_ids=()) -> dict[str, dict]:
+    """Who a lead, opportunity or quote is for - read in a few queries for a whole list, so the Sales Pipeline can
+    show and search by customer, deal and creator instead of bare numbers.
+    {"opp": {opp_id: (name, lead_id)}, "lead": {lead_id: party name}, "user": {user_id: name}}"""
+    opps: dict[int, tuple[str, int]] = {}
+    for chunk in _chunks(opp_ids):
+        opps.update({i: (n, lid) for i, n, lid in db.query(Opportunity.id, Opportunity.name, Opportunity.lead_id).filter(Opportunity.id.in_(chunk))})
+    leads: dict[int, str] = {}
+    for chunk in _chunks([*lead_ids, *(lid for _, lid in opps.values())]):
+        leads.update(dict(db.query(Lead.id, Party.name).join(Party, Party.id == Lead.party_id).filter(Lead.id.in_(chunk)).all()))
+    users: dict[int, str] = {}
+    for chunk in _chunks(user_ids):
+        users.update(dict(db.query(User.id, User.name).filter(User.id.in_(chunk)).all()))
+    return {"opp": opps, "lead": leads, "user": users}
 
 
 def _approval_chain_dict(instance) -> dict | None:
@@ -101,46 +140,141 @@ def _approval_chain_dict(instance) -> dict | None:
     }
 
 
-def _quote_configuration(db: Session, quote: Quote) -> dict | None:
+def _quote_configuration(db: Session, quote: Quote, batch: dict[str, Any] | None = None) -> dict | None:
     from app.crm_core import product_config_service as product_config
     from app.models.process import PriceList
     from app.models.product_config import QuoteItemConfig, QuoteTerms
 
     item = quote.items[0] if quote.items else None
-    row = db.query(QuoteItemConfig).filter(QuoteItemConfig.quote_item_id == item.id).first() if item else None
-    terms = db.query(QuoteTerms).filter(QuoteTerms.quote_id == quote.id).first()
+    if batch is not None:
+        row = batch["configs"].get(item.id) if item else None
+        terms = batch["terms"].get(quote.id)
+        own_name = batch["price_lists"].get(terms.price_list_id) if terms and terms.price_list_id else None
+    else:
+        row = db.query(QuoteItemConfig).filter(QuoteItemConfig.quote_item_id == item.id).first() if item else None
+        terms = db.query(QuoteTerms).filter(QuoteTerms.quote_id == quote.id).first()
+        own = db.get(PriceList, terms.price_list_id) if terms and terms.price_list_id else None
+        own_name = own.name if own else None
     if row is None and terms is None:
         return None
-    own = db.get(PriceList, terms.price_list_id) if terms and terms.price_list_id else None
     return {
         "pricing_attributes": product_config.loads(row.pricing_attributes_json) if row else {},
         "technical_attributes": product_config.loads(row.technical_attributes_json) if row else {},
         "price_breakdown": product_config.loads(row.price_breakdown_json) if row else {},
-        "quote_price_list": own.name if own else None,
+        "quote_price_list": own_name,
+        "service_term_months": terms.service_term_months if terms is not None else None,
     }
 
 
-def _order_configuration(db: Session, order: Order, designs: dict[str, Any] | None = None) -> list[dict]:
-    """designs: a product's current design, shared by the orders of one listing (a product is designed once, not per order line)."""
+def _quote_options():
+    """What every quote row shows, loaded with the list (not one query per quote)."""
+    from sqlalchemy.orm import selectinload
+
+    from app.models.approval import ApprovalChainInstance
+
+    return (selectinload(Quote.items), selectinload(Quote.feasibility_result), selectinload(Quote.purchase_order),
+            selectinload(Quote.chain_instance).selectinload(ApprovalChainInstance.steps),
+            selectinload(Quote.chain_instance).selectinload(ApprovalChainInstance.template))
+
+
+def _quote_batch(db: Session, quotes: list[Quote]) -> dict[str, Any]:
+    """The rest of what the quote rows show, for all of them at once."""
+    from sqlalchemy import func
+
+    from app.crm_core import batch
+    from app.models.process import PriceList
+    from app.models.product_config import QuoteItemConfig, QuoteTerms
+
+    ids = [q.id for q in quotes]
+    item_ids = [q.items[0].id for q in quotes if q.items]
+    terms = batch.first(db.query(QuoteTerms), QuoteTerms.quote_id, ids, lambda t: t.quote_id)
+    return {
+        "proposals": batch.grouped(db.query(Proposal).order_by(Proposal.sent_at.desc()), Proposal.quote_id, ids, lambda p: p.quote_id),
+        "configs": batch.first(db.query(QuoteItemConfig), QuoteItemConfig.quote_item_id, item_ids, lambda c: c.quote_item_id),
+        "terms": terms,
+        "price_lists": {p.id: p.name for p in batch.rows(db.query(PriceList.id, PriceList.name), PriceList.id,
+                                                         {t.price_list_id for t in terms.values() if t.price_list_id})},
+        "documents": quote_documents.listing_many(db, ids),
+        "orders": {qid: oid for part in batch.chunks(ids) for qid, oid in
+                   db.query(Order.quote_id, func.min(Order.id)).filter(Order.quote_id.in_(part)).group_by(Order.quote_id)},
+        "overrides": quote_override_service.describe_many(db, ids),
+        # change quotes of installed B2B services - every quote of a change's opportunity is one (revisions too)
+        "changes": _changes_by_opportunity(db, {q.opportunity_id for q in quotes}),
+    }
+
+
+def _changes_by_opportunity(db: Session, opportunity_ids: set[int]) -> dict[int, dict]:
+    import json
+
+    from app.crm_core import batch
+    from app.models.abo import QuoteChange
+
+    out: dict[int, dict] = {}
+    for row in batch.rows(db.query(QuoteChange), QuoteChange.opportunity_id, opportunity_ids):
+        a = json.loads(row.assessment_json or "{}")
+        out[row.opportunity_id] = {"asset_id": row.asset_id, "operation": row.operation, "operation_label": a.get("operation_label"),
+                                   "current_monthly": a.get("current_monthly"), "new_monthly": a.get("new_monthly"),
+                                   "one_time": a.get("one_time"), "reasons": a.get("reasons", []), "status": row.status,
+                                   "order_id": row.order_id}
+    return out
+
+
+def _order_configuration(db: Session, order: Order, designs: dict[str, Any] | None = None, batch: dict[str, Any] | None = None) -> list[dict]:
+    """designs: a product's current design, shared by the orders of one listing (a product is designed once, not per order line).
+    batch: _order_batch - the list's item configurations, offerings and frozen designs read at once."""
     from app.crm_core import product_config_service as product_config
 
     designs = {} if designs is None else designs
     out = []
     for item in order.items:
-        attrs = product_config.order_item_attributes(db, item.id)
+        if batch is not None:
+            row = batch["configs"].get(item.id)
+            attrs = (product_config.loads(row.pricing_attributes_json), product_config.loads(row.technical_attributes_json)) if row else None
+        else:
+            attrs = product_config.order_item_attributes(db, item.id)
         if attrs is None and item.unit_price is None and item.status != "completed":
             continue
         attrs = attrs or ({}, {})
-        offering = db.get(ProductOffering, item.product_offering_id)
+        offering = batch["offerings"].get(item.product_offering_id) if batch is not None else db.get(ProductOffering, item.product_offering_id)
+        if offering is not None:
+            frozen = (batch["frozen"].get((order.id, offering.name.lower())) if batch is not None else _frozen(db, order, offering))
+            missing = product_config.missing_technical(db, order.tenant_id, offering.name, attrs[0], attrs[1],
+                                                       frozen or _design(db, order.tenant_id, offering.name, designs))
+        else:
+            missing = []
         out.append({"order_item_id": item.id, "offering_name": offering.name if offering else None,
                     "status": item.status,
                     "quantity": item.quantity, "unit_price": item.unit_price, "discount_pct": item.discount_pct,
                     "net_unit_price": item.net_unit_price,
-                    "pricing_attributes": attrs[0], "technical_attributes": attrs[1],
-                    "missing": product_config.missing_technical(db, order.tenant_id, offering.name, attrs[0], attrs[1],
-                                                               _frozen(db, order, offering) or _design(db, order.tenant_id, offering.name, designs))
-                    if offering else []})
+                    "pricing_attributes": attrs[0], "technical_attributes": attrs[1], "missing": missing})
     return out
+
+
+def _order_batch(db: Session, tenant_id: int, orders: list[Order]) -> dict[str, Any]:
+    """What the order rows show beyond the order itself - for the whole list at once."""
+    from app.crm_core import batch, instance_service
+    from app.models.approval import ApprovalChainInstance
+    from app.models.product_config import OrderItemConfig
+    from app.models.product_model import ProductInstance
+
+    ids = [o.id for o in orders]
+    item_ids = [i.id for o in orders for i in o.items]
+    frozen: dict[tuple[int, str], Any] = {}
+    for inst in batch.rows(db.query(ProductInstance).filter(ProductInstance.tenant_id == tenant_id, ProductInstance.context_type == "order")
+                           .order_by(ProductInstance.id.desc()), ProductInstance.context_id, ids):
+        frozen.setdefault((inst.context_id, (inst.offering_name or "").lower()), instance_service.design(inst))
+    gate = approval_service.DISCOUNT_GATE
+    from app.crm_core import abo_service
+
+    return {
+        "abo": abo_service.order_actions(db, tenant_id, ids),  # O -> A: an asset-based order's action and asset
+        "configs": batch.first(db.query(OrderItemConfig), OrderItemConfig.order_item_id, item_ids, lambda c: c.order_item_id),
+        "offerings": {o.id: o for o in db.query(ProductOffering).filter(ProductOffering.tenant_id == tenant_id)},
+        "frozen": frozen,
+        "discount": batch.first(db.query(ApprovalChainInstance).filter(ApprovalChainInstance.entity_type == "order",
+                                                                       ApprovalChainInstance.gate == gate),
+                                ApprovalChainInstance.entity_id, ids, lambda a: a.entity_id),
+    }
 
 
 def _design(db: Session, tenant_id: int, offering_name: str, designs: dict[str, Any]) -> dict[str, Any]:
@@ -151,7 +285,8 @@ def _design(db: Session, tenant_id: int, offering_name: str, designs: dict[str, 
     return designs[offering_name]
 
 
-def _quote_out(db: Session, quote: Quote, offering_names: dict[int, str]) -> QuoteOut:
+def _quote_out(db: Session, quote: Quote, offering_names: dict[int, str], batch: dict[str, Any] | None = None) -> QuoteOut:
+    """batch: _quote_batch for a list (None: one quote, read just for it)."""
     items = [
         QuoteItemOut(
             id=i.id,
@@ -162,12 +297,17 @@ def _quote_out(db: Session, quote: Quote, offering_names: dict[int, str]) -> Quo
         )
         for i in quote.items
     ]
-    proposals = (
-        db.query(Proposal).filter(Proposal.quote_id == quote.id).order_by(Proposal.sent_at.desc()).all()
-    )
+    proposals = (batch["proposals"].get(quote.id, []) if batch is not None
+                 else db.query(Proposal).filter(Proposal.quote_id == quote.id).order_by(Proposal.sent_at.desc()).all())
+    names = (batch or {}).get("names") or _sales_names(db, opp_ids=[quote.opportunity_id], user_ids=[quote.sys_created_by])
+    opp_name, opp_lead = names["opp"].get(quote.opportunity_id, (None, None))
     return QuoteOut(
         id=quote.id,
         opportunity_id=quote.opportunity_id,
+        opportunity_name=opp_name,
+        party_name=names["lead"].get(opp_lead),
+        created_by=quote.sys_created_by,
+        created_by_name=names["user"].get(quote.sys_created_by),
         status=quote.status.value,
         total_price=quote.total_price,
         requested_discount_pct=quote.requested_discount_pct,
@@ -185,17 +325,29 @@ def _quote_out(db: Session, quote: Quote, offering_names: dict[int, str]) -> Quo
              "matched_at": quote.purchase_order.matched_at, "match_notes": quote.purchase_order.match_notes}
             if quote.purchase_order is not None else None
         ),
-        configuration=_quote_configuration(db, quote),
-        documents=quote_documents.listing(db, quote.id),
-        order_id=db.query(Order.id).filter(Order.quote_id == quote.id).order_by(Order.id).limit(1).scalar(),
-        price_override=quote_override_service.describe(db, quote.id),
+        configuration=_quote_configuration(db, quote, batch),
+        documents=batch["documents"].get(quote.id, []) if batch is not None else quote_documents.listing(db, quote.id),
+        order_id=(batch["orders"].get(quote.id) if batch is not None
+                  else db.query(Order.id).filter(Order.quote_id == quote.id).order_by(Order.id).limit(1).scalar()),
+        price_override=batch["overrides"].get(quote.id) if batch is not None else quote_override_service.describe(db, quote.id),
+        change=batch["changes"].get(quote.opportunity_id) if batch is not None else _change_of(db, quote),
     )
 
 
-def _lead_out(lead: Lead) -> LeadOut:
+def _change_of(db: Session, quote: Quote) -> dict | None:
+    from app.crm_core import change_quote
+
+    return change_quote.summary(db, quote)
+
+
+def _lead_out(lead: Lead, names: dict | None = None) -> LeadOut:
+    names = names or _sales_names(_session_of(lead), lead_ids=[lead.id], user_ids=[lead.sys_created_by])
     return LeadOut(
         id=lead.id,
         party_id=lead.party_id,
+        party_name=names["lead"].get(lead.id),
+        created_by=lead.sys_created_by,
+        created_by_name=names["user"].get(lead.sys_created_by),
         source=lead.source,
         region=lead.region,
         owner_name=lead.owner_name,
@@ -208,7 +360,7 @@ def _lead_out(lead: Lead) -> LeadOut:
 
 
 def _order_out(db: Session, order: Order, party_name: str, service_account_name: str, designs: dict[str, Any] | None = None,
-               work_orders: list | None = None) -> OrderOut:
+               work_orders: list | None = None, batch: dict[str, Any] | None = None) -> OrderOut:
     service_orders = [
         ServiceOrderOut(
             id=so.id,
@@ -241,9 +393,19 @@ def _order_out(db: Session, order: Order, party_name: str, service_account_name:
         fulfillment_work_orders=[WorkOrderOut.model_validate(w) for w in fulfillment_work_orders],
         milestones=[{"code": m.code, "label": m.label, "detail": m.detail, "reached_at": m.reached_at} for m in order.milestones],
         segment=order.profile.segment if order.profile is not None else None,
-        discount_approval=_approval_chain_dict(approval_service.get_chain_instance(db, "order", order.id, "discount")),
-        configuration=_order_configuration(db, order, designs),
+        discount_approval=_approval_chain_dict(batch["discount"].get(order.id) if batch is not None
+                                               else approval_service.get_chain_instance(db, "order", order.id, "discount")),
+        configuration=_order_configuration(db, order, designs, batch),
+        **_abo_link(db, order, batch),
     )
+
+
+def _abo_link(db: Session, order: Order, batch: dict[str, Any] | None) -> dict[str, Any]:
+    """An asset-based order reads as what it does (Modify, Suspend, ...) and names the asset it changes."""
+    from app.crm_core import abo_service
+
+    found = (batch["abo"] if batch is not None and "abo" in batch else abo_service.order_actions(db, order.tenant_id, [order.id])).get(order.id)
+    return {"order_action": found[0], "asset_id": found[1]} if found else {}
 
 
 def _billing_account_out(account: BillingAccount, party_name: str) -> BillingAccountOut:
@@ -315,21 +477,24 @@ def _offering_names(db: Session, tenant_id: int) -> dict[int, str]:
 
 @router.get("/parties", response_model=list[PartyOut])
 def list_parties(
-    q: str | None = None, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(get_access)
+    response: Response, q: str | None = None, limit: int | None = Limit, offset: int = 0, db: Session = Depends(get_db),
+    tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(get_access)
 ) -> list[Party]:
+    from sqlalchemy.orm import selectinload
+
     query = access_service.apply(db.query(Party).filter(Party.tenant_id == tenant_id), Party, db, access, "party")
     if q:
         query = query.filter(Party.name.ilike(f"%{q}%"))
-    return query.order_by(Party.name).all()
+    return _page(query.options(selectinload(Party.profile)).order_by(Party.name), response, limit, offset)
 
 
 @router.get("/customers")
-def customers(q: str | None = None, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id),
-              access: Access = Depends(get_access)) -> list[dict]:
-    """The customers the caller can see, each with status, segment, MRR, open deals and open issues."""
+def customers(q: str | None = None, limit: int | None = Limit, offset: int = 0, db: Session = Depends(get_db),
+              tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(get_access)) -> list[dict]:
+    """The customers the caller can see, each with status, segment, MRR, open deals and open issues (a page of them: ?limit=)."""
     from app.crm_core import customer_overview
 
-    return customer_overview.customer_list(db, tenant_id, access, q)
+    return customer_overview.customer_list(db, tenant_id, access, q, limit, offset)
 
 
 @router.get("/customers/{party_id}/overview")
@@ -391,10 +556,13 @@ def party_360(party_id: int, db: Session = Depends(get_db), tenant_id: int = Dep
     for o in orders:
         orders_by_service_account.setdefault(o.service_account_id, []).append(o)
 
+    names = _sales_names(db, lead_ids=[l.id for l in leads] + [o.lead_id for o in opportunities],
+                         opp_ids=[q.opportunity_id for q in quotes],
+                         user_ids=[r.sys_created_by for r in (*leads, *opportunities, *quotes)])
     return Party360Out(
         party=PartyOut.model_validate(party),
-        leads=[_lead_out(l) for l in leads],
-        opportunities=[_opportunity_out(o) for o in opportunities],
+        leads=[_lead_out(l, names) for l in leads],
+        opportunities=[_opportunity_out(o, names) for o in opportunities],
         quotes=[_quote_out(db, q, offering_names) for q in quotes],
         orders=[_order_out(db, o, party.name, service_account_names.get(o.service_account_id, "?")) for o in orders],
         service_accounts=[
@@ -423,9 +591,22 @@ def party_360(party_id: int, db: Session = Depends(get_db), tenant_id: int = Dep
 
 
 @router.get("/leads", response_model=list[LeadOut])
-def list_leads(db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(get_access)) -> list[LeadOut]:
-    leads = access_service.apply(db.query(Lead).filter(Lead.tenant_id == tenant_id), Lead, db, access, "lead").order_by(Lead.created_at.desc()).all()
-    return [_lead_out(lead) for lead in leads]
+def list_leads(response: Response, limit: int | None = Limit, offset: int = 0, db: Session = Depends(get_db),
+               tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(get_access)) -> list[LeadOut]:
+    leads = _page(access_service.apply(db.query(Lead).filter(Lead.tenant_id == tenant_id), Lead, db, access, "lead")
+                  .options(*_chain_options(Lead)).order_by(Lead.created_at.desc()), response, limit, offset)
+    names = _sales_names(db, lead_ids=[l.id for l in leads], user_ids=[l.sys_created_by for l in leads])
+    return [_lead_out(lead, names) for lead in leads]
+
+
+def _chain_options(model):
+    """A record's approval (its steps and template) loaded with the list."""
+    from sqlalchemy.orm import selectinload
+
+    from app.models.approval import ApprovalChainInstance
+
+    return (selectinload(model.chain_instance).selectinload(ApprovalChainInstance.steps),
+            selectinload(model.chain_instance).selectinload(ApprovalChainInstance.template))
 
 
 @router.get("/leads/{lead_id}", response_model=LeadOut)
@@ -437,11 +618,15 @@ def lead_detail(lead_id: int, db: Session = Depends(get_db), tenant_id: int = De
     return _lead_out(lead)
 
 
-def _opportunity_out(opportunity: Opportunity) -> OpportunityOut:
+def _opportunity_out(opportunity: Opportunity, names: dict | None = None) -> OpportunityOut:
+    names = names or _sales_names(_session_of(opportunity), lead_ids=[opportunity.lead_id], user_ids=[opportunity.sys_created_by])
     return OpportunityOut(
         id=opportunity.id,
         lead_id=opportunity.lead_id,
         name=opportunity.name,
+        party_name=names["lead"].get(opportunity.lead_id),
+        created_by=opportunity.sys_created_by,
+        created_by_name=names["user"].get(opportunity.sys_created_by),
         stage=opportunity.stage.value,
         offering_name=opportunity.offering_name,
         quantity=opportunity.quantity or 1,
@@ -474,13 +659,20 @@ def _opportunity_out(opportunity: Opportunity) -> OpportunityOut:
 
 @router.get("/opportunities", response_model=list[OpportunityOut])
 def list_opportunities(
-    stage: str | None = None, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(get_access)
+    response: Response, stage: str | None = None, limit: int | None = Limit, offset: int = 0, db: Session = Depends(get_db),
+    tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(get_access)
 ):
+    from sqlalchemy.orm import selectinload
+
+    from app.models.feasibility import FeasibilityAssessment
+
     query = access_service.apply(db.query(Opportunity).filter(Opportunity.tenant_id == tenant_id), Opportunity, db, access, "opportunity")
     if stage:
         query = query.filter(Opportunity.stage == stage)
-    opportunities = query.order_by(Opportunity.updated_at.desc()).all()
-    return [_opportunity_out(o) for o in opportunities]
+    query = query.options(selectinload(Opportunity.config), selectinload(Opportunity.feasibility_assessments).selectinload(FeasibilityAssessment.results))
+    opportunities = _page(query.order_by(Opportunity.updated_at.desc()), response, limit, offset)
+    names = _sales_names(db, lead_ids=[o.lead_id for o in opportunities], user_ids=[o.sys_created_by for o in opportunities])
+    return [_opportunity_out(o, names) for o in opportunities]
 
 
 @router.get("/opportunities/{opportunity_id}", response_model=OpportunityOut)
@@ -495,12 +687,16 @@ def opportunity_detail(
 
 
 @router.get("/quotes", response_model=list[QuoteOut])
-def list_quotes(status: str | None = None, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(get_access)):
+def list_quotes(response: Response, status: str | None = None, limit: int | None = Limit, offset: int = 0, db: Session = Depends(get_db),
+                tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(get_access)):
     offering_names = _offering_names(db, tenant_id)
     query = access_service.apply(db.query(Quote).filter(Quote.tenant_id == tenant_id), Quote, db, access, "quote")
     if status:
         query = query.filter(Quote.status == status)
-    return [_quote_out(db, q, offering_names) for q in query.order_by(Quote.created_at.desc()).all()]
+    quotes = _page(query.options(*_quote_options()).order_by(Quote.created_at.desc()), response, limit, offset)
+    batch = _quote_batch(db, quotes)
+    batch["names"] = _sales_names(db, opp_ids=[q.opportunity_id for q in quotes], user_ids=[q.sys_created_by for q in quotes])
+    return [_quote_out(db, q, offering_names, batch) for q in quotes]
 
 
 @router.get("/quotes/{quote_id}", response_model=QuoteOut)
@@ -584,28 +780,31 @@ def quote_document_upload(quote_id: int, payload: QuoteDocumentIn, db: Session =
 
 
 @router.get("/orders", response_model=list[OrderOut])
-def list_orders(status: str | None = None, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(get_access)):
+def list_orders(response: Response, status: str | None = None, limit: int | None = Limit, offset: int = 0, db: Session = Depends(get_db),
+                tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(get_access)):
     query = access_service.apply(db.query(Order).filter(Order.tenant_id == tenant_id), Order, db, access, "order")
     if status:
         query = query.filter(Order.status == status)
     from sqlalchemy.orm import selectinload
 
+    from app.crm_core import batch as batching
     from app.models.orders import ServiceOrder
 
     # what every order shows, read for the whole list at once (not one query per order)
-    orders = query.options(selectinload(Order.items), selectinload(Order.service_orders).selectinload(ServiceOrder.resources),
-                           selectinload(Order.milestones), selectinload(Order.profile)).order_by(Order.created_at.desc()).all()
-    work_orders: dict[int, list] = {}
-    for w in (db.query(WorkOrder).filter(WorkOrder.order_id.in_([o.id for o in orders] or [-1]), WorkOrder.kind != "field_dispatch")
-              .order_by(WorkOrder.created_at)):
-        work_orders.setdefault(w.order_id, []).append(w)
+    orders = _page(query.options(selectinload(Order.items), selectinload(Order.service_orders).selectinload(ServiceOrder.resources),
+                                 selectinload(Order.milestones), selectinload(Order.profile), *_chain_options(Order))
+                   .order_by(Order.created_at.desc()), response, limit, offset)
+    work_orders = batching.grouped(db.query(WorkOrder).options(selectinload(WorkOrder.completion_evidence))
+                                   .filter(WorkOrder.kind != "field_dispatch").order_by(WorkOrder.created_at),
+                                   WorkOrder.order_id, [o.id for o in orders], lambda w: w.order_id)
     party_names = {p.id: p.name for p in db.query(Party.id, Party.name).filter(Party.tenant_id == tenant_id).all()}
     service_account_names = {
         sa.id: sa.name for sa in db.query(ServiceAccount.id, ServiceAccount.name).filter(ServiceAccount.tenant_id == tenant_id).all()
     }
     designs: dict[str, Any] = {}  # each product's design, worked out once for the whole list
+    extra = _order_batch(db, tenant_id, orders)
     return [_order_out(db, o, party_names.get(o.party_id, "?"), service_account_names.get(o.service_account_id, "?"), designs,
-                       work_orders.get(o.id, [])) for o in orders]
+                       work_orders.get(o.id, []), extra) for o in orders]
 
 
 @router.get("/orders/{order_id}", response_model=OrderOut)
@@ -621,7 +820,9 @@ def order_detail(order_id: int, db: Session = Depends(get_db), tenant_id: int = 
 
 @router.get("/billing-accounts", response_model=list[BillingAccountOut])
 def list_billing_accounts(db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(get_access)):
-    query = db.query(BillingAccount).filter(BillingAccount.tenant_id == tenant_id)
+    from sqlalchemy.orm import selectinload
+
+    query = db.query(BillingAccount).filter(BillingAccount.tenant_id == tenant_id).options(selectinload(BillingAccount.adjustments))
     party_filter = _visible_party_filter(db, access, BillingAccount.party_id)
     accounts = (query if party_filter is None else query.filter(party_filter)).all()
     party_names = {p.id: p.name for p in db.query(Party.id, Party.name).filter(Party.tenant_id == tenant_id).all()}
@@ -633,12 +834,17 @@ def list_billing_accounts(db: Session = Depends(get_db), tenant_id: int = Depend
 
 @router.get("/tickets", response_model=list[TroubleTicketOut])
 def list_tickets(
+    response: Response,
     status: str | None = None,
     severity: str | None = None,
+    limit: int | None = Limit,
+    offset: int = 0,
     db: Session = Depends(get_db),
     tenant_id: int = Depends(get_current_tenant_id), access: Access = Depends(get_access),
 ):
-    query = db.query(TroubleTicket).filter(TroubleTicket.tenant_id == tenant_id)
+    from sqlalchemy.orm import selectinload
+
+    query = db.query(TroubleTicket).filter(TroubleTicket.tenant_id == tenant_id).options(selectinload(TroubleTicket.root_cause_analysis))
     party_filter = _visible_party_filter(db, access, TroubleTicket.party_id)
     if party_filter is not None:
         query = query.filter(or_(TroubleTicket.party_id.is_(None), party_filter))
@@ -646,7 +852,7 @@ def list_tickets(
         query = query.filter(TroubleTicket.status == status)
     if severity:
         query = query.filter(TroubleTicket.severity == severity)
-    return [_ticket_out(t) for t in query.order_by(TroubleTicket.created_at.desc()).all()]
+    return [_ticket_out(t) for t in _page(query.order_by(TroubleTicket.created_at.desc()), response, limit, offset)]
 
 
 @router.get("/tickets/{ticket_id}", response_model=TroubleTicketOut)
@@ -663,7 +869,12 @@ def ticket_detail(
 def list_work_orders(
     status: str | None = None, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)
 ):
-    query = db.query(WorkOrder).filter(WorkOrder.tenant_id == tenant_id)
+    from sqlalchemy.orm import selectinload
+
+    from app.models.assurance import TechnicianAssignment
+
+    query = db.query(WorkOrder).filter(WorkOrder.tenant_id == tenant_id).options(
+        selectinload(WorkOrder.completion_evidence), selectinload(WorkOrder.assignment).selectinload(TechnicianAssignment.technician))
     if status:
         query = query.filter(WorkOrder.status == status)
     return [_work_order_out(w) for w in query.order_by(WorkOrder.created_at.desc()).all()]
@@ -682,9 +893,12 @@ def dashboard_insights(days: int = 30, db: Session = Depends(get_db), tenant_id:
                        access: Access = Depends(get_access)) -> dict:
     """KPIs with trends, funnel, pipeline, revenue mix, what needs attention,
     intent activity, the team and plain-language insights - over what the
-    caller can see."""
+    caller can see. Only for those whose roles give them the sales dashboard."""
+    from app import capabilities
     from app.crm_core import dashboard_service
 
+    if not capabilities.service("dashboards.allowed")(db, access, "sales"):
+        raise HTTPException(403, "The sales dashboard isn't one of yours - your home dashboard is on the Dashboard page.")
     return dashboard_service.insights(db, tenant_id, access, max(7, min(days, 365)))
 
 
@@ -719,8 +933,10 @@ def dashboard_summary(db: Session = Depends(get_db), tenant_id: int = Depends(ge
     mrr = sum(o.monthly_price for o in active_orders_list)
     from app.crm_core import abo_service
     from app.models.fulfillment import AssetStatus
-    visible_parties = access_service.apply(db.query(Party).filter(Party.tenant_id == tenant_id), Party, db, access, "party").all()
-    active_assets = [a for p in visible_parties for a in abo_service.customer_assets(db, tenant_id, p.id) if a.status == AssetStatus.active]
+    # the customers' live services in one query (not one per customer)
+    visible_ids = {pid for (pid,) in access_service.apply(db.query(Party.id).filter(Party.tenant_id == tenant_id), Party, db, access, "party")}
+    active_assets = [a for pid, assets in abo_service.customers_assets(db, tenant_id).items() if pid in visible_ids
+                     for a in assets if a.status == AssetStatus.active]
     mrr += sum(abo_service.recurring_price(a) for a in active_assets)
     active_orders += len(active_assets)
 

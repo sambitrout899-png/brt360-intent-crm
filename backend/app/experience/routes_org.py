@@ -56,6 +56,7 @@ def access_catalog() -> AccessCatalogOut:
     return AccessCatalogOut(
         pages=[{"key": k, "label": label} for k, label in access_service.PAGES],
         data_scopes=[{"key": k, "label": label} for k, label in access_service.DATA_SCOPES],
+        dashboards=[{"key": k, "label": title} for k, (title, _) in access_service.DASHBOARDS.items()],
     )
 
 
@@ -132,6 +133,7 @@ def _role_out(db: Session, role: AppRole) -> AppRoleOut:
         name=role.name,
         description=role.description,
         pages=access_service.split_pages(role.pages),
+        dashboard=role.dashboard or "",
         is_active=role.is_active,
         user_count=count,
     )
@@ -151,6 +153,13 @@ def _clean_pages(pages: list[str]) -> str:
     return ",".join(k for k in access_service.PAGE_KEYS if k in pages)
 
 
+def _clean_dashboard(kind: str) -> str:
+    kind = (kind or "").strip()
+    if kind and kind not in access_service.DASHBOARDS:
+        raise HTTPException(400, f"Unknown dashboard '{kind}' - one of {', '.join(access_service.DASHBOARDS)} or blank")
+    return kind
+
+
 @router.get("/roles", response_model=list[AppRoleOut])
 def list_roles(db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> list[AppRoleOut]:
     return [_role_out(db, r) for r in db.query(AppRole).filter(AppRole.tenant_id == tenant_id).order_by(AppRole.name).all()]
@@ -160,7 +169,8 @@ def list_roles(db: Session = Depends(get_db), tenant_id: int = Depends(get_curre
 def create_role(payload: AppRoleIn, db: Session = Depends(get_db), tenant_id: int = Depends(get_current_tenant_id)) -> AppRoleOut:
     if db.query(AppRole).filter(AppRole.tenant_id == tenant_id, AppRole.name == payload.name).first():
         raise HTTPException(400, f"Role '{payload.name}' already exists")
-    role = AppRole(tenant_id=tenant_id, name=payload.name, description=payload.description, pages=_clean_pages(payload.pages))
+    role = AppRole(tenant_id=tenant_id, name=payload.name, description=payload.description, pages=_clean_pages(payload.pages),
+                   dashboard=_clean_dashboard(payload.dashboard))
     db.add(role)
     db.commit()
     db.refresh(role)
@@ -173,6 +183,7 @@ def update_role(role_id: int, payload: AppRoleIn, db: Session = Depends(get_db),
     if db.query(AppRole).filter(AppRole.tenant_id == tenant_id, AppRole.name == payload.name, AppRole.id != role_id).first():
         raise HTTPException(400, f"Role '{payload.name}' already exists")
     role.name, role.description, role.pages = payload.name, payload.description, _clean_pages(payload.pages)
+    role.dashboard = _clean_dashboard(payload.dashboard)
     db.commit()
     db.refresh(role)
     return _role_out(db, role)

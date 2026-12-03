@@ -64,6 +64,8 @@ class Order(Base):
     # to a ServiceAccount, which belongs to a BillingAccount - party_id is
     # kept too since every existing query already filters by it directly.
     service_account_id: Mapped[int] = mapped_column(ForeignKey("service_accounts.id"))
+    # the billing profile the order's services are billed on (crm_core/account_hierarchy.py) - None: the payer's primary one
+    billing_profile_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     order_type: Mapped[OrderType] = mapped_column(Enum(OrderType), default=OrderType.new)
     status: Mapped[OrderStatus] = mapped_column(Enum(OrderStatus), default=OrderStatus.created)
     contract_months: Mapped[int] = mapped_column(Integer, default=12)

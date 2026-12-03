@@ -138,7 +138,10 @@ def test_a_process_is_split_across_the_engines_and_unclear_parts_are_asked(clien
     assert bp["planner"] == "rules"
     assert bp["name"] == "Discount Approval Process"  # the intro names the process, it isn't a piece of it
     kinds = {c["id"]: c["kind"] for c in bp["components"]}
-    assert kinds.get("c4") == "page" and kinds.get("c6") == "approval"
+    assert kinds.get("c6") == "approval"
+    # the new field waits for its type and rules - asked, with what was said as the suggestion
+    field = {q["id"]: q for q in bp["questions"] if q["id"].startswith("c4.field.")}
+    assert field["c4.field.discount_reason.type"]["default"] == "text" and field["c4.field.discount_reason.rules"]["default"] == "mandatory"
     # SAP is no engine's job - it is evaluated as an engineering change, not attempted
     assert [e["need"] for e in bp["engineering"]] == ["Integration with an outside system"]
     asked = {q["id"]: q for q in bp["questions"]}
@@ -215,6 +218,76 @@ def test_an_unclear_sentence_is_asked_and_can_be_rephrased_or_left_out(client):
     assert skipped["components"] == [] and skipped["skipped"] == [request] and not skipped["questions"]
     rephrased = _design(client, request, steps=bp["steps"], answers={"c1.unclear": "When an order becomes active, notify the account manager"})
     assert [c["kind"] for c in rephrased["components"]] == ["flow"]
+
+
+MESSAGE_BOX = "I want a message box to be invoked on the screen with a message \"Hello Sambit\" everytime a prospect gets saved"
+
+
+def _message_box_flow(bp):
+    assert [c["kind"] for c in bp["components"]] == ["flow"], bp["components"]
+    spec = bp["components"][0]["spec"]
+    assert spec["trigger"]["trigger_type"] == "intent" and spec["trigger"]["trigger_intent_type"] == "INT-15", spec["trigger"]
+    boxes = [n for n in spec["graph"]["nodes"] if n["type"] == "notify"]
+    assert boxes and boxes[0]["config"]["channel"] == "popup" and boxes[0]["config"]["message"] == "Hello Sambit", boxes
+
+
+def test_a_message_box_when_a_prospect_is_saved_is_a_flow_not_a_page(client, monkeypatch):
+    """The message is shown, not taken for the name of a flow to start."""
+    _message_box_flow(_design(client, MESSAGE_BOX))
+    for wording in ("Every time a prospect is saved, show a message box saying 'Welcome aboard'",
+                    "Pop up \"Check KYC\" on the screen each time a new B2B prospect is created"):
+        bp = _design(client, wording)
+        assert [c["kind"] for c in bp["components"]] == ["flow"], (wording, bp["components"])
+
+    # the AI calling it a page change doesn't send it to the Page Designer either
+    from app.crm_core import llm
+
+    def fake(target, system, user, **kw):
+        if "builder that uses ONLY these engines" not in system:
+            return {}
+        return {"name": "Hello box", "steps": [{"kind": "page", "text": MESSAGE_BOX}]}
+
+    monkeypatch.setattr(llm, "resolve", lambda *a, **k: llm.local_target("test"))
+    monkeypatch.setattr(llm, "chat_json", fake)
+    _message_box_flow(_design(client, MESSAGE_BOX))
+
+
+DISCOUNT = "Build a new process which Apply for a discount of 10 percent for all quotes for the product Vi Business Broadband"
+
+
+def test_a_standing_discount_on_a_products_quotes_is_built_and_applied(client):
+    from test_phase5_fulfillment import _launch_bundle
+
+    _launch_bundle(client, name="Vi Business Broadband", price=1000)
+    _launch_bundle(client, name="Fiber 902", price=900)
+    bp = _design(client, DISCOUNT)
+    assert [c["kind"] for c in bp["components"]] == ["flow"] and not bp["questions"], bp
+    spec = bp["components"][0]["spec"]
+    assert spec["trigger"]["trigger_intent_type"] == "INT-05"
+    assert any(n["type"] == "condition" and n["config"]["value"] == "Vi Business Broadband" for n in spec["graph"]["nodes"])
+    out = client.post("/api/process-builder/build", json={"request": DISCOUNT, "steps": bp["steps"], "mode": "execute",
+                                                           "graphs": {c["id"]: c["spec"]["graph"] for c in bp["components"]}})
+    assert out.status_code == 200, out.text
+
+    def quote(product):
+        lead = client.post("/api/intents", json={"text": "x", "structured": {"intent_type": "INT-04", "entities": {
+            "company_name": f"Disc {product}", "source": "referral", "region": "North"}}}).json()
+        opp = lead["result"]["opportunity_id"]
+        q = client.post("/api/intents", json={"text": "x", "structured": {"intent_type": "INT-05", "entities": {
+            "opportunity_id": opp, "offering_name": product}}}).json()
+        assert q["status"] == "executed", q
+        return client.get(f"/api/records/quote/{q['result']['quote_id']}").json()["core_fields"]["requested_discount_pct"]
+
+    assert quote("Vi Business Broadband") == 10
+    assert quote("Fiber 902") in (0, 0.0, None)  # other products keep their own discount
+    # approval rules aren't caught by it
+    assert not _discount_rule_text("Quotes with a discount of 20 percent or above need approval from the CFO")
+
+
+def _discount_rule_text(text):
+    from app.orchestration.process_builder import _discount_rule
+
+    return _discount_rule(text)
 
 
 def test_engineering_only_requests_build_nothing(client):

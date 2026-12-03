@@ -53,12 +53,20 @@ def submit_verification(
         raise ValueError("Commercial registration is for businesses. Select a personal identity document for this B2C customer.")
     if is_b2c(party) and provider_name.upper() == "WATHQ":
         raise ValueError("WATHQ is the business registration provider. Select a personal identity verification provider for this B2C customer.")
-    outcome = _stub_check(id_number)
-    detail = {
-        "verified": "",
-        "rejected": f"{provider_name} rejected this identity document.",
-        "pending": f"{provider_name} could not decide synchronously - awaiting the KYC auto-approval window.",
-    }[outcome]
+    # a connected KYC provider (Integration Hub KYC_LOOKUP) decides the documents it checks; else the built-in stand-in
+    from app import capabilities
+
+    said = capabilities.service("kyc.provider_check")(db, tenant_id, id_type, id_number, "B2C" if is_b2c(party) else "B2B")
+    if said is not None:
+        outcome, provider_said = said
+        detail = (provider_said if outcome == "rejected" else f"Verified by the KYC provider - {provider_said}")[:300]
+    else:
+        outcome = _stub_check(id_number)
+        detail = {
+            "verified": "",
+            "rejected": f"{provider_name} rejected this identity document.",
+            "pending": f"{provider_name} could not decide synchronously - awaiting the KYC auto-approval window.",
+        }[outcome]
 
     verification = IdentityVerification(
         tenant_id=tenant_id,

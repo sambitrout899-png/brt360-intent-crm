@@ -28,19 +28,15 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.crm_core import custom_field_service
+from app import system_fields
+from app.crm_core import contact_format, custom_field_service
 from app.db import cached
-from app.models.custom_fields import CUSTOM_FIELD_DATA_TYPES, CustomFieldDefinition
+from app.models.custom_fields import CUSTOM_FIELD_DATA_TYPES, JOINED, CustomFieldDefinition
 from app.models.pages import PageLayout, ValidationRule
 
-ENTITIES: dict[str, str] = {
-    "training_program": "Training program",
-    "party": "Prospect / Customer",
-    "lead": "Lead",
-    "opportunity": "Opportunity",
-    "quote": "Quote",
-    "order": "Order",
-}
+from app.crm_core import page_records  # noqa: E402 - every built-in record with a page, and its every column
+
+ENTITIES: dict[str, str] = {"training_program": "Training program", **{k: v[0] for k, v in page_records.RECORDS.items()}}
 SEGMENTS = ("B2B", "B2C")
 
 _INDUSTRIES = ("Banking & Finance,Government,Healthcare,Education,Retail,Manufacturing,IT & Services,Media,Hospitality,"
@@ -143,6 +139,9 @@ STANDARD_FIELDS: dict[str, list[dict[str, Any]]] = {
 
 # Mandatory on a page until the admin says otherwise.
 DEFAULT_MANDATORY: dict[str, set[str]] = {"party": {"name"}, "opportunity": {"name"}}
+# ...and per segment: a consumer (B2C) prospect is reached on their mobile and identified by an ID proof (KYC) -
+# CRM-BUG-016 / 017. A tenant's own saved page (Page Designer) decides for itself.
+DEFAULT_MANDATORY_BY_SEGMENT: dict[tuple[str, str], set[str]] = {("party", "B2C"): {"phone", "id_type", "id_number"}}
 _SECTION_ORDER = ["Basics", "Company", "Personal", "Primary contact", "Address", "KYC", "Current services", "Lead", "Requirement"]
 
 
@@ -180,7 +179,7 @@ def core_specs(db: Session, tenant_id: int, entity_type: str) -> list[dict[str, 
     """The record's own columns a page can show. A custom record has its name (and its parent, when its
     type hangs off another record); everything else on it is a field definition."""
     if not _is_custom(entity_type):
-        return CORE_FIELDS.get(entity_type, [])
+        return cached(db, ("core_specs", entity_type), (), lambda: _builtin_specs(entity_type)) if db is not None else _builtin_specs(entity_type)
     from app.crm_core import custom_record_service
 
     rt = custom_record_service.get_type(db, tenant_id, entity_type)
@@ -198,6 +197,30 @@ def core_specs(db: Session, tenant_id: int, entity_type: str) -> list[dict[str, 
                   "Basics", values=rt.parent_entity_type, core=True)
         specs.append(spec)
     return specs
+
+
+def _builtin_specs(entity_type: str) -> list[dict[str, Any]]:
+    """A built-in record's own fields: the curated ones (CORE_FIELDS), then every other column it keeps -
+    read-only (its processes keep them) and, on a record with curated pages, offered in the palette
+    rather than added to pages already designed ("extra")."""
+    from app.crm_core import lifecycle_service
+
+    curated = [dict(s) for s in CORE_FIELDS.get(entity_type, [])]
+    taken = {s["key"] for s in curated} | {s["key"] for s in STANDARD_FIELDS.get(entity_type, [])}
+    editable = set(lifecycle_service.UPDATABLE_CORE_FIELDS.get(entity_type, {}))
+    out = curated
+    for c in page_records.columns(entity_type):
+        if c["key"] in taken or (c["side"] and c["column"] in taken):
+            continue
+        spec = _f(c["key"], c["label"], c["data_type"], c["section"], values=",".join(c["values"]), core=True)
+        # editable only where the record's own update allows it (UPDATABLE_CORE_FIELDS); else it's the process's -
+        # and a system field (ids, BRT ID, timestamps, who changed it) never, for anyone
+        spec["locked"] = c["side"] is not None or c["key"] not in editable or system_fields.is_system(c["key"])
+        spec["extra"] = entity_type in CORE_FIELDS
+        if spec["locked"]:
+            spec["help_text"] = "Kept by the record's processes - shown, not typed in"
+        out.append(spec)
+    return out
 
 
 def _default_mandatory(db: Session, tenant_id: int, entity_type: str) -> set[str]:
@@ -246,11 +269,28 @@ def seed_defaults(db: Session, tenant_id: int) -> int:
 
 
 def _def_out(d: CustomFieldDefinition) -> dict[str, Any]:
+    if d.data_type == JOINED:
+        # shown from a related record - typed like the field it shows, never typed in
+        from app.crm_core import joined_fields
+
+        data_type, values = joined_fields.shown_type(d)
+        spec = joined_fields.spec_of(d)
+        return {
+            "key": d.key, "label": d.label, "data_type": data_type, "values": values, "section": d.section or "More details",
+            "segment": d.segment, "help": d.help_text or joined_fields.describe(d), "core": False, "system": False, "id": d.id,
+            "is_active": d.is_active, "position": d.position or 0, "required_everywhere": False, "locked": True,
+            "max_length": None, "char_type": None, "min_value": None, "max_value": None,
+            "joined": {"via": spec.get("via") or [], "field": spec.get("field"), "targets": spec.get("targets") or [],
+                       "path_label": spec.get("path_label") or "", "source_label": spec.get("source_label") or ""},
+        }
     return {
         "key": d.key, "label": d.label, "data_type": d.data_type, "values": custom_field_service.allowed_values(d),
         "section": d.section or "More details", "segment": d.segment, "help": d.help_text or "", "core": False,
         "system": bool(d.is_system), "id": d.id, "is_active": d.is_active, "position": d.position or 0,
-        "required_everywhere": bool(d.required),
+        "required_everywhere": bool(d.required) and d.key not in system_fields.NAMES,
+        # a definition made before the rule under a system field's name: shown, never edited
+        "locked": d.key in system_fields.NAMES,
+        "max_length": d.max_length, "char_type": d.char_type, "min_value": d.min_value, "max_value": d.max_value,
     }
 
 
@@ -270,20 +310,30 @@ def catalog(db: Session, tenant_id: int, entity_type: str, segment: str | None =
 
 def _build_catalog(db: Session, tenant_id: int, entity_type: str, segment: str | None, include_inactive: bool) -> list[dict[str, Any]]:
     out = []
-    for spec in core_specs(db, tenant_id, entity_type):
+    # the record's curated fields, its standard and custom fields - then its other columns last, so a name such as
+    # "company type" finds the field a page means before a column of the same words ("party type")
+    specs = core_specs(db, tenant_id, entity_type)
+
+    def core_out(spec: dict[str, Any]) -> dict[str, Any] | None:
         if segment and spec["segment"] and spec["segment"] != segment:
-            continue
-        out.append({
+            return None
+        return {
             "key": spec["key"], "label": spec["labels"].get(segment or "", spec["label"]), "data_type": spec["data_type"],
             "values": [v for v in (spec["allowed_values"] or "").split(",") if v], "section": spec["section"],
             "segment": spec["segment"], "help": spec["help_text"] or "", "core": True, "system": True, "id": None,
             "is_active": True, "position": 0, "required_everywhere": False,
-        })
+            # locked: kept by the record's processes (read-only on any page); extra: in the palette, not on pages until placed
+            "locked": bool(spec.get("locked")), "extra": bool(spec.get("extra")),
+        }
+
+    out += [f for f in (core_out(s) for s in specs if not s.get("extra")) if f]
     defs = custom_field_service.list_definitions(db, tenant_id, entity_type, active_only=not include_inactive)
     for d in sorted(defs, key=lambda d: (0 if d.is_system else 1, d.position or 0, d.id)):
         if segment and d.segment and d.segment != segment:
             continue
         out.append(_def_out(d))
+    taken = {f["key"] for f in out}
+    out += [f for f in (core_out(s) for s in specs if s.get("extra")) if f and f["key"] not in taken]
     return out
 
 
@@ -300,12 +350,14 @@ def page_key(entity_type: str, segment: str | None) -> str:
 
 def default_layout(db: Session, tenant_id: int, entity_type: str, segment: str | None) -> dict[str, Any]:
     fields = catalog(db, tenant_id, entity_type, segment)
-    mandatory = _default_mandatory(db, tenant_id, entity_type)
+    mandatory = _default_mandatory(db, tenant_id, entity_type) | DEFAULT_MANDATORY_BY_SEGMENT.get((entity_type, segment or ""), set())
     sections: dict[str, list[dict[str, Any]]] = {}
     for f in fields:
+        if f.get("extra"):
+            continue  # in the palette for the admin to place
         sections.setdefault(f["section"], []).append({
-            "key": f["key"], "mandatory": f["key"] in mandatory or f["required_everywhere"],
-            "hidden": False, "readonly": _is_custom(entity_type) and f["key"] == "state",
+            "key": f["key"], "mandatory": (f["key"] in mandatory or f["required_everywhere"]) and not f.get("locked"),
+            "hidden": False, "readonly": (_is_custom(entity_type) and f["key"] == "state") or bool(f.get("locked")),
         })
     if entity_type == "party" and segment is None:
         # One page for both segments: the segment picker decides which fields apply.
@@ -401,13 +453,15 @@ def reconcile(db: Session, tenant_id: int, entity_type: str, segment: str | None
         match = re.search(r"\b(B2B|B2C)\b", section.get("title", ""), re.I) if journey else None
         section_scope = section.get("segment") or (match.group(1).upper() if match else None)
         kept = [dict(f) for f in section.get("fields") or []
-                if f.get("kind") in ("button", "text") or (f.get("key") in fields and f["key"] not in placed)]
-        placed |= {f["key"] for f in kept if f.get("key")}
+                if f.get("kind") in ELEMENT_KINDS or (f.get("key") in fields and f["key"] not in placed)]
+        placed |= {f["key"] for f in kept if f.get("key") and f.get("kind") not in ELEMENT_KINDS}
         sections.append({"title": section.get("title") or "Details", "columns": section.get("columns") or 2, "fields": kept,
-                         **({"segment": section_scope} if section_scope else {})})
+                         **({"segment": section_scope} if section_scope else {}),
+                         **({"tab": section["tab"]} if section.get("tab") else {}),
+                         **({"collapsed": True} if section.get("collapsed") else {})})
     excluded = set(layout.get("excluded") or [])
     for key, f in fields.items():
-        if key in placed or key in excluded:
+        if key in placed or key in excluded or f.get("extra"):
             continue
         target = next((s for s in sections if s["title"] == f["section"]), None)
         if target is None:
@@ -489,7 +543,32 @@ def _intent_code(db: Session, tenant_id: int, ref: Any) -> str:
     raise ValueError(f"No intent or Flow Studio flow called '{text}'")
 
 
-def _clean_element(db: Session, tenant_id: int, f: dict[str, Any]) -> dict[str, Any]:
+ELEMENT_KINDS = ("button", "text", "related")
+RELATED_LIMIT = 25
+
+
+def _clean_related(db: Session, tenant_id: int, entity_type: str | None, f: dict[str, Any]) -> dict[str, Any]:
+    """A list of related records (crm_core/page_er.py relations): a customer's orders, a site's surveys, linked contacts."""
+    from app.crm_core import page_er
+
+    key = str(f.get("relation") or "").strip()
+    if not entity_type:
+        raise ValueError("A related-records list belongs to a record's page")
+    rel = page_er.relation(db, tenant_id, entity_type, key)
+    known = {x["key"] for x in rel["fields"]}
+    columns = [c for c in (f.get("columns") or []) if c in known][:8]
+    try:
+        limit = max(1, min(int(f.get("limit") or 10), RELATED_LIMIT))
+    except (TypeError, ValueError):
+        limit = 10
+    element_id = _slug(f.get("id") or key.replace(":", "_"))
+    return {"kind": "related", "key": f"related:{element_id}", "id": element_id, "relation": rel["key"],
+            "title": str(f.get("title") or rel["label"]).strip()[:80], "columns": columns, "limit": limit}
+
+
+def _clean_element(db: Session, tenant_id: int, f: dict[str, Any], entity_type: str | None = None) -> dict[str, Any]:
+    if f.get("kind") == "related":
+        return _clean_related(db, tenant_id, entity_type, f)
     if f.get("kind") == "button":
         label = str(f.get("label") or "").strip()[:60]
         if not label:
@@ -541,8 +620,8 @@ def _clean_layout(db: Session, tenant_id: int, entity_type: str, segment: str | 
         title = str(section.get("title") or "").strip()[:60] or "Details"
         kept = []
         for f in section.get("fields") or []:
-            if f.get("kind") in ("button", "text"):
-                kept.append(_clean_element(db, tenant_id, f))
+            if f.get("kind") in ELEMENT_KINDS:
+                kept.append(_clean_element(db, tenant_id, f, entity_type))
                 continue
             key = f.get("key")
             if key not in fields:
@@ -550,17 +629,29 @@ def _clean_layout(db: Session, tenant_id: int, entity_type: str, segment: str | 
             if key in seen:
                 continue
             seen.add(key)
+            locked = bool(fields[key].get("locked"))  # kept by the record's processes: never mandatory, always read-only
             kept.append({
-                "key": key, "mandatory": bool(f.get("mandatory")) and not f.get("hidden"), "hidden": bool(f.get("hidden")),
-                "readonly": bool(f.get("readonly")), **({"label": str(f["label"])[:150]} if f.get("label") else {}),
+                "key": key, "mandatory": bool(f.get("mandatory")) and not f.get("hidden") and not locked, "hidden": bool(f.get("hidden")),
+                "readonly": bool(f.get("readonly")) or locked, **({"label": str(f["label"])[:150]} if f.get("label") else {}),
                 **({"help": str(f["help"])[:300]} if f.get("help") else {}),
                 **({"span": "full"} if f.get("span") == "full" else {}),
             })
-        sections.append({"title": title, "columns": 1 if section.get("columns") == 1 else 2, "fields": kept})
+        columns = section.get("columns") if section.get("columns") in (1, 2, 3) else 2
+        tab = str(section.get("tab") or "").strip()[:40]
+        sections.append({"title": title, "columns": columns, "fields": kept, **({"tab": tab} if tab else {}),
+                         **({"collapsed": True} if section.get("collapsed") else {})})
     if entity_type == "party" and "name" in seen and not any(f["key"] == "name" and not f["hidden"] for s in sections for f in s["fields"]):
         raise ValueError("A prospect page has to show the name")
-    excluded = sorted(set(fields) - seen)
+    excluded = sorted(k for k in set(fields) - seen if not fields[k].get("extra"))  # an unplaced extra stays in the palette
     out: dict[str, Any] = {"sections": sections, "excluded": excluded}
+    # the record's built-in action buttons this page hides (Page Designer -> Record buttons)
+    hidden = [str(c).strip().upper() for c in layout.get("hidden_actions") or [] if str(c).strip()]
+    if hidden:
+        known = {a["code"] for a in page_records.standard_actions(db, tenant_id, entity_type)} if not _is_custom(entity_type) else None
+        unknown = [c for c in hidden if known is not None and c not in known]
+        if unknown:
+            raise ValueError(f"{', '.join(unknown)} is not an action of this record")
+        out["hidden_actions"] = sorted(dict.fromkeys(hidden))
     roles = _clean_roles(db, tenant_id, layout.get("role_ids"))
     if roles:
         out["role_ids"] = roles
@@ -624,9 +715,10 @@ def record_values(db: Session, tenant_id: int, entity_type: str, obj) -> dict[st
         if entity_type == "party" and spec["key"] in _PROFILE_FIELDS:
             profile = obj.profile
             values[spec["key"]] = getattr(profile, spec["key"], None) if profile is not None else None
+        elif "." in spec["key"] and not _is_custom(entity_type):
+            values[spec["key"]] = page_records.column_value(db, entity_type, obj, spec["key"])  # a side table's column
         else:
-            raw = getattr(obj, spec["key"], None)
-            values[spec["key"]] = getattr(raw, "value", raw)
+            values[spec["key"]] = page_records.plain(getattr(obj, spec["key"], None))
     values.update(custom_field_service.get_values(db, tenant_id, entity_type, obj.id))
     return values
 
@@ -664,18 +756,27 @@ def form(db: Session, tenant_id: int, entity_type: str, segment: str | None = No
                 out.append({"kind": "text", "key": f"text:{placed['id']}", "label": "", "type": "text_block", "text": placed["text"],
                             "values": [], "mandatory": False, "readonly": True, "help": "", "core": False, "value": None, "span": "full"})
                 continue
+            if placed.get("kind") == "related":
+                # the record's related records - read when the record is open (GET /api/pages/{entity}/{id}/related/{relation})
+                out.append({"kind": "related", "key": f"related:{placed['id']}", "label": placed.get("title") or "", "type": "related",
+                            "relation": placed.get("relation"), "columns": placed.get("columns") or [], "limit": placed.get("limit") or 10,
+                            "values": [], "mandatory": False, "readonly": True, "help": "", "core": False, "value": None, "span": "full"})
+                continue
             if placed.get("hidden") or placed.get("key") not in fields:
                 continue
             f = fields[placed["key"]]
+            locked = bool(f.get("locked")) or (_is_custom(entity_type) and f["key"] == "state")
             out.append({
                 "key": f["key"], "label": placed.get("label") or f["label"], "type": f["data_type"], "values": f["values"],
-                "mandatory": bool(placed.get("mandatory")) and not (_is_custom(entity_type) and f["key"] == "state"),
-                "readonly": bool(placed.get("readonly")) or (_is_custom(entity_type) and f["key"] == "state"),
+                "mandatory": bool(placed.get("mandatory")) and not locked,
+                "readonly": bool(placed.get("readonly")) or locked,
                 "help": placed.get("help") or f["help"], "core": f["core"], "value": values.get(f["key"]),
                 "span": placed.get("span") or ("full" if f["data_type"] == "textarea" else None),
             })
         if out:
-            sections.append({"title": section["title"], "columns": section.get("columns", 2), "fields": out})
+            sections.append({"title": section["title"], "columns": section.get("columns", 2), "fields": out,
+                             **({"tab": section["tab"]} if section.get("tab") else {}),
+                             **({"collapsed": True} if section.get("collapsed") else {})})
     return {
         "page_key": shown["page_key"], "name": shown["name"], "entity_type": entity_type, "segment": segment,
         "sections": sections, "rules": [compiled_rule(r) for r in rules_for(db, tenant_id, entity_type, segment) if r.kind == "simple"],
@@ -694,6 +795,8 @@ def validate(db: Session, tenant_id: int, entity_type: str, segment: str | None,
     values["_page_key"]: the page the values were entered on (a page given
     to the user's role), checked instead of the default one."""
     key = key or (values.get("_page_key") if isinstance(values.get("_page_key"), str) else None)
+    # joined fields are a related record's values - their formats are checked there, not on this page; rules may use them
+    joined = {d.key for d in custom_field_service.list_definitions(db, tenant_id, entity_type) if d.data_type == JOINED}
     shown = page(db, tenant_id, entity_type, segment, key)
     fields = _by_key(catalog(db, tenant_id, entity_type, segment))
     labels = {f["key"]: f["label"] for f in fields.values()}
@@ -701,11 +804,11 @@ def validate(db: Session, tenant_id: int, entity_type: str, segment: str | None,
     if not partial:
         for section in shown["layout"]["sections"]:
             for placed in section["fields"]:
-                if placed.get("mandatory") and not placed.get("hidden") and _empty(values.get(placed["key"])):
+                if placed.get("mandatory") and not placed.get("hidden") and placed.get("key") not in joined and _empty(values.get(placed["key"])):
                     errors.append(f"{placed.get('label') or labels.get(placed['key'], placed['key'])} is mandatory")
-    defs = {d.key: d for d in custom_field_service.list_definitions(db, tenant_id, entity_type)}
+    defs = {d.key: d for d in custom_field_service.list_definitions(db, tenant_id, entity_type) if d.data_type != JOINED}
     for k, v in values.items():
-        if _empty(v):
+        if _empty(v) or k in joined:
             continue
         if k in defs:
             try:
@@ -716,6 +819,9 @@ def validate(db: Session, tenant_id: int, entity_type: str, segment: str | None,
             problem = _format_problem(fields[k]["data_type"], v)
             if problem:
                 errors.append(f"{labels[k]} {problem}")
+    # the basic formats every detail gets from what it is (mobile, PIN code, GSTIN, PAN, date of birth...)
+    known = {k: v for k, v in values.items() if not k.startswith("_") and not _empty(v) and k not in joined}
+    errors += contact_format.check(known, labels=labels, segment=segment)
     for rule in rules_for(db, tenant_id, entity_type, segment):
         if rule.kind == "simple":
             errors += evaluate(compiled_rule(rule)["compiled"], values, labels, partial=partial)
@@ -730,8 +836,11 @@ def save_values(db: Session, tenant_id: int, entity_type: str, obj, values: dict
     from app.crm_core import record_service
 
     applied: dict[str, Any] = {}
-    core_keys = {f["key"] for f in CORE_FIELDS.get(entity_type, [])}
-    defs = {d.key: d for d in custom_field_service.list_definitions(db, tenant_id, entity_type)}
+    # the record's own columns a page may write: curated ones, and any other the record lets be updated (never a locked one)
+    core_keys = {f["key"] for f in core_specs(db, tenant_id, entity_type) if not f.get("locked")} if not _is_custom(entity_type) \
+        else {f["key"] for f in CORE_FIELDS.get(entity_type, [])}
+    # a joined field is shown from a related record - a page sending it back is not a change
+    defs = {d.key: d for d in custom_field_service.list_definitions(db, tenant_id, entity_type) if d.data_type != JOINED}
     core: dict[str, Any] = {}
     for k, v in values.items():
         if entity_type == "party" and k in _PROFILE_FIELDS:
@@ -757,41 +866,24 @@ def save_values(db: Session, tenant_id: int, entity_type: str, obj, values: dict
 
 # ---------------------------------------------------------------- types
 
-_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-_PHONE = re.compile(r"^\+?[0-9][0-9 ()-]{5,18}[0-9]$")
-
-
 def _format_problem(data_type: str, value: Any) -> str | None:
-    text = str(value).strip()
-    if data_type == "email" and not _EMAIL.match(text):
-        return "must be an email address"
-    if data_type == "phone" and not _PHONE.match(text):
-        return "must be a phone number"
+    from app.crm_core import contact_format  # the one rule for contact details
+
+    if data_type == "email":
+        return contact_format.email_problem(value)
+    if data_type == "phone":
+        return contact_format.phone_problem(value)
     return None
 
 
 def coerce(defn: CustomFieldDefinition, raw: Any) -> str | None:
-    if defn.data_type in ("email", "phone") and not _empty(raw):
-        problem = _format_problem(defn.data_type, raw)
-        if problem:
-            raise ValueError(f"Custom field '{defn.key}' {problem}")
-    return custom_field_service.coerce(defn, raw)
+    return custom_field_service.coerce(defn, raw)  # checks email and phone fields too
 
 
 # ---------------------------------------------------------------- validation rules
 
 OPS = ("eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in", "empty", "not_empty", "matches", "length", "before_today", "after_today")
-FORMATS: dict[str, tuple[str, str]] = {
-    "gstin": (r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$", "a valid 15-character GSTIN"),
-    "pan": (r"^[A-Z]{5}[0-9]{4}[A-Z]$", "a valid PAN (e.g. ABCDE1234F)"),
-    "cin": (r"^[LU][0-9]{5}[A-Z]{2}[0-9]{4}[A-Z]{3}[0-9]{6}$", "a valid 21-character CIN"),
-    "pincode": (r"^[1-9][0-9]{5}$", "a valid 6-digit PIN code"),
-    "mobile": (r"^(\+91[ -]?)?[6-9][0-9]{9}$", "a valid 10-digit mobile number"),
-    "aadhaar": (r"^[2-9][0-9]{3} ?[0-9]{4} ?[0-9]{4}$", "a valid 12-digit Aadhaar number"),
-    "email": (r"^[^@\s]+@[^@\s]+\.[^@\s]+$", "a valid email address"),
-    "website": (r"^(https?://)?([a-z0-9-]+\.)+[a-z]{2,}(/.*)?$", "a valid website address"),
-    "ifsc": (r"^[A-Z]{4}0[A-Z0-9]{6}$", "a valid IFSC code"),
-}
+FORMATS: dict[str, tuple[str, str]] = contact_format.FORMATS  # gstin, pan, cin, pincode, mobile, aadhaar, email, website, ifsc...
 
 
 def rules_for(db: Session, tenant_id: int, entity_type: str, segment: str | None) -> list[ValidationRule]:
@@ -848,9 +940,15 @@ def test(cond: dict[str, Any], values: dict[str, Any]) -> bool | None:
         inside = text.lower() in options
         return inside if op == "in" else not inside
     if op == "matches":
-        pattern = FORMATS.get(str(expected).lower(), (str(expected), ""))[0]
+        named = str(expected).lower()
+        if named in FORMATS:
+            if named == "mobile":
+                return contact_format.mobile_problem(text) is None
+            if named == "email":
+                return contact_format.email_problem(text) is None
+            return contact_format.format_problem(named, text) is None
         try:
-            return re.fullmatch(pattern, text, re.I if str(expected).lower() in ("email", "website") else 0) is not None
+            return re.fullmatch(str(expected), text) is not None
         except re.error:
             return False
     if op == "length":
@@ -1213,7 +1311,17 @@ _DESIGN_PROMPT = """You change a CRM page layout from an admin's plain-English i
 {"op": "on_event", "event": on_open|after_save, "flow": Flow Studio flow name}   {"op": "clear_event", "event": on_open|after_save}
 {"op": "roles", "roles": [role name...], "mode": set|add|remove}  (empty set = every role)
 {"op": "activate"}   {"op": "deactivate"}
-Use existing field keys where a field exists; add_field only for genuinely new fields. Buttons run the intents and flows listed."""
+{"op": "add_lookup_field", "key": snake_case, "label": str, "target": record type, "section": str}  (a link to one record of another type)
+{"op": "add_joined_field", "label": str, "via": [link keys up the model], "field": field key on the record they reach, "section": str}
+   (shows a parent's / grandparent's field read-only - only paths listed under "Joinable" are possible)
+{"op": "add_related_list", "relation": relation key, "title": str, "columns": [field keys of the related record], "section": str|null}
+   (a table of the related records - only relations listed under "Related lists")
+{"op": "remove_related_list", "relation": str}   {"op": "remove", "key": str}  (take a field off the page)
+{"op": "set_columns", "section": str, "columns": 1|2|3}   {"op": "set_tab", "section": str, "tab": str|null}  (sections on tabs)
+{"op": "help", "key": str, "help": str}   {"op": "rename_page", "name": str}   {"op": "describe_page", "description": str}
+{"op": "publish"}  (only when asked to publish / go live - otherwise changes stay in the draft)
+Use existing field keys where a field exists; add_field only for genuinely new fields. Buttons run the intents and flows listed.
+Prefer joined fields and related lists over copying data into new fields."""
 
 
 _Q = r"['\"“”‘’]"
@@ -1339,8 +1447,11 @@ def _design_rules(instruction: str, fields: list[dict[str, Any]]) -> list[dict[s
                 values = [v.strip() for v in re.split(r",|\s+or\s+|/", mv.group(1)) if v.strip()]
                 rest = rest[: mv.start()]
             data_type = "picklist" if values else "text"
-            if mt := re.search(r"\s+(?:as\s+)?(?:a\s+|an\s+)?(" + "|".join(map(re.escape, types)) + r")(?:\s+field)?\s*$", rest, re.I):
-                data_type = "picklist" if values else types[mt.group(1).lower()]
+            # "... as a date" / "... number field" says the type; a name ending in a type word ("Passport Number") does not
+            if mt := re.search(r"\s+(?:as\s+(?:a\s+|an\s+)?(" + "|".join(map(re.escape, types)) + r")(?:\s+field)?|(?:a\s+|an\s+)?("
+                               + "|".join(map(re.escape, types)) + r")\s+field)\s*$", rest, re.I):
+                word = mt.group(1) or mt.group(2)
+                data_type = "picklist" if values else types[word.lower()]
                 rest = rest[: mt.start()]
             # "two new fields CP1 and CP2" / "fields Region, Tier and Owner" - one field per name, never one field called all of it
             many = re.match(r"^(?:(?:two|three|four|five|six|seven|eight|nine|ten|\d+)\s+)?(?:new\s+)?(?:(?:mandatory|required)\s+)?fields\b"
@@ -1354,6 +1465,80 @@ def _design_rules(instruction: str, fields: list[dict[str, Any]]) -> list[dict[s
     return ops
 
 
+PAGE_OPS = {
+    "add_field", "show", "hide", "mandatory", "optional", "readonly", "rename", "move", "add_section", "rename_section", "add_button",
+    "remove_button", "add_text", "remove_text", "on_event", "clear_event", "roles", "activate", "deactivate", "add_lookup_field",
+    "add_joined_field", "add_related_list", "remove_related_list", "remove", "set_columns", "set_tab", "help", "rename_page",
+    "describe_page", "publish",
+}
+_OP_ALIASES = {"add_lookup": "add_lookup_field", "add_link_field": "add_lookup_field", "add_link": "add_lookup_field",
+               "add_joined": "add_joined_field", "add_related": "add_related_list", "related_list": "add_related_list",
+               "required": "mandatory", "make_mandatory": "mandatory", "unhide": "show", "tab": "set_tab", "columns": "set_columns",
+               "go_live": "publish", "set_roles": "roles"}
+_TEXT_KEYS = ("key", "label", "section", "title", "tab", "text", "relation", "target", "points_to", "field", "name", "description",
+              "help", "intent", "flow", "event", "mode", "to", "data_type", "style", "id", "char_type")
+_LIST_KEYS = ("values", "via", "columns", "roles")
+_BOOL_KEYS = ("mandatory", "readonly", "value")
+
+
+def normalize_ops(ops: Any) -> list[dict[str, Any]]:
+    """Ops as the code expects them, whatever shape a model wrote them in: known op names only, text as text, lists as
+    lists of text ("status, date" -> ["status", "date"]), flags as booleans. Nothing a model answers can crash the designer."""
+    if isinstance(ops, dict):
+        ops = ops.get("ops") if isinstance(ops.get("ops"), list) else [ops]
+    out: list[dict[str, Any]] = []
+    for raw in ops if isinstance(ops, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        kind = re.sub(r"[^a-z_]", "_", str(raw.get("op") or "").strip().lower())
+        kind = _OP_ALIASES.get(kind, kind)
+        if kind not in PAGE_OPS:
+            continue
+        o: dict[str, Any] = {"op": kind}
+        for k in _TEXT_KEYS:
+            v = raw.get(k)
+            if isinstance(v, dict):  # {"key": "status", "label": "Status"} where a key was asked for
+                v = v.get("key") or v.get("value") or v.get("name") or v.get("title") or v.get("label")
+            if isinstance(v, list):
+                v = v[0] if len(v) == 1 and not isinstance(v[0], (dict, list)) else None
+            if v is not None and not isinstance(v, bool):
+                v = str(v).strip()
+                o[k] = v or None
+            elif v is None and k in raw:
+                o[k] = None
+        for k in _LIST_KEYS:
+            v = raw.get(k)
+            if v is None:
+                continue
+            if isinstance(v, str):
+                v = re.split(r"\s*(?:,|→|->|>|/|\.|\s+then\s+)\s*" if k == "via" else r"\s*(?:,|;|\s+and\s+)\s*", v)
+            if not isinstance(v, list):
+                v = [v]
+            items = []
+            for x in v:
+                if isinstance(x, dict):
+                    x = x.get("key") or x.get("name") or x.get("value") or x.get("label")
+                if x is not None and not isinstance(x, (list, dict)) and str(x).strip():
+                    items.append(str(x).strip())
+            o[k] = items
+        for k in _BOOL_KEYS:
+            if k in raw:
+                v = raw[k]
+                o[k] = v if isinstance(v, bool) else str(v).strip().lower() in ("true", "yes", "1", "on", "y")
+        for k in ("max_length", "min_value", "max_value", "limit"):
+            if raw.get(k) not in (None, "") and not isinstance(raw.get(k), (dict, list, bool)):
+                o[k] = raw[k]
+        if kind in ("set_columns", "add_section") and raw.get("columns") is not None:
+            n = raw["columns"][0] if isinstance(raw["columns"], list) and raw["columns"] else raw["columns"]
+            n = {"one": 1, "two": 2, "three": 3}.get(str(n).strip().lower(), n)
+            try:
+                o["columns"] = max(1, min(3, int(float(n))))
+            except (TypeError, ValueError):
+                o.pop("columns", None)
+        out.append(o)
+    return out[:60]
+
+
 def _runnable_listing(db: Session, tenant_id: int) -> str:
     from app.intent_engine import intent_registry
     from app.models.org import AppRole
@@ -1363,40 +1548,96 @@ def _runnable_listing(db: Session, tenant_id: int) -> str:
     return f"Intents and flows a button can run: {intents}\nRoles: {roles or '(none yet)'}"
 
 
-def plan_page(db: Session, tenant_id: int, entity_type: str, segment: str | None, instruction: str, key: str | None = None) -> dict[str, Any]:
-    from app.crm_core import llm
+def plan_page(db: Session, tenant_id: int, entity_type: str, segment: str | None, instruction: str, key: str | None = None,
+              layout: dict[str, Any] | None = None, conversation: list[dict[str, str]] | None = None) -> dict[str, Any]:
+    """What the instruction changes on the page (its draft layout when given) - the tenant's model, else the built-in reader.
+    `conversation`: the earlier turns of the designer's assistant, so "and make it mandatory" follows on."""
+    from app.crm_core import page_assist
 
     fields = catalog(db, tenant_id, entity_type, segment)
     current = (page_by_key(db, tenant_id, key) if key else None) or page(db, tenant_id, entity_type, segment, key)
-    ops: list[dict[str, Any]] = []
-    engine, reply = "rules", ""
-    target = llm.resolve(db, tenant_id)
-    if target is not None:
+    if layout is not None:
+        current = {**current, "layout": layout}
+    return page_assist.plan(db, tenant_id, entity_type, segment, instruction, current, fields, conversation)
+
+
+def _norm(text: str) -> str:
+    t = re.sub(r"[^a-z0-9 ]", " ", str(text or "").lower())
+    return " ".join(w[:-1] if len(w) > 3 and w.endswith("s") else w for w in t.split())
+
+
+def _relational_rule(db: Session, tenant_id: int, entity_type: str, clause: str, layout: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """The built-in reader's relational wording: related lists, joined fields, link fields, tabs, columns, publishing."""
+    from app.crm_core import custom_record_service, joined_fields, page_er
+
+    c = clause.strip().rstrip(".")
+    if re.match(r"^(?:publish|go live|make it live|deploy)(?:\s+(?:it|this|the page|this page))?(?:\s+now)?$", c, re.I):
+        return [{"op": "publish"}]
+    # put the Billing section on the Finance tab / show Billing in 3 columns
+    if m := re.match(r"^(?:put|move|place)\s+(?:the\s+)?(.+?)\s+section\s+(?:on|in|under|into)\s+(?:a\s+|the\s+)?(?:tab\s+)?['\"]?(.+?)['\"]?(?:\s+tab)?$", c, re.I):
+        return [{"op": "set_tab", "section": m.group(1).strip(), "tab": m.group(2).strip().title()}]
+    if m := re.match(r"^(?:show|lay\s*out|make|set)\s+(?:the\s+)?(.+?)(?:\s+section)?\s+(?:in|as|to|with)\s+(one|two|three|1|2|3)\s+columns?$", c, re.I):
+        n = {"one": 1, "two": 2, "three": 3}.get(m.group(2).lower(), m.group(2))
+        return [{"op": "set_columns", "section": m.group(1).strip(), "columns": int(n)}]
+    # a list of the related orders / show related work orders with status and date
+    if m := re.match(r"^(?:add|show|list|include)\s+(?:a\s+|the\s+)?(?:list\s+of\s+(?:the\s+)?|table\s+of\s+(?:the\s+)?)?(?:related\s+|its\s+|their\s+|linked\s+)?(.+?)"
+                     r"(?:\s+(?:list|table))?(?:\s+with\s+(.+))?$", c, re.I):
+        wanted, cols = _norm(m.group(1)), m.group(2)
+        rels = page_er.relations(db, tenant_id, entity_type)
+        rel = next((r for r in rels if _norm(r["label"]) == wanted or _norm(r["entity_label"]) == wanted), None)
+        if rel is not None:
+            fields = {_norm(f["label"]): f["key"] for f in rel["fields"]} | {f["key"]: f["key"] for f in rel["fields"]}
+            columns = [fields[_norm(x)] for x in re.split(r",|\s+and\s+", cols or "") if _norm(x) in fields]
+            return [{"op": "add_related_list", "relation": rel["key"], "title": rel["label"], "columns": columns}]
+    # show the customer's segment / show Segment from the Customer / the opportunity's expected close
+    m = re.match(r"^(?:show|add|include|bring\s+in)\s+(?:the\s+)?(.+?)['’]s?\s+(.+)$", c, re.I) or \
+        re.match(r"^(?:show|add|include|bring\s+in)\s+(?:the\s+)?(.+?)\s+(?:from|of)\s+(?:the\s+)?(.+)$", c, re.I)
+    if m:
+        a, b = m.group(1), m.group(2)
+        for record_words, field_words in ((a, b), (b, a)):
+            for p in joined_fields.explore(db, tenant_id, entity_type)["paths"]:
+                if _norm(record_words) not in (_norm(p["target_label"]), _norm(p["path_label"].split(" → ")[-1])):
+                    continue
+                f = next((f for f in p["fields"] if _norm(f["label"]) == _norm(field_words) or f["key"] == field_words.strip().lower()), None)
+                if f is not None:
+                    return [{"op": "add_joined_field", "label": f"{p['target_label']}: {f['label']}", "via": p["via"], "field": f["key"], "section": "Related"}]
+    # add a link to a Site / a field Inspector that points to Contact
+    if m := re.match(r"^(?:add\s+)?(?:a\s+)?(?:link|lookup)(?:\s+field)?\s+(?:to|for)\s+(?:a\s+|an\s+|the\s+)?(.+?)(?:\s+called\s+(.+))?$", c, re.I) or \
+            re.match(r"^(?:add\s+)?(?:a\s+)?field\s+['\"]?(.+?)['\"]?\s+(?:that\s+)?(?:points|links)\s+to\s+(?:a\s+|an\s+|the\s+)?(.+)$", c, re.I):
+        target_words, label = (m.group(1), m.group(2)) if "points" not in c.lower() and "links to" not in c.lower() else (m.group(2), m.group(1))
         try:
-            listing = "\n".join(f"- {f['key']}: {f['label']} ({f['data_type']})" for f in fields)
-            context = json.dumps({"page": current["name"], "sections": [
-                {"title": s["title"], "items": [f.get("key") or f"{f.get('kind')}: {f.get('label') or f.get('text')}" for f in s["fields"]]}
-                for s in current["layout"]["sections"]], "role_ids": current.get("role_ids"), "events": current.get("events")})
-            answer = llm.chat_json(target, _DESIGN_PROMPT, f"Fields:\n{listing}\n{_runnable_listing(db, tenant_id)}\nCurrent page: {context}\n\n"
-                                                           f"Instruction: {instruction}")
-            ops = [o for o in answer.get("ops") or [] if isinstance(o, dict) and o.get("op")]
-            engine, reply = "ai", str(answer.get("reply") or "")
-        except Exception:  # noqa: BLE001 - fall back to the built-in reader
-            ops = []
-    if not ops:
-        ops, engine = _design_rules(instruction, fields), "rules"
-    return {"ops": ops, "engine": engine, "reply": reply, "preview": describe_page_ops(ops, fields)}
+            target = custom_record_service.check_target(db, tenant_id, target_words.strip())
+        except ValueError:
+            return None
+        label = (label or custom_record_service.label_of(db, tenant_id, target) or target).strip()
+        return [{"op": "add_lookup_field", "label": label, "target": target}]
+    return None
 
 
 def describe_page_ops(ops: list[dict[str, Any]], fields: list[dict[str, Any]]) -> list[str]:
-    labels = {f["key"]: f["label"] for f in fields}
-    out = []
+    """One line per op, in order (the designer's checklist ticks op i against line i)."""
+    out: list[str] = []
     for o in ops:
-        name = labels.get(o.get("key"), o.get("label") or o.get("key"))
+        before = len(out)
+        try:
+            _describe_one(o, fields, out)
+        except Exception:  # noqa: BLE001 - an odd op still gets its line
+            del out[before:]
+        if len(out) == before:
+            out.append(str(o.get("op") or "change").replace("_", " ").capitalize())
+        del out[before + 1:]
+    return out
+
+
+def _describe_one(o: dict[str, Any], fields: list[dict[str, Any]], out: list[str]) -> None:
+    labels = {f["key"]: f["label"] for f in fields}
+    for _ in (o,):
+        name = labels.get(o.get("key"), o.get("label") or o.get("key")) if isinstance(o.get("key"), (str, type(None))) else o.get("label")
         kind = o.get("op")
         if kind == "add_field":
             extra = f" ({o.get('data_type', 'text')}{': ' + ', '.join(o['values']) if o.get('values') else ''})"
-            out.append(f"Add new field {o.get('label')}{extra}{' - mandatory' if o.get('mandatory') else ''}{' in ' + o['section'] if o.get('section') else ''}")
+            rules = describe_rules(o)
+            out.append(f"Add new field {o.get('label')}{extra}{' - ' + rules if rules else ''}{' in ' + o['section'] if o.get('section') else ''}")
         elif kind == "show":
             out.append(f"Show {name}{' in ' + o['section'] if o.get('section') else ''}")
         elif kind == "hide":
@@ -1437,17 +1678,101 @@ def describe_page_ops(ops: list[dict[str, Any]], fields: list[dict[str, Any]]) -
             out.append("Switch the page on")
         elif kind == "deactivate":
             out.append("Switch the page off")
+        elif kind == "add_lookup_field":
+            out.append(f"Add a link field {o.get('label')} pointing to {o.get('target')}{' in ' + o['section'] if o.get('section') else ''}")
+        elif kind == "add_joined_field":
+            out.append(f"Show {o.get('field')} from {' → '.join(map(str, o.get('via') or []))} as {o.get('label') or 'a joined field'}"
+                       f"{' in ' + o['section'] if o.get('section') else ''}")
+        elif kind == "add_related_list":
+            out.append(f"List the related {o.get('title') or o.get('relation')}" + (f" with {', '.join(o['columns'])}" if o.get("columns") else ""))
+        elif kind == "remove_related_list":
+            out.append(f"Remove the list {o.get('title') or o.get('relation')}")
+        elif kind == "remove":
+            out.append(f"Take {name} off the page")
+        elif kind == "set_columns":
+            out.append(f"Lay out {o.get('section')} in {o.get('columns')} column(s)")
+        elif kind == "set_tab":
+            out.append(f"Put {o.get('section')} on the tab {o.get('tab')}" if o.get("tab") else f"Take {o.get('section')} off its tab")
+        elif kind == "help":
+            out.append(f"Help text of {name}: {o.get('help')}")
+        elif kind == "rename_page":
+            out.append(f"Rename the page to {o.get('name')}")
+        elif kind == "describe_page":
+            out.append("Update the page's description")
+        elif kind == "publish":
+            out.append("Publish the page")
+
+
+def field_rules(o: dict[str, Any], data_type: str) -> dict[str, Any]:
+    """A new field's business rules from its add_field op - only those that fit its type."""
+    from app.crm_core.custom_field_service import CHAR_TYPES
+
+    def num(v: Any) -> float | None:
+        try:
+            return float(v) if v not in (None, "") else None
+        except (TypeError, ValueError):
+            return None
+
+    out: dict[str, Any] = {}
+    if data_type in ("text", "textarea"):
+        length = num(o.get("max_length"))
+        if length and length > 0:
+            out["max_length"] = int(length)
+        if o.get("char_type") in CHAR_TYPES:
+            out["char_type"] = o["char_type"]
+    if data_type == "number":
+        for k in ("min_value", "max_value"):
+            if (v := num(o.get(k))) is not None:
+                out[k] = v
     return out
+
+
+def describe_rules(o: dict[str, Any]) -> str:
+    """'mandatory, read-only, up to 20 characters, digits only' - what a new field checks."""
+    from app.crm_core.custom_field_service import CHAR_TYPES
+
+    parts = [*(["mandatory"] if o.get("mandatory") else []), *(["read-only"] if o.get("readonly") else [])]
+    if o.get("max_length"):
+        parts.append(f"up to {int(float(o['max_length']))} characters")
+    if o.get("char_type") in CHAR_TYPES:
+        parts.append(f"{CHAR_TYPES[o['char_type']][0]} only")
+    if o.get("min_value") not in (None, ""):
+        parts.append(f"at least {o['min_value']}")
+    if o.get("max_value") not in (None, ""):
+        parts.append(f"at most {o['max_value']}")
+    return ", ".join(parts)
 
 
 def apply_page_ops(db: Session, tenant_id: int, entity_type: str, segment: str | None, ops: list[dict[str, Any]],
                    key: str | None = None) -> dict[str, Any]:
-    """Creates the new fields the ops add, then saves the changed page."""
-    from app.crm_core import lifecycle_service
+    """Creates the new fields the ops add, then saves the changed page live (INT-103 from the command bar; the Page
+    Designer's assistant works on the draft instead - page_versions.apply_ops)."""
+    from app.crm_core import page_versions
 
     shown = (page_by_key(db, tenant_id, key) if key else None) or page(db, tenant_id, entity_type, segment, key)
-    layout = json.loads(json.dumps(shown["layout"]))
-    sections = layout["sections"]
+    try:
+        page_versions._baseline(db, tenant_id, shown["page_key"], None)  # what it was, so the change can be undone
+    except LookupError:
+        pass
+    layout, activate, meta = ops_on_layout(db, tenant_id, entity_type, segment, shown["layout"], ops)
+    out = save_page(db, tenant_id, entity_type, segment, layout, shown["page_key"], meta.get("name"), meta.get("description"))
+    if activate is not None:
+        out = set_active(db, tenant_id, shown["page_key"], activate)
+    page_versions.record_live(db, tenant_id, shown["page_key"], "Changed by an intent: " + "; ".join(describe_page_ops(ops, catalog(db, tenant_id, entity_type, segment)))[:280],
+                              source="intent")
+    return page_by_key(db, tenant_id, shown["page_key"]) or out
+
+
+def ops_on_layout(db: Session, tenant_id: int, entity_type: str, segment: str | None, start: dict[str, Any],
+                  ops: list[dict[str, Any]]) -> tuple[dict[str, Any], bool | None, dict[str, Any]]:
+    """The ops applied to a copy of a layout - the new fields they add are created (fields are shared by every page of
+    the record, so they exist from now on). Returns (layout, switch on/off or None, {name, description})."""
+    from app.crm_core import lifecycle_service
+
+    ops = normalize_ops(ops)
+    layout = json.loads(json.dumps(start))
+    sections = layout.setdefault("sections", [])
+    meta: dict[str, Any] = {}
 
     def find(field_key: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
         for s in sections:
@@ -1489,11 +1814,12 @@ def apply_page_ops(db: Session, tenant_id: int, entity_type: str, segment: str |
                 data_type = "text"
             if field_key in core_names:
                 raise ValueError(f"'{field_key}' is a built-in field - show it instead of adding it")
+            rules = field_rules(o, data_type)
             if field_key not in existing_keys:
                 db.add(CustomFieldDefinition(
                     tenant_id=tenant_id, entity_type=entity_type, key=field_key, label=str(o.get("label") or field_key)[:150],
                     data_type=data_type, allowed_values=",".join(values) if data_type == "picklist" else None, required=False,
-                    is_system=False, segment=segment, section=(o.get("section") or "More details")[:60],
+                    is_system=False, segment=segment, section=(o.get("section") or "More details")[:60], **rules,
                 ))
                 db.flush()
                 existing_keys.add(field_key)
@@ -1506,9 +1832,11 @@ def apply_page_ops(db: Session, tenant_id: int, entity_type: str, segment: str |
                     db.flush()
             placed = find(field_key)
             if placed is None:
-                section(o.get("section"))["fields"].append({"key": field_key, "mandatory": bool(o.get("mandatory")), "hidden": False, "readonly": False})
+                section(o.get("section"))["fields"].append({"key": field_key, "mandatory": bool(o.get("mandatory")), "hidden": False,
+                                                            "readonly": bool(o.get("readonly"))})
             else:
-                placed[1].update({"hidden": False, "mandatory": bool(o.get("mandatory")) or placed[1].get("mandatory", False)})
+                placed[1].update({"hidden": False, "mandatory": bool(o.get("mandatory")) or placed[1].get("mandatory", False),
+                                  **({"readonly": True} if o.get("readonly") else {})})
             layout["excluded"] = [k for k in layout.get("excluded") or [] if k != field_key]
         elif kind == "add_button":
             label = str(o.get("label") or "").strip()
@@ -1538,8 +1866,58 @@ def apply_page_ops(db: Session, tenant_id: int, entity_type: str, segment: str |
             layout["role_ids"] = sorted(ids if o.get("mode", "set") == "set" else current | ids if o.get("mode") == "add" else current - ids)
         elif kind in ("activate", "deactivate"):
             activate = kind == "activate"
+        elif kind in ("add_lookup_field", "add_joined_field"):
+            key = _new_relational_field(db, tenant_id, entity_type, segment, o, existing_keys | core_names)
+            existing_keys.add(key)
+            if find(key) is None:
+                section(o.get("section"))["fields"].append({"key": key, "mandatory": bool(o.get("mandatory")) and kind == "add_lookup_field",
+                                                            "hidden": False, "readonly": kind == "add_joined_field"})
+            layout["excluded"] = [k for k in layout.get("excluded") or [] if k != key]
+        elif kind == "add_related_list":
+            element = _clean_related(db, tenant_id, entity_type, {"relation": o.get("relation"), "title": o.get("title"),
+                                                                   "columns": o.get("columns") or [], "limit": o.get("limit")})
+            existing = next(((s, f) for s in sections for f in s["fields"] if f.get("kind") == "related" and f.get("relation") == element["relation"]), None)
+            if existing is not None:
+                existing[1].update(element)
+            else:
+                section(o.get("section") or element["title"])["fields"].append(element)
+        elif kind == "remove_related_list":
+            for s in sections:
+                s["fields"] = [f for f in s["fields"] if not (f.get("kind") == "related" and str(o.get("relation") or o.get("title") or "").lower()
+                                                              in (str(f.get("relation", "")).lower(), str(f.get("title", "")).lower()))]
+        elif kind == "remove":
+            placed = find(str(o.get("key") or ""))
+            if placed is not None:
+                placed[0]["fields"].remove(placed[1])
+                layout["excluded"] = sorted(set(layout.get("excluded") or []) | {placed[1]["key"]})
+        elif kind == "set_columns":
+            s = next((s for s in sections if s["title"].lower() == str(o.get("section", "")).lower()), None)
+            if s is not None and o.get("columns") in (1, 2, 3, "1", "2", "3"):
+                s["columns"] = int(o["columns"])
+        elif kind == "set_tab":
+            s = next((s for s in sections if s["title"].lower() == str(o.get("section", "")).lower()), None)
+            if s is not None:
+                if o.get("tab"):
+                    s["tab"] = str(o["tab"])[:40]
+                else:
+                    s.pop("tab", None)
+        elif kind == "help":
+            placed = find(str(o.get("key") or ""))
+            if placed is not None:
+                placed[1]["help"] = str(o.get("help") or "")[:300] or None
+        elif kind == "rename_page":
+            if str(o.get("name") or "").strip():
+                meta["name"] = str(o["name"]).strip()[:150]
+        elif kind == "describe_page":
+            meta["description"] = str(o.get("description") or "").strip()
         elif kind == "add_section":
             section(o.get("title"))
+            if o.get("tab") or o.get("columns"):
+                s = section(o.get("title"))
+                if o.get("tab"):
+                    s["tab"] = str(o["tab"])[:40]
+                if o.get("columns") in (1, 2, 3, "1", "2", "3"):
+                    s["columns"] = int(o["columns"])
         elif kind == "rename_section":
             s = next((s for s in sections if s["title"].lower() == str(o.get("title", "")).lower()), None)
             if s is not None and o.get("to"):
@@ -1584,10 +1962,43 @@ def apply_page_ops(db: Session, tenant_id: int, entity_type: str, segment: str |
                 s["fields"].remove(f)
                 section(o.get("section"))["fields"].append(f)
     layout["sections"] = [s for s in sections if s["fields"] or s["title"]]
-    out = save_page(db, tenant_id, entity_type, segment, layout, shown["page_key"])
-    if activate is not None:
-        out = set_active(db, tenant_id, shown["page_key"], activate)
-    return out
+    for f in (f for s in layout["sections"] for f in s["fields"]):
+        if f.get("help") is None:
+            f.pop("help", None)
+    return layout, activate, meta
+
+
+def _new_relational_field(db: Session, tenant_id: int, entity_type: str, segment: str | None, o: dict[str, Any], taken: set[str]) -> str:
+    """A lookup field (a link to a record of another type) or a joined field (a parent's / grandparent's field) the AI added."""
+    label = str(o.get("label") or "").strip()
+    if o.get("op") == "add_joined_field":
+        from app.crm_core import joined_fields
+
+        spec = joined_fields.make_spec(db, tenant_id, entity_type, [str(v) for v in o.get("via") or []], str(o.get("field") or ""))
+        label = label or spec["label"]
+    key = re.sub(r"_+", "_", re.sub(r"[^a-z0-9_]", "_", str(o.get("key") or label).lower())).strip("_")[:60]
+    if not key or not re.match(r"^[a-z]", key):
+        raise ValueError(f"'{label}' needs a name that starts with a letter")
+    existing = db.query(CustomFieldDefinition).filter(CustomFieldDefinition.tenant_id == tenant_id, CustomFieldDefinition.entity_type == entity_type,
+                                                      CustomFieldDefinition.key == key).first()
+    if existing is not None:
+        return key
+    if key in taken:
+        raise ValueError(f"There is already a field '{key}'")
+    if o.get("op") == "add_joined_field":
+        row = CustomFieldDefinition(tenant_id=tenant_id, entity_type=entity_type, key=key, label=label[:150], data_type=JOINED,
+                                    allowed_values=json.dumps(spec), required=False, is_system=False, segment=segment,
+                                    section=(o.get("section") or "Related")[:60])
+    else:
+        from app.crm_core import custom_record_service
+
+        target = custom_record_service.check_target(db, tenant_id, o.get("target") or o.get("points_to"))
+        row = CustomFieldDefinition(tenant_id=tenant_id, entity_type=entity_type, key=key, label=(label or key.replace("_", " ").capitalize())[:150],
+                                    data_type="lookup", allowed_values=target, required=False, is_system=False, segment=segment,
+                                    section=(o.get("section") or "More details")[:60])
+    db.add(row)
+    db.flush()
+    return key
 
 
 # ---------------------------------------------------------------- copy, switch on/off, events

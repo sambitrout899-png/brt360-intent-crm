@@ -115,6 +115,10 @@ def _participant_problems(db, tenant_id: int, row: dict) -> tuple[list[str], dic
         problems.append("name is required")
     if not EMAIL.match(email):
         problems.append("email is not valid")
+    from app.crm_core import contact_format  # name, email and phone formats
+
+    problems += [p[0].lower() + p[1:] for p in contact_format.check(
+        {"name": name, "email": email if EMAIL.match(email) else "", "phone": (row.get("phone") or "").strip()})]
     clean.update(name=name[:200], email=email, phone=(row.get("phone") or "").strip()[:40],
                  employee_id=(row.get("employee_id") or "").strip()[:60],
                  organization=(row.get("organization") or "").strip()[:200], manager=(row.get("manager") or "").strip()[:200])

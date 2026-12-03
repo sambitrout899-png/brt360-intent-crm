@@ -3,6 +3,7 @@ import { aboutRecord } from "../api/about";
 import type { AboutField, AboutRecord } from "../api/about";
 import type { EntityType } from "../api/types";
 import { useWorkspace } from "../workspace";
+import { Modal } from "./ui/Overlay";
 
 /* About this record - one pop-up with everything about the record the user
    is on, whatever its type: who/what it is, its numbers, every field, the
@@ -85,12 +86,6 @@ export default function AboutRecordModal({ start, onClose }: { start: Ref; onClo
     };
   }, [current.entityType, current.entityId]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
   const go = (r: Ref) => {
     setData(null);
     setTab("overview");
@@ -123,9 +118,7 @@ export default function AboutRecordModal({ start, onClose }: { start: Ref; onClo
   ];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-950/70 p-3 backdrop-blur-sm sm:p-6" onClick={onClose}>
-      <div role="dialog" aria-modal="true" aria-label="About this record"
-        className="relative my-auto w-full max-w-5xl overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+    <Modal onClose={onClose} size="xl" flush>
         {/* header */}
         <div className="relative border-b border-slate-800 p-5"
           style={{ background: "radial-gradient(700px 160px at 0% 0%, rgba(56,189,248,0.16), transparent), radial-gradient(500px 160px at 100% 0%, rgba(167,139,250,0.14), transparent)" }}>
@@ -199,7 +192,7 @@ export default function AboutRecordModal({ start, onClose }: { start: Ref; onClo
         </div>
 
         {/* tabs */}
-        <nav className="flex gap-1 overflow-x-auto border-b border-slate-800 px-4 pt-2" role="tablist">
+        <nav className="sticky top-0 z-10 flex gap-1 overflow-x-auto border-b border-slate-800 bg-slate-900 px-4 pt-2" role="tablist">
           {TABS.map((t) => (
             <button key={t.id} type="button" role="tab" aria-selected={tab === t.id} onClick={() => setTab(t.id)}
               className={`whitespace-nowrap rounded-t-lg px-3 py-2 text-sm font-medium ${tab === t.id ? "border-b-2 border-sky-400 text-sky-300" : "text-slate-400 hover:text-slate-200"}`}>
@@ -209,7 +202,7 @@ export default function AboutRecordModal({ start, onClose }: { start: Ref; onClo
           ))}
         </nav>
 
-        <div className="max-h-[60vh] overflow-y-auto p-5">
+        <div className="p-5">
           {error && <p className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-200">{error}</p>}
           {!data && !error && <p className="animate-pulse text-sm text-slate-500">Gathering everything about this record…</p>}
           {data && tab === "overview" && (
@@ -297,8 +290,7 @@ export default function AboutRecordModal({ start, onClose }: { start: Ref; onClo
           )}
           {data && tab === "timeline" && <Timeline items={data.timeline} />}
         </div>
-      </div>
-    </div>
+    </Modal>
   );
 }
 

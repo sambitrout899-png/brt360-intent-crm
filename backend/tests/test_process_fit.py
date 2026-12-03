@@ -21,6 +21,14 @@ def _ask(client, text, headers=None):
     return resp.json()
 
 
+def _confirmed(client, steps, request="Fields"):
+    """A new field's type and rules are always asked - confirmed here as suggested."""
+    bp = client.post("/api/process-builder/design", json={"request": request, "steps": steps, "answers": {}}).json()
+    answers = {q["id"]: q["default"] for q in bp["questions"] if ".field." in q["id"]}
+    assert answers and len(answers) == len(bp["questions"]), bp["questions"]
+    return answers, client.post("/api/process-builder/design", json={"request": request, "steps": steps, "answers": answers}).json()
+
+
 def test_a_described_process_is_read_against_vanilla_and_only_gaps_go_to_the_builders(client):
     out = _ask(client, B2B)
     assert out["route"] == "process"
@@ -45,7 +53,10 @@ def test_a_described_process_is_read_against_vanilla_and_only_gaps_go_to_the_bui
         "Quotes with discount above 15% need approval from the CFO"]
     assert fit["new_steps"] == ["The customer signs an NDA before we share the proposal"]
     assert "B2B Sales to Order" in out["why"] and "1 new step" in out["why"]
-    page = next(c for c in out["blueprint"]["components"] if c["kind"] == "page")
+    asked = [q for q in out["blueprint"]["questions"] if ".field." in q["id"]]
+    assert [q["default"] for q in asked] == ["phone", "mandatory", "date", "mandatory"]  # what was said is the suggestion, still asked
+    _answers, bp = _confirmed(client, fit["build_steps"][:1])
+    page = next(c for c in bp["components"] if c["kind"] == "page")
     assert page["lines"] == ["Add new field Site contact phone (phone) - mandatory", "Add new field Site survey date (date) - mandatory"]
 
 
@@ -54,7 +65,8 @@ def test_the_gaps_are_built_on_consent(client):
     assert fit["process"]["key"] in ("b2b_sto", "l2q") and fit["gaps"] == 1
     fields = {f["label"]: f for f in fit["items"][-1]["fields"]}
     assert not fields["Competitor name"]["exists"] and fields["Expected close date"]["data_type"] == "date"
-    payload = {"request": "Opportunity details", "steps": fit["build_steps"], "answers": {}, "graphs": {}}
+    answers, _bp = _confirmed(client, fit["build_steps"], "Opportunity details")
+    payload = {"request": "Opportunity details", "steps": fit["build_steps"], "answers": answers, "graphs": {}}
 
     def opportunity_fields():
         db = client.TestSessionLocal()
@@ -93,11 +105,14 @@ def test_new_custom_fields_said_plainly_are_page_fields_not_a_product_design(cli
     out = _ask(client, asked)
     assert out["route"] == "process" and out["fit"]["data_only"]
     assert "2 new custom fields (Education, Marital Status) on the B2B prospect page and B2C prospect page" in out["why"]
-    assert [c["kind"] for c in out["blueprint"]["components"]] == ["page", "page"]  # a prospect has a B2B and a B2C page - both get them
+    answers, bp = _confirmed(client, out["fit"]["build_steps"], asked)
+    assert [c["kind"] for c in bp["components"]] == ["page", "page"]  # a prospect has a B2B and a B2C page - both get them
     one = _ask(client, "add Education and Marital Status as new fields on B2C prospects")["fit"]
     assert [s["text"] for s in one["build_steps"]] == ["On the B2C prospect page add a field Education; add a field Marital Status"]
-    built = client.post("/api/process-builder/build", json={"request": asked, "steps": out["fit"]["build_steps"], "answers": {}, "graphs": {},
+    before = {p["key"] for p in client.get("/api/admin/function-map").json()["processes"]}
+    built = client.post("/api/process-builder/build", json={"request": asked, "steps": out["fit"]["build_steps"], "answers": answers, "graphs": {},
                                                              "mode": "execute"})
+    assert {p["key"] for p in client.get("/api/admin/function-map").json()["processes"]} == before  # fields: no new process on the map
     assert built.status_code == 200, built.text
     db = client.TestSessionLocal()
     try:

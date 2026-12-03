@@ -67,9 +67,8 @@ def test_install_then_activate_then_test_and_accept(client, async_activation):
 
 def test_route_deadlock_is_rejected():
     graph = fulfillment_engine.standard_graph()
-    # Standard route waits for activation, which now waits for a job that
-    # cannot open until that route starts.
-    graph["edges"].append({"source": "t1", "target": "s4"})
+    # The route waits for activation, which waits for a job that cannot open until that route starts.
+    graph["edges"].append({"id": "e-back", "source": "s4", "target": "s5"})
     assert any("deadlock" in e for e in fulfillment_engine.validate_graph(graph))
 
 

@@ -44,6 +44,11 @@ h1, h2, h3 { letter-spacing: -0.015em; }
 *::-webkit-scrollbar-thumb:hover { background-color: var(--color-slate-700); }
 *::-webkit-scrollbar-track { background: transparent; }
 
+/* a form's "show me": the field with the problem flashes once when it is scrolled to */
+@keyframes field-flash { 0%, 100% { box-shadow: 0 0 0 0 transparent; } 30% { box-shadow: 0 0 0 4px rgb(239 68 68 / 0.45); } }
+.field-flash { animation: field-flash 0.8s ease-in-out 2; border-radius: 0.75rem; }
+@media (prefers-reduced-motion: reduce) { .field-flash { animation: none; outline: 2px solid rgb(239 68 68 / 0.6); outline-offset: 4px; } }
+
 /* Customer 360 - chart entrance animations */
 @keyframes c360-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @keyframes c360-fade { from { opacity: 0; } to { opacity: 1; } }

@@ -20,6 +20,7 @@ Everything that changes an item writes its history.
 
 from __future__ import annotations
 
+import contextvars
 import datetime as dt
 import ipaddress
 import json
@@ -61,6 +62,7 @@ def _a(key: str, label: str, type_: str = "text", required: bool = False, unique
 
 
 _COVERAGE = _a("coverage", "Areas served (comma-separated: localities, PIN codes)")
+_RADIO_COVERAGE = _a("radio_coverage", "Radio coverage (comma-separated localities - read as the areas served)")
 _ADDRESS = _a("address", "Address")
 # code -> (name, kind, parent_code, attributes, contained_in, naming, resource_type, description)
 BUILTIN_TYPES: dict[str, tuple] = {
@@ -70,6 +72,35 @@ BUILTIN_TYPES: dict[str, tuple] = {
     "cabinet": ("Street cabinet", "location", "", [_COVERAGE, _ADDRESS], "exchange,region", "", "", "Outside plant: splitters and fibre joints near the customer"),
     "store": ("Store / warehouse", "location", "", [_ADDRESS], "region,exchange", "", "", "Equipment in stock, waiting to go to a customer"),
     "premises": ("Customer premises", "location", "", [_ADDRESS], "", "", "", "Where a customer's equipment is installed"),
+    # wireless access (5G / 4G fixed wireless, FWA): served from a radio site, never an exchange or cabinet
+    "radio_site": ("Radio site / cell tower", "location", "", [_COVERAGE, _RADIO_COVERAGE, _ADDRESS, _a("technology", "Technology")],
+                   "region,exchange", "", "", "A cell site: its base stations serve the areas in its radio coverage"),
+    # what an NMS scan of the radio network reports (cell_site is a radio site - its own type, the same rules)
+    "cell_site": ("Cell site", "location", "radio_site", [_COVERAGE, _RADIO_COVERAGE, _ADDRESS, _a("site_type", "Site type"), _a("backhaul", "Backhaul"),
+                                                          _a("latitude", "Latitude", "number"), _a("longitude", "Longitude", "number"),
+                                                          _a("tower_height_m", "Tower height (m)", "number")],
+                  "region,exchange", "", "", "A cell site (rooftop, tower, small cell) - fed from an exchange; serves its radio coverage"),
+    "cell_site_router": ("Cell-site router", "physical", "network_device", [_a("mac", "MAC address")], "radio_site",
+                         "{location}-CSR-{n:02d}", "", "The site's backhaul router - with it down the site carries no traffic"),
+    "antenna": ("Antenna", "physical", "", [_a("sector", "Sector"), _a("azimuth", "Azimuth", "number"), _a("tilt", "Tilt", "number"),
+                                           _a("height_m", "Height (m)", "number")], "radio_site", "{location}-ANT-{n:02d}", "", "A sector antenna"),
+    "gnodeb": ("5G base station (gNodeB)", "physical", "network_device", [_a("gnb_id", "gNB id", "number"), _a("tac", "TAC", "number"), _a("mode", "Mode")],
+               "radio_site", "{location}-GNB-{n:02d}", "", "5G NR radio base station"),
+    "enodeb": ("4G base station (eNodeB)", "physical", "network_device", [_a("enb_id", "eNB id", "number"), _a("tac", "TAC", "number")],
+               "radio_site", "{location}-ENB-{n:02d}", "", "4G LTE radio base station"),
+    "radio_unit": ("Radio unit (RRU / AAU)", "physical", "", [_a("band", "Band"), _a("sector", "Sector"), _a("power_w", "Power (W)", "number")],
+                   "gnodeb,enodeb", "", "", "The radio of one sector - a cell on it is off air while it is down"),
+    "radio_cell": ("Radio cell", "logical", "", [_a("technology", "Technology (NR / LTE)"), _a("band", "Band"), _a("cell_id", "Cell id", "number"),
+                                                 _a("pci", "PCI", "number"), _a("tac", "TAC", "number"), _a("arfcn", "ARFCN", "number"),
+                                                 _a("bandwidth_mhz", "Bandwidth (MHz)", "number")],
+                   "gnodeb,enodeb", "", "", "A 5G NR or 4G LTE cell - what serves subscribers; its bandwidth sets the site's capacity"),
+    "mw_radio": ("Microwave radio", "physical", "network_device", [_a("band", "Band"), _a("capacity_mbps", "Capacity (Mbps)", "number"),
+                                                                   _a("far_end", "Far end")], "exchange,radio_site", "{location}-MW-{n:02d}", "",
+                 "A microwave backhaul terminal"),
+    "microwave_link": ("Microwave link", "logical", "", [_a("a_end", "A end"), _a("z_end", "Z end"), _a("capacity_mbps", "Capacity (Mbps)", "number"),
+                                                         _a("distance_km", "Distance (km)", "number")], "mw_radio", "", "", "A microwave backhaul hop"),
+    "fwa_cpe": ("5G/4G home router (FWA CPE)", "physical", "", [_a("imei", "IMEI", unique=True), _a("technology", "Technology", "picklist", values=["5G", "4G"])],
+                "store,premises", "", "fwa_cpe", "Fixed-wireless router - indoor or outdoor - with a data SIM in it"),
     # physical
     "network_device": ("Network device", "physical", "", [_a("management_ip", "Management IP", "ip"), _a("software", "Software version")],
                        "exchange,cabinet,region", "", "", "Any powered network element"),
@@ -95,6 +126,8 @@ BUILTIN_TYPES: dict[str, tuple] = {
     "phone_number": ("Phone number", "logical", "", [], "", "", "phone_number", "A telephone number"),
     "sip_trunk": ("SIP trunk", "logical", "", [_a("channels", "Channels", "number")], "", "", "sip_trunk", "A SIP trunk id"),
     "circuit_id": ("Circuit id", "logical", "", [], "", "", "circuit_id", "A circuit identifier"),
+    "radio_capacity": ("Radio capacity (FWA slot)", "logical", "", [], "", "", "radio_capacity",
+                       "One fixed-wireless subscriber's share of a radio site's capacity - a pool per site"),
     "service_id": ("Service id", "logical", "", [], "", "", "service_id", "A service identifier"),
     # service
     "service": ("Customer service", "service", "", [_a("product", "Product")], "", "", "", "A customer's service as delivered - it uses its resources"),
@@ -103,11 +136,27 @@ BUILTIN_TYPES: dict[str, tuple] = {
 
 def ensure_types(db: Session, tenant_id: int) -> None:
     """The built-in catalog, added once per tenant (the tenant can change or extend it)."""
-    have = {c for (c,) in db.query(InvItemType.code).filter(InvItemType.tenant_id == tenant_id)}
+    have = {t.code: t for t in db.query(InvItemType).filter(InvItemType.tenant_id == tenant_id)}
     for code, (name, kind, parent, attrs, contained, naming, resource, desc) in BUILTIN_TYPES.items():
-        if code not in have:
+        t = have.get(code)
+        if t is None:
             db.add(InvItemType(tenant_id=tenant_id, code=code, name=name, kind=kind, parent_code=parent, attributes_json=_dumps(attrs),
                                contained_in=contained, naming=naming, resource_type=resource, description=desc, builtin=True))
+            continue
+        # a type already there (made before a release added to it, or by the tenant): add what the release brings -
+        # its parent type when it has none, places it may sit, attributes - never taking away the tenant's own
+        if parent and not t.parent_code:
+            t.parent_code = parent
+        places = [c for c in (t.contained_in or "").split(",") if c.strip()]
+        extra = [c for c in contained.split(",") if c.strip() and c not in places]
+        if extra and places:  # empty = it may sit anywhere - leave that
+            t.contained_in = ",".join(places + extra)
+        current = _j(t.attributes_json, [])
+        if isinstance(current, list):
+            keys = {a.get("key") for a in current if isinstance(a, dict)}
+            missing = [a for a in attrs if a["key"] not in keys]
+            if missing:
+                t.attributes_json = _dumps(current + missing)
     db.flush()
 
 
@@ -208,6 +257,55 @@ def save_type(db: Session, tenant_id: int, data: dict[str, Any], type_id: int | 
     t.is_active = bool(data.get("is_active", True))
     db.flush()
     return t
+
+
+_LOGICAL_WORDS = re.compile(r"\b(vlan|ip|ipv[46]|address|prefix|number|msisdn|apn|dnn|trunk|profile|id|identifier|circuit|capacity|slot)\b", re.I)
+
+
+def catalog_types(db: Session, tenant_id: int) -> list[dict[str, Any]]:
+    """The item types as the Product Master's catalog sync sees them - one record per type, keyed by its code."""
+    ensure_types(db, tenant_id)
+    return [{"id": t.code, "code": t.code, "name": t.name, "kind": t.kind, "description": t.description, "resource_type": t.resource_type,
+             "is_active": t.is_active, "builtin": t.builtin}
+            for t in db.query(InvItemType).filter(InvItemType.tenant_id == tenant_id).order_by(InvItemType.code)]
+
+
+def catalog_type(db: Session, tenant_id: int, doc: dict[str, Any], external_id: str = "", action: str = "create") -> dict[str, Any]:
+    """A resource specification of the Product Master kept as an item type: the type it is linked to (external_id),
+    else the type it already matches by code or name, else a new type. A retired specification switches its type
+    off - unless items of it are still in the network. The tenant's own attributes and rules are never touched."""
+    ensure_types(db, tenant_id)
+    name = str(doc.get("name") or "").strip()
+    code = re.sub(r"[^a-z0-9_]", "_", str(doc.get("inventoryCode") or name).strip().lower()).strip("_")[:60]
+    t = type_by_code(db, tenant_id, external_id) if external_id else None
+    if t is None and external_id:
+        raise ValueError(f"Inventory has no item type '{external_id}' any more")
+    status = "updated"
+    if t is None:
+        t = type_by_code(db, tenant_id, code) or find_type(db, tenant_id, name)
+        status = "matched" if t is not None else "created"
+    if t is None:
+        if not code:
+            raise ValueError("A resource needs a name to become an inventory item type")
+        technology = str(doc.get("technology") or "")
+        kind = "logical" if _LOGICAL_WORDS.search(f"{name} {technology}") else "physical"
+        t = InvItemType(tenant_id=tenant_id, code=code, name=name[:120] or code, kind=kind, attributes_json="[]", resource_type=code,
+                        description=str(doc.get("description") or ""), is_active=True, builtin=False)
+        db.add(t)
+    elif doc.get("description") and not t.description:
+        t.description = str(doc["description"])
+    note = ""
+    if action == "retire":
+        in_use = db.query(InvItem.id).filter(InvItem.type_id == t.id, InvItem.lifecycle != "retired").first() if t.id else None
+        if in_use:
+            note = "items of this type are still in the network - the type stays active"
+        else:
+            t.is_active = False
+            status = "retired"
+    elif not t.is_active:
+        t.is_active = True
+    db.flush()
+    return {"id": t.code, "code": t.code, "name": t.name, "kind": t.kind, "status": status, "note": note}
 
 
 def check_attributes(db: Session, t: InvItemType, values: dict[str, Any], item_id: int | None = None, partial: bool = False) -> dict[str, Any]:
@@ -485,15 +583,49 @@ def set_lifecycle(db: Session, tenant_id: int, item_id: Any, to: str, source: st
     return item
 
 
+# status changes held during a discovery scan - sent to Service Management top-down once the scan is in
+_HELD: contextvars.ContextVar[list | None] = contextvars.ContextVar("inventory_status_changes_held", default=None)
+
+
 def set_oper_status(db: Session, tenant_id: int, item_id: Any, status: str, source: str = "manual", note: str = "", actor_id: int | None = None) -> InvItem:
+    """The equipment's operational state - and Service Management hears it: down / degraded raises an alarm (an outage,
+    its tickets and the customers' messages follow), back up clears it (crm_core/svcops_service.network_status_changed)."""
     item = _owned(db, tenant_id, item_id) if not isinstance(item_id, InvItem) else item_id
     if status not in OPER_STATUSES:
         raise ValueError(f"Operational status must be one of {', '.join(OPER_STATUSES)}")
     if status != item.oper_status:
-        _history(db, item, "oper_status", {"from": item.oper_status, "to": status, "note": note}, source, "", actor_id)
+        before = item.oper_status
+        _history(db, item, "oper_status", {"from": before, "to": status, "note": note}, source, "", actor_id)
         item.oper_status = status
         db.flush()
+        held = _HELD.get()
+        if held is not None:
+            held.append((item, before, status, source))
+        else:
+            _tell_service_management(db, tenant_id, [(item, before, status, source)])
     return item
+
+
+def _depth(db: Session, item: InvItem) -> int:
+    n, cur = 0, item
+    while cur is not None and cur.parent_id and n < 20:
+        cur, n = db.get(InvItem, cur.parent_id), n + 1
+    return n
+
+
+def _tell_service_management(db: Session, tenant_id: int, changes: list[tuple[InvItem, str, str, str]]) -> list[dict[str, Any]]:
+    """Equipment that went down first (highest up the network first, so one outage forms with the right root), then
+    what came back up."""
+    from app.crm_core import svcops_service
+
+    worse = sorted((c for c in changes if c[2] in ("down", "degraded")), key=lambda c: _depth(db, c[0]))
+    better = [c for c in changes if c[2] not in ("down", "degraded")]
+    out = []
+    for item, before, after, source in worse + better:
+        result = svcops_service.network_status_changed(db, tenant_id, item, before, after, source)
+        if result:
+            out.append({"identifier": item.identifier, "action": result["action"], "outage": (result.get("outage") or {}).get("number")})
+    return out
 
 
 def relate(db: Session, tenant_id: int, source_ref: Any, target_ref: Any, rel_type: str, note: str = "", source: str = "manual",
@@ -659,20 +791,137 @@ def _location_chain(db: Session, location_id: int | None) -> list[int]:
     return [location_id, *[i for i in _ancestors(db, item) if db.get(InvItem, i).kind == "location"]] if item else []
 
 
-def serving_location(db: Session, tenant_id: int, address: str) -> InvItem | None:
-    """The most specific location whose served areas the address names."""
+WIRELESS_SITES = {"radio_site", "cell_site"}  # location types that serve wireless (5G / 4G) access - and nothing wired
+RADIO_TECH = {"NR": "5G NR", "LTE": "4G LTE"}
+
+
+def _wireless_site(db: Session, loc: InvItem) -> bool:
+    t = db.get(InvItemType, loc.type_id)
+    return t is not None and (t.code in WIRELESS_SITES or (t.parent_code or "") in WIRELESS_SITES)
+
+
+def _radio_of(technology: str | None) -> str | None:
+    """'wireless' / 'wireless:NR' -> 'NR' (5G - the default), 'wireless:LTE' -> 'LTE' (4G); None when not wireless."""
+    if not technology or not technology.startswith("wireless"):
+        return None
+    return technology.split(":", 1)[1].upper() if ":" in technology else "NR"
+
+
+def live_cells(db: Session, site: InvItem, radio: str | None = None) -> list[InvItem]:
+    """The site's radio cells on air now (of one technology: NR / LTE): the cell up, its base station up, the radio unit
+    of its sector and band up, and the site's backhaul router up (when the site records one)."""
+    ids = descendants(db, site.id)
+    if not ids:
+        return []
+    items = db.query(InvItem).filter(InvItem.id.in_(ids), InvItem.lifecycle != "retired").all()
+    codes = {t.id: t.code for t in db.query(InvItemType).filter(InvItemType.id.in_({i.type_id for i in items}))}
+    routers = [i for i in items if codes.get(i.type_id) == "cell_site_router"]
+    if routers and all(r.oper_status == "down" for r in routers):
+        return []  # no backhaul - nothing on the site carries traffic
+    by_id = {i.id: i for i in items}
+    units = [i for i in items if codes.get(i.type_id) == "radio_unit"]
+    out = []
+    for cell in (i for i in items if codes.get(i.type_id) == "radio_cell"):
+        attrs = _j(cell.attributes_json, {})
+        tech = str(attrs.get("technology") or "").upper()
+        if radio and tech != radio:
+            continue
+        station = by_id.get(cell.parent_id)
+        if cell.oper_status == "down" or (station is not None and station.oper_status == "down"):
+            continue
+        # the sector's radio for the cell's band: a cell is off air while that radio is down (whatever the cell itself reports)
+        suffix = cell.identifier.rsplit("-", 1)[-1].upper()
+        band = str(attrs.get("band") or "").split(" ")[0].lower()
+        mine = [u for u in units if u.parent_id == cell.parent_id and str(_j(u.attributes_json, {}).get("sector") or "").upper() == suffix
+                and (not band or band in str(_j(u.attributes_json, {}).get("band") or "").lower())]
+        if mine and all(u.oper_status == "down" for u in mine):
+            continue
+        out.append(cell)
+    return out
+
+
+def serves_radio(db: Session, site: InvItem, radio: str) -> bool:
+    """Does a radio site serve this technology now? A site that records its cells: one of them is live; a site that
+    records none (no NMS detail yet): by its base stations - a gNodeB for 5G, an eNodeB for 4G - else yes."""
+    ids = descendants(db, site.id)
+    types = {t.id: t.code for t in db.query(InvItemType).filter(InvItemType.tenant_id == site.tenant_id)}
+    recorded = [i for i in db.query(InvItem).filter(InvItem.id.in_(ids or [0]), InvItem.lifecycle != "retired")]
+    if any(types.get(i.type_id) == "radio_cell" for i in recorded):
+        return bool(live_cells(db, site, radio))
+    stations = [i for i in recorded if types.get(i.type_id) in ("gnodeb", "enodeb")]
+    if not stations:
+        return True
+    wanted = "gnodeb" if radio == "NR" else "enodeb"
+    return any(types.get(i.type_id) == wanted and i.oper_status != "down" for i in stations)
+
+
+def _coverage_tokens(loc: InvItem) -> list[str]:
+    attrs = _j(loc.attributes_json, {})
+    raw = ",".join(str(attrs.get(k) or "") for k in ("coverage", "radio_coverage"))  # an NMS reports a cell site's as radio_coverage
+    return [re.sub(r"[^a-z0-9]+", " ", t.lower()).strip() for t in raw.split(",")]
+
+
+def radio_gap(db: Session, tenant_id: int, address: str, technology: str | None) -> str:
+    """Why no radio site serves an address - so a refused 5G / 4G check says what to fix: nothing radio is recorded,
+    the area isn't in any site's radio coverage (and which areas are), or the sites covering it have nothing of that
+    technology on air."""
+    radio = _radio_of(technology) or "NR"
+    label = "5G" if radio == "NR" else "4G"
+    text = f" {re.sub(r'[^a-z0-9]+', ' ', (address or '').lower())} "
+    sites = [loc for loc in db.query(InvItem).filter(InvItem.tenant_id == tenant_id, InvItem.kind == "location", InvItem.lifecycle != "retired")
+             if _wireless_site(db, loc)]
+    if not sites:
+        return ("no cell site or radio site is recorded in Network Inventory - load the radio network (the NMS scan) "
+                "and apply it, not just the dry run")
+    covering = [s for s in sites if any(t and f" {t} " in text for t in _coverage_tokens(s))]
+    if covering:
+        return (f"{', '.join(s.identifier for s in covering)} cover{'s' if len(covering) == 1 else ''} it but "
+                f"{'has' if len(covering) == 1 else 'have'} no live {label} cell (a {'4G-only' if radio == 'NR' else '5G-only'} "
+                "site, or its cells, radios or router are down)")
+    words = {w for w in text.split() if len(w) > 3}
+    near = [f"{s.identifier}: {t}" for s in sites for t in _coverage_tokens(s) if t and words & set(t.split())]
+    hint = f" - nearby: {'; '.join(near[:4])}" if near else ""
+    return (f"none of the {len(sites)} radio sites lists this area in its radio coverage{hint}. Write the locality as a "
+            "site's coverage names it, or add the area to the site's radio coverage in Network Inventory")
+
+
+def serving_location(db: Session, tenant_id: int, address: str, technology: str | None = None) -> InvItem | None:
+    """The most specific location whose served areas the address names. technology "wireless" / "wireless:NR" (5G)
+    / "wireless:LTE" (4G fixed wireless): only radio / cell sites serve it - and only one with a live cell of that
+    technology; otherwise (wired - fibre, copper - or not said, as every lookup before radio sites existed): never a
+    radio site."""
     text = f" {re.sub(r'[^a-z0-9]+', ' ', (address or '').lower())} "
     if not text.strip():
         return None
+    radio = _radio_of(technology)
     best: tuple[int, int, InvItem] | None = None
     for loc in db.query(InvItem).filter(InvItem.tenant_id == tenant_id, InvItem.kind == "location", InvItem.lifecycle != "retired"):
-        tokens = [re.sub(r"[^a-z0-9]+", " ", t.lower()).strip() for t in str(_j(loc.attributes_json, {}).get("coverage") or "").split(",")]
+        if _wireless_site(db, loc) != (radio is not None):
+            continue
+        tokens = _coverage_tokens(loc)
+        if radio is not None and any(t and f" {t} " in text for t in tokens) and not serves_radio(db, loc, radio):
+            continue  # its area, but nothing of that technology on air there
         hits = [t for t in tokens if t and f" {t} " in text]
         if hits:
             score = (len(_ancestors(db, loc)), max(len(h) for h in hits))
             if best is None or score > best[:2]:
                 best = (*score, loc)
     return best[2] if best else None
+
+
+def _uncovered_hint(db: Session, location: InvItem | None) -> str:
+    """When the site matched only a region whose exchanges each serve their own areas: which areas they do serve -
+    so "none free" says why (the site's area isn't covered) and what to do (CRM-BUG-023)."""
+    if location is None:
+        return ""
+    children = [c for c in db.query(InvItem).filter(InvItem.parent_id == location.id, InvItem.kind == "location",
+                                                    InvItem.lifecycle != "retired").order_by(InvItem.identifier)
+                if str(_j(c.attributes_json, {}).get("coverage") or "").strip()]
+    if not children:
+        return ""
+    served = "; ".join(f"{c.identifier}: {_j(c.attributes_json, {}).get('coverage')}" for c in children[:4])
+    return (f" - the site's area isn't covered by any {location.name or location.identifier} exchange ({served}). "
+            "Give the locality or PIN code an exchange serves, or add the area to an exchange's coverage in Network Inventory")
 
 
 def _service_area(db: Session, location_id: int) -> list[int]:
@@ -763,7 +1012,13 @@ def _physical_candidates(db: Session, tenant_id: int, rtype: str, location: InvI
     stock = any("store" in (db.get(InvItemType, t).contained_in or "").split(",") for t in types)
     chain = _location_chain(db, location.id if location else None)
     found: list[InvItem] = []
-    for loc_id in (chain if stock else chain[:1]) or [None]:
+    # nearest first, then up the chain: stock from the stores above; a network resource from the serving location, else
+    # from the locations it hangs off (a home behind a street cabinet takes the cabinet's splitter leg and the OLT port
+    # in the exchange above it) - never another branch's
+    if not stock and location is not None and _wireless_site(db, location):
+        # a radio site's own equipment only (its base stations) - a wired resource is never taken from above it
+        chain = chain[:1]
+    for loc_id in chain or [None]:
         area = _locations_under(db, loc_id) if stock or loc_id is None else _service_area(db, loc_id)
         q = base if loc_id is None else base.filter(InvItem.location_id.in_(area))
         for item in q.order_by(InvItem.identifier, InvItem.id).limit(max(limit, 1) * 20 + 200):
@@ -859,7 +1114,9 @@ def technical_action(db: Session, tenant_id: int, action: str, resources: list[s
     "location": the serving location}. Raises ValueError (-> Fulfillment fallout) when it can't be done."""
     if action not in ACTION_STATUS:
         raise ValueError(f"Unknown technical action '{action}'")
-    location = serving_location(db, tenant_id, ctx.get("address") or "")
+    location = serving_location(db, tenant_id, ctx.get("address") or "", technology_for(ctx.get("service_type"), ctx.get("products")))
+    if "radio_capacity" in resources:
+        ensure_radio_capacity(db, tenant_id, location)
     order_id = ctx.get("order_id")
     out: list[dict[str, Any]] = []
     unmanaged: list[str] = []
@@ -925,6 +1182,7 @@ def assign_to_subscriber(db: Session, tenant_id: int, rtype: str, *, party_id: i
         return None
     types = _types_for(db, tenant_id, rtype)
     ctx = {"party_id": party_id, "reference": reference}
+    identifier = canonical_value(db, tenant_id, rtype, identifier) if identifier else identifier
     if identifier:
         item = db.query(InvItem).filter(InvItem.tenant_id == tenant_id, InvItem.type_id.in_(types), InvItem.identifier == identifier,
                                         InvItem.lifecycle != "retired").first()
@@ -967,6 +1225,37 @@ def release_from_subscriber(db: Session, tenant_id: int, rtype: str, identifier:
     _history(db, item, "released", {"from": before, "note": note or "released by a mobile line"}, source)
     db.flush()
     return True
+
+
+SERVICE_STATES = {"suspend": "suspended", "resume": "up"}
+
+
+def service_state(db: Session, tenant_id: int, order_ids: list[Any], state: str, source: str = "order", reference: str = "") -> dict[str, Any]:
+    """An installed service suspended, resumed or ended, as Network Inventory records it - the service record(s) the
+    orders that installed and changed the service made, and everything those services use (CPE, SIM, port, IP ...):
+    suspend: operationally 'suspended' (still in use - kept for the customer, nothing is released);
+    resume: back 'up';
+    terminate / disconnect: everything those orders hold goes back (release_order) and the service record is retired.
+    Returns {"services": [identifiers], "items": n, "state": ...}; nothing to do when Inventory keeps none of it."""
+    ids = sorted({int(o) for o in order_ids if str(o or "").isdigit()})
+    if not ids or not in_use(db, tenant_id):
+        return {"services": [], "items": 0, "state": state}
+    t = type_by_code(db, tenant_id, "service")
+    services = (db.query(InvItem).filter(InvItem.tenant_id == tenant_id, InvItem.type_id == t.id, InvItem.order_id.in_(ids),
+                                         InvItem.lifecycle != "retired").order_by(InvItem.id).all()) if t is not None else []
+    if state == "terminate":
+        released = [r for o in ids for r in release_order(db, tenant_id, o, source=source, reference=reference, note="service ended")]
+        return {"services": [s.identifier for s in services], "items": len(released), "state": "released"}
+    target = SERVICE_STATES[state]
+    used = (db.query(InvItem).filter(InvItem.tenant_id == tenant_id, InvItem.service_item_id.in_([s.id for s in services] or [0]),
+                                     InvItem.lifecycle == "in_use").all())
+    note = "service suspended" if state == "suspend" else "service resumed"
+    for item in [*services, *used]:
+        if item.oper_status != target:
+            _history(db, item, "oper_status", {"from": item.oper_status, "to": target, "note": note}, source, reference)
+            item.oper_status = target
+    db.flush()
+    return {"services": [s.identifier for s in services], "items": len(used), "state": target}
 
 
 def release_order(db: Session, tenant_id: int, order_id: Any, source: str = "manual", reference: str = "", actor_id: int | None = None,
@@ -1025,20 +1314,73 @@ def items_for_order(db: Session, tenant_id: int, order_id: int) -> list[dict[str
 # ================================================================== Presales: feasibility against the network, held for the deal
 
 _DEFAULT_RESOURCES = ("port", "splitter_port", "ont", "cpe", "router", "vlan", "ip_block")
+_WIRELESS_RESOURCES = ("radio_capacity", "sim", "fwa_cpe", "ip_block")  # 5G / 4G fixed wireless: no fibre, no ONT
 
 
-def resources_for_product(db: Session, tenant_id: int, products: list[str], segment: str = "") -> tuple[list[str], str]:
+def technology_of(service_type: str | None) -> str | None:
+    """How a service reaches the customer: "wireless" (5G / 4G fixed wireless - a radio site), "wired" (fibre, copper -
+    an exchange / cabinet), None for mobile (no site) or unknown."""
+    return "wireless" if service_type == "fixed_wireless" else "wired" if service_type in ("fixed", "fixed_voip") else None
+
+
+_4G_ONLY = re.compile(r"(?<![a-z0-9])(?:4g|lte)(?![a-z0-9])", re.I)
+_5G = re.compile(r"(?<![a-z0-9])(?:5g|nr)(?![a-z0-9])", re.I)
+
+
+def technology_for(service_type: str | None, products: list[str] | None = None) -> str | None:
+    """technology_of, with the radio a fixed-wireless product needs: a 4G / LTE product "wireless:LTE", a 5G one (or one
+    that doesn't say) "wireless:NR" - so a 4G-only cell site never serves a 5G home broadband."""
+    tech = technology_of(service_type)
+    if tech != "wireless":
+        return tech
+    names = " ".join(products or [])
+    return "wireless:LTE" if _4G_ONLY.search(names) and not _5G.search(names) else "wireless:NR"
+
+
+# fixed-wireless subscribers a live cell carries, per MHz of its bandwidth (planning default - a site's pool can be edited)
+FWA_PER_MHZ = {"NR": 2, "LTE": 1}
+
+
+def ensure_radio_capacity(db: Session, tenant_id: int, site: InvItem | None) -> InvPool | None:
+    """A radio site's fixed-wireless capacity pool - made from its live cells the first time it is needed (bandwidth x
+    subscribers per MHz, NR and LTE), when the site has none. The pool hands out one slot per FWA subscriber."""
+    if site is None or not _wireless_site(db, site):
+        return None
+    types = _types_for(db, tenant_id, "radio_capacity")
+    have = db.query(InvPool).filter(InvPool.tenant_id == tenant_id, InvPool.type_id.in_(types or [0]), InvPool.location_id == site.id,
+                                    InvPool.is_active.is_(True)).first()
+    if have is not None:
+        return have
+    slots = 0
+    for cell in live_cells(db, site):
+        attrs = _j(cell.attributes_json, {})
+        try:
+            slots += int(float(attrs.get("bandwidth_mhz") or 0) * FWA_PER_MHZ.get(str(attrs.get("technology") or "").upper(), 0))
+        except (TypeError, ValueError):
+            continue
+    if slots <= 0:
+        return None
+    return save_pool(db, tenant_id, {"type_code": "radio_capacity", "pool_type": "sequence", "range_start": "1", "range_end": str(slots),
+                                     "format": f"{site.identifier}-FWA-{{n:04d}}", "name": f"{site.identifier} FWA capacity", "location": site.id})
+
+
+def resources_for_product(db: Session, tenant_id: int, products: list[str], segment: str = "", service_type: str | None = None,
+                          payment_type: str | None = None) -> tuple[list[str], str]:
     """The resource types a product needs, and where that came from: the SOM steps (assign / reserve) of the
-    active fulfillment pattern that fulfils it - else the usual access resources Inventory keeps."""
+    active fulfillment pattern that fulfils it - matched on the product's kind of service (a 5G / 4G product takes the
+    fixed-wireless plan: SIM, router, radio capacity - never fibre or an ONT) - else the usual access resources
+    Inventory keeps for that kind of service."""
     from app.models.fulfillment_orders import FulfillmentPattern
     from app.orchestration import fulfillment_engine
     from app.orchestration import fulfillment_functions as fx
 
     names = {p.lower() for p in products if p}
-    data = {"products": list(products), "segment": segment, "type": "new"}
+    service_type = service_type or fulfillment_engine.service_type_for(db, tenant_id, products)
     for pattern in (db.query(FulfillmentPattern).filter(FulfillmentPattern.tenant_id == tenant_id, FulfillmentPattern.is_active.is_(True))
                     .order_by(FulfillmentPattern.priority.desc(), FulfillmentPattern.id)):
         wanted = {p.strip().lower() for p in (pattern.products or "").split(",") if p.strip()}
+        data = {"products": list(products), "segment": segment or pattern.segment, "type": "new", "service_type": service_type,
+                "payment_type": payment_type or pattern.payment_type}  # what isn't known doesn't rule a pattern out
         if (wanted and not wanted & names) or not fulfillment_engine.fits(pattern, data):
             continue
         out: list[str] = []
@@ -1049,14 +1391,17 @@ def resources_for_product(db: Session, tenant_id: int, products: list[str], segm
                 out += [r.strip() for r in str(raw).split(",") if r.strip()]
         if out:
             return list(dict.fromkeys(out)), f"the '{pattern.name}' fulfillment pattern"
-    return [r for r in _DEFAULT_RESOURCES if managed(db, tenant_id, r)], "the resources Inventory keeps"
+    defaults = _WIRELESS_RESOURCES if service_type == "fixed_wireless" else _DEFAULT_RESOURCES
+    return [r for r in defaults if managed(db, tenant_id, r)], "the resources Inventory keeps"
 
 
-def check_availability(db: Session, tenant_id: int, address: str, resources: list[str]) -> dict[str, Any]:
+def check_availability(db: Session, tenant_id: int, address: str, resources: list[str], technology: str | None = None) -> dict[str, Any]:
     """Read-only: the location serving the address and, per resource type, whether one can be given there -
     by the same rules a reservation uses (nearest first, network resources only at the serving location,
-    nothing on equipment out of service)."""
-    location = serving_location(db, tenant_id, address)
+    nothing on equipment out of service). technology: "wireless" is served by a radio site, "wired" never by one."""
+    location = serving_location(db, tenant_id, address, technology)
+    if "radio_capacity" in resources:
+        ensure_radio_capacity(db, tenant_id, location)  # a cell site's capacity, from its live cells
     checks = []
     for rtype in resources:
         if not managed(db, tenant_id, rtype):
@@ -1080,8 +1425,9 @@ def check_availability(db: Session, tenant_id: int, address: str, resources: lis
         else:
             checks.append({"resource_type": rtype, "kept": True, "available": False, "free": 0, "candidate": None,
                            "detail": f"none free at {where}" + (" or the stores above it" if stock and location else "")})
+    hint = _uncovered_hint(db, location) if any(c["available"] is False for c in checks) else ""
     return {"location": location.identifier if location else None, "location_name": location.name if location else None,
-            "address": address, "checks": checks,
+            "address": address, "checks": checks, **({"coverage_hint": hint.lstrip(" -")} if hint else {}),
             "feasible": location is not None and all(c["available"] is not False for c in checks)}
 
 
@@ -1111,8 +1457,11 @@ def opportunity_view(db: Session, tenant_id: int, opportunity_id: int, address: 
 
         party = db.get(Party, opp.lead.party_id)
         segment = process_service.party_segment(party) or "" if party else ""
-    resources, basis = resources_for_product(db, tenant_id, ctx["products"], segment)
-    check = check_availability(db, tenant_id, address or ctx["address"], resources)
+    from app.orchestration import fulfillment_engine
+
+    service = fulfillment_engine.service_type_for(db, tenant_id, ctx["products"])
+    resources, basis = resources_for_product(db, tenant_id, ctx["products"], segment, service)
+    check = check_availability(db, tenant_id, address or ctx["address"], resources, technology_for(service, ctx["products"]))
     holds = [item_out(db, i) for i in db.query(InvItem).filter(InvItem.tenant_id == tenant_id, InvItem.opportunity_id == opp.id,
                                                                InvItem.lifecycle.in_(("reserved", "in_use"))).order_by(InvItem.id)]
     return {"in_use": True, "opportunity_id": opp.id, "opportunity": opp.name, "stage": opp.stage.value, "product": opp.offering_name,
@@ -1129,11 +1478,16 @@ def hold_for_opportunity(db: Session, tenant_id: int, opportunity_id: int, resou
     address = address or ctx["address"]
     if not address.strip():
         raise ValueError("The opportunity has no site address - add it before checking the network")
-    location = serving_location(db, tenant_id, address)
+    from app.orchestration import fulfillment_engine
+
+    service = fulfillment_engine.service_type_for(db, tenant_id, ctx["products"])
+    location = serving_location(db, tenant_id, address, technology_for(service, ctx["products"]))
+    if location is not None:
+        ensure_radio_capacity(db, tenant_id, location)
     if location is None:
-        raise ValueError(f"No location in Inventory serves '{address}' - not feasible on the recorded network")
+        raise ValueError(f"No {'radio site' if service == 'fixed_wireless' else 'location'} in Inventory serves '{address}' - not feasible on the recorded network")
     if resources is None:
-        resources, _ = resources_for_product(db, tenant_id, ctx["products"])
+        resources, _ = resources_for_product(db, tenant_id, ctx["products"], "", service)
     held = []
     for rtype in resources:
         if not managed(db, tenant_id, rtype):
@@ -1146,6 +1500,167 @@ def hold_for_opportunity(db: Session, tenant_id: int, opportunity_id: int, resou
         held.append(_resource_out(item, rtype, "reserved", db))
     db.flush()
     return {"opportunity_id": ctx["opportunity_id"], "location": location.identifier, "held": held}
+
+
+# ================================================================== a consumer order's reservation (crm_core/b2c_journey.py)
+
+
+def _in_pool(pool: InvPool, identifier: str) -> bool:
+    """Is this value one of the pool's (by arithmetic - a number range can hold a hundred million values)?"""
+    try:
+        start, end = int(pool.range_start), int(pool.range_end)
+    except (TypeError, ValueError):
+        return False
+    fmt = pool.format or "{n}"
+    m = re.fullmatch(r"(.*?)\{n[^}]*\}(.*)", fmt)
+    prefix, suffix = (m.group(1), m.group(2)) if m else ("", "")
+    if not (identifier.startswith(prefix) and identifier.endswith(suffix)):
+        return False
+    middle = identifier[len(prefix):len(identifier) - len(suffix) if suffix else None]
+    if not middle.isdigit() or not start <= int(middle) <= end:
+        return False
+    return _format(pool, int(middle)) == identifier
+
+
+def canonical_value(db: Session, tenant_id: int, rtype: str, value: str) -> str:
+    """The identifier Inventory keeps for a value given in another shape - a phone number with or without its country
+    code, "+", spaces or dashes ("917022000004", "+91 70220 00004", "7022000004" for a pool formatted "+91{n}"). The
+    value itself when nothing matches."""
+    raw = str(value or "").strip()
+    digits = re.sub(r"\D", "", raw)
+    types = _types_for(db, tenant_id, rtype)
+    if not raw or not types:
+        return raw
+    if db.query(InvItem.id).filter(InvItem.tenant_id == tenant_id, InvItem.type_id.in_(types), InvItem.identifier == raw).first():
+        return raw
+    if digits and len(digits) >= 6:  # a recorded item whose digits are these
+        for item in db.query(InvItem).filter(InvItem.tenant_id == tenant_id, InvItem.type_id.in_(types), InvItem.lifecycle != "retired",
+                                             InvItem.identifier.like(f"%{digits[-6:]}%")):
+            if re.sub(r"\D", "", item.identifier) in (digits, digits[-10:]) or re.sub(r"\D", "", item.identifier)[-10:] == digits[-10:]:
+                return item.identifier
+    for pool in db.query(InvPool).filter(InvPool.tenant_id == tenant_id, InvPool.type_id.in_(types), InvPool.is_active.is_(True)):
+        if pool.pool_type == "ip":
+            continue
+        if _in_pool(pool, raw):
+            return raw
+        fmt = pool.format or "{n}"
+        m = re.fullmatch(r"(.*?)\{n[^}]*\}(.*)", fmt)
+        prefix_digits = re.sub(r"\D", "", m.group(1)) if m else ""
+        candidates = [digits]
+        if prefix_digits and digits.startswith(prefix_digits):
+            candidates.insert(0, digits[len(prefix_digits):])
+        for c in candidates:
+            if c.isdigit():
+                formatted = _format(pool, int(c))
+                if _in_pool(pool, formatted) and re.sub(r"\D", "", formatted)[-len(c):] == c:
+                    return formatted
+    return raw
+
+
+def free_values(db: Session, tenant_id: int, rtype: str, limit: int = 12, scan: int | None = None) -> list[dict[str, Any]]:
+    """What can be picked now: the next free values of the type's pools (phone numbers - MSISDNs) or the free
+    stock items (SIMs - with their IMSI). [] when Inventory doesn't keep the type. scan: how far into each pool to
+    look (default a few times the limit) - a vanity search looks further."""
+    types = _types_for(db, tenant_id, rtype)
+    out: list[dict[str, Any]] = []
+    if not types:
+        return out
+    pools = db.query(InvPool).filter(InvPool.tenant_id == tenant_id, InvPool.type_id.in_(types), InvPool.is_active.is_(True)).order_by(InvPool.id).all()
+    for pool in pools:
+        if pool.pool_type == "ip":
+            continue
+        used = _pool_used(db, pool)
+        try:
+            start, end = int(pool.range_start), int(pool.range_end)
+        except (TypeError, ValueError):
+            continue
+        for n in range(start, min(end, start + len(used) + (scan or limit * 4)) + 1):  # the first free ones - never the whole range
+            value = _format(pool, n)
+            if value not in used:
+                out.append({"value": value, "pool": pool.name})
+                if len(out) >= limit:
+                    return out
+    for item in (db.query(InvItem).filter(InvItem.tenant_id == tenant_id, InvItem.type_id.in_(types), InvItem.kind == "physical",
+                                          InvItem.lifecycle == "available", InvItem.oper_status != "down")
+                 .order_by(InvItem.identifier, InvItem.id).limit(limit - len(out))):
+        attrs = _j(item.attributes_json, {})
+        loc = db.get(InvItem, item.location_id) if item.location_id else None
+        out.append({"value": item.identifier, "imsi": str(attrs.get("imsi") or ""), "location": loc.identifier if loc else "",
+                    "item_id": item.id})
+    return out
+
+
+def reserve_for_order(db: Session, tenant_id: int, rtype: str, order_id: int, *, identifier: str = "", party_id: int | None = None,
+                      reference: str = "", source: str = "order") -> InvItem | None:
+    """Reserves this number / SIM (or, with no identifier, the next free one) for the order - fulfilment's SOM steps and
+    the activation take exactly it. What the order already holds of the type is given back first. None when Inventory
+    doesn't keep the type."""
+    if not managed(db, tenant_id, rtype):
+        return None
+    types = _types_for(db, tenant_id, rtype)
+    identifier = canonical_value(db, tenant_id, rtype, identifier) if identifier else identifier
+    ctx = {"order_id": order_id, "party_id": party_id, "reference": reference}
+    for old in db.query(InvItem).filter(InvItem.tenant_id == tenant_id, InvItem.type_id.in_(types), InvItem.order_id == order_id,
+                                        InvItem.lifecycle == "reserved").all():
+        if identifier and old.identifier == identifier:
+            return old
+        old.lifecycle = "available" if old.kind == "physical" else "retired"  # a pool value goes back to its pool
+        old.order_id = old.party_id = None
+        old.reserved_until, old.reference = None, ""
+        _history(db, old, "released", {"order_id": order_id, "note": "another one picked"}, source, reference)
+    db.flush()
+    if not identifier:
+        kind = db.get(InvItemType, types[0]).kind
+        return (_allocate_logical if kind in ("logical", "service") else _reserve_physical)(db, tenant_id, rtype, None, ctx, source)
+    item = db.query(InvItem).filter(InvItem.tenant_id == tenant_id, InvItem.type_id.in_(types), InvItem.identifier == identifier,
+                                    InvItem.lifecycle != "retired").first()
+    if item is not None:
+        if item.lifecycle != "available":
+            raise ValueError(f"{identifier} is {item.lifecycle.replace('_', ' ')} in Inventory - pick another")
+        _hold(db, item, ctx, source)
+        db.flush()
+        return item
+    for pool in db.query(InvPool).filter(InvPool.tenant_id == tenant_id, InvPool.type_id.in_(types), InvPool.is_active.is_(True)):
+        if pool.pool_type == "ip":
+            continue
+        if _in_pool(pool, identifier):
+            t = db.get(InvItemType, pool.type_id)
+            item = InvItem(tenant_id=tenant_id, type_id=t.id, kind=t.kind, identifier=identifier, name=identifier, lifecycle="reserved",
+                           oper_status="unknown", pool_id=pool.id, location_id=pool.location_id, source=source, attributes_json="{}", sources_json="{}")
+            db.add(item)
+            db.flush()
+            _hold(db, item, ctx, source)
+            db.flush()
+            return item
+    raise ValueError(f"{identifier} isn't a free {rtype.replace('_', ' ')} in Inventory - pick one of those listed")
+
+
+def hold_for_order(db: Session, tenant_id: int, order_id: int, products: list[str], address: str, party_id: int | None = None,
+                   source: str = "order", service_type: str | None = None, payment_type: str | None = None) -> dict[str, Any]:
+    """A fixed-line consumer order's network resources at the location serving its address - held for the order, the
+    fixed-line pattern's SOM steps take exactly them (a 5G / 4G fixed-wireless order: radio capacity at the radio
+    site, a data SIM and a 5G router - never fibre). Nothing to hold when Inventory isn't in use."""
+    if not in_use(db, tenant_id):
+        return {"held": [], "location": None, "note": "Inventory isn't in use - the fixed-line pattern assigns the resources at activation"}
+    location = serving_location(db, tenant_id, address, technology_for(service_type, products))
+    if location is None:
+        what = "radio site" if service_type == "fixed_wireless" else "location"
+        raise ValueError(f"No {what} in Inventory serves '{address}' - not feasible on the recorded network")
+    resources, _ = resources_for_product(db, tenant_id, products, "B2C", service_type, payment_type)
+    if "radio_capacity" in resources:
+        ensure_radio_capacity(db, tenant_id, location)
+    ctx = {"order_id": order_id, "party_id": party_id, "reference": f"order {order_id}"}
+    held = []
+    for rtype in resources:
+        if not managed(db, tenant_id, rtype):
+            continue
+        types = _types_for(db, tenant_id, rtype)
+        kinds = {k for (k,) in db.query(InvItemType.kind).filter(InvItemType.id.in_(types))}
+        pick = (_reserve_physical if "physical" in kinds and not db.query(InvPool.id).filter(InvPool.type_id.in_(types)).first() else _allocate_logical)
+        item = pick(db, tenant_id, rtype, location, ctx, source)
+        held.append(_resource_out(item, rtype, "reserved", db))
+    db.flush()
+    return {"held": held, "location": location.identifier}
 
 
 def release_opportunity(db: Session, tenant_id: int, opportunity_id: int, source: str = "presales", note: str = "",
@@ -1546,6 +2061,9 @@ def reconcile(db: Session, tenant_id: int, payload: dict[str, Any], dry_run: boo
     details: list[dict[str, Any]] = []
     seen: set[int] = set()
     counts = {"created": 0, "updated": 0, "unchanged": 0, "conflicts": 0, "missing": 0, "rejected": 0}
+    held: list = []
+    marker = _HELD.set(held)  # status changes the scan reports go to Service Management together, top-down, at the end
+    alarms: list[dict[str, Any]] = []
     try:
         # parents first, so a card reported before its OLT still finds it
         pending = list(reported)
@@ -1581,18 +2099,25 @@ def reconcile(db: Session, tenant_id: int, payload: dict[str, Any], dry_run: boo
                         _history(db, item, "reconciled", {"note": f"not seen by {source_name}", "oper_status": {"from": item.oper_status, "to": "unknown"}},
                                  "discovery", source_name, actor_id)
                         item.oper_status = "unknown"
+        _HELD.reset(marker)
+        marker = None
         if dry_run:
             savepoint.rollback()
         else:
             savepoint.commit()
+            alarms = _tell_service_management(db, tenant_id, held) if held else []
     except Exception:
         if savepoint.is_active:
             savepoint.rollback()
         raise
+    finally:
+        if marker is not None:
+            _HELD.reset(marker)
     run = InvReconcileRun(tenant_id=tenant_id, source_name=source_name, dry_run=dry_run, summary_json=_dumps(counts), details_json=_dumps(details[:500]))
     db.add(run)
     db.flush()
-    return {"run_id": run.id, "dry_run": dry_run, "source": source_name, "summary": counts, "details": details}
+    return {"run_id": run.id, "dry_run": dry_run, "source": source_name, "summary": counts, "details": details,
+            "alarms": alarms}  # what Service Management made of the status changes (raised / joined an outage / cleared)
 
 
 def _reconcile_one(db: Session, tenant_id: int, raw: Any, source_name: str, actor_id: int | None, final: bool) -> dict[str, Any] | None:
@@ -1702,4 +2227,16 @@ def load_sample(db: Session, tenant_id: int, actor_id: int | None = None) -> dic
                                   "name": "Service ids"}),
     ]
     relate(db, tenant_id, cabinet.identifier, exchange.identifier, "depends_on", "fed from the exchange")
-    return {"locations": 5, "pools": len(pools), "items": db.query(InvItem.id).filter(InvItem.tenant_id == tenant_id).count()}
+    # 5G / 4G fixed wireless: a radio site covering the same streets, its base station, a capacity pool, routers and data SIMs
+    site = create_item(db, tenant_id, "radio_site", "BLR-RS-01", name="Koramangala cell site", parent=region.id,
+                       attributes_={"coverage": "koramangala, hsr layout, 560034, 560102", "address": "Koramangala 4th Block", "technology": "5G NR + 4G LTE"}, **kw)
+    create_item(db, tenant_id, "gnodeb", parent=site.id, vendor="Nokia", model="AirScale", serial=f"GNB{tenant_id:03d}01",
+                attributes_={"band": "n78", "sectors": 3}, oper_status="up", **kw)
+    pools.append(save_pool(db, tenant_id, {"type_code": "radio_capacity", "pool_type": "sequence", "range_start": "1", "range_end": "300",
+                                           "format": "BLR-RS-01-NR-{n:03d}", "name": "Koramangala FWA capacity", "location": site.id}))
+    for n in range(6):
+        create_item(db, tenant_id, "fwa_cpe", f"FWA-BLR-{n + 1:04d}", parent=store.id, vendor="ZTE", model="MC888 5G",
+                    serial=f"FWASN{tenant_id:03d}{n + 1:05d}", attributes_={"imei": f"86{tenant_id:04d}{n + 1:09d}", "technology": "5G"}, **kw)
+    for n in range(10):
+        create_item(db, tenant_id, "sim", f"8991{tenant_id:04d}5{n + 1:010d}", parent=store.id, attributes_={"imsi": f"40445{tenant_id:04d}{n + 1:06d}"}, **kw)
+    return {"locations": 6, "pools": len(pools), "items": db.query(InvItem.id).filter(InvItem.tenant_id == tenant_id).count()}

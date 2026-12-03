@@ -26,16 +26,68 @@ from app.timeutils import utcnow
 
 logger = logging.getLogger(__name__)
 
-def run_assessment(db: Session, tenant_id: int, opportunity_id: int | None, locator: str, order_id: int | None = None) -> FeasibilityAssessment:
+
+def opportunity_site(db: Session, tenant_id: int, opportunity) -> tuple[str, str]:
+    """(the site feasibility is checked at, where it came from) for an opportunity: the site recorded on
+    the opportunity (Presales hand-off / an earlier check) - else the customer's primary service address,
+    their premises, or the address on their customer page. ("", "") when none is known."""
+    config = opportunity.config
+    if config is not None and (config.site_address or "").strip():
+        return config.site_address.strip(), "the opportunity"
+    party_id = opportunity.lead.party_id if opportunity.lead is not None else None
+    if party_id is None:
+        return "", ""
+    return party_site(db, tenant_id, party_id)
+
+
+def party_site(db: Session, tenant_id: int, party_id: int) -> tuple[str, str]:
+    """(the customer's site, where it came from): their primary service address, their premises, or the address on their
+    customer page - what a B2B opportunity and a B2C fixed-line order are checked and installed at when nothing closer
+    is recorded. ("", "") when none is known."""
+    from app.models.comms import CmAddress, CmPremise
+
+    addr = (db.query(CmAddress).filter(CmAddress.tenant_id == tenant_id, CmAddress.party_id == party_id, CmAddress.kind == "service")
+            .order_by(CmAddress.is_primary.desc(), CmAddress.id.desc()).first())
+    if addr is not None:
+        text = addr.standard_form or addr.raw or ", ".join(x for x in (" ".join(p for p in (addr.house_number, addr.street) if p), addr.unit,
+                                                                         addr.city, addr.postal_code) if x)
+        if text.strip():
+            return text.strip(), "the customer's service address"
+    premise = db.query(CmPremise).filter(CmPremise.tenant_id == tenant_id, CmPremise.party_id == party_id).order_by(CmPremise.id.desc()).first()
+    if premise is not None and premise.address.strip():
+        return ", ".join(x for x in (premise.address, premise.city, premise.postal_code) if x), "the customer's premises"
+    from app.crm_core import page_service
+    from app.models.crm import Party
+
+    party = db.get(Party, party_id)
+    if party is not None:
+        v = page_service.record_values(db, tenant_id, "party", party)
+        text = ", ".join(str(v[k]).strip() for k in ("address_line1", "address_line2", "city", "state", "postal_code") if v.get(k) and str(v[k]).strip())
+        if text:
+            return text, "the customer's address"
+    return "", ""
+
+def run_assessment(db: Session, tenant_id: int, opportunity_id: int | None, locator: str, order_id: int | None = None,
+                   site_free: bool = False) -> FeasibilityAssessment:
     """locator stands in for whatever a real check would key off - an
     installation address for B2C FTTH, a site code for a B2B circuit.
     B2B runs it on the opportunity (Presales); a B2C order runs it on the
     order itself, from the Order Module (order_id, no opportunity).
+    site_free: a mobile product - nothing is installed, so there is no site to check.
     """
     assessment = FeasibilityAssessment(tenant_id=tenant_id, opportunity_id=opportunity_id, order_id=order_id,
                                        outcome=FeasibilityOutcome.pending)
     db.add(assessment)
     db.flush()
+    if site_free:
+        db.add(FeasibilityCheckResult(assessment_id=assessment.id, check_type_name="Mobile service", resource_type="mobile",
+                                      outcome=FeasibilityOutcome.passed,
+                                      detail="A mobile product installs nothing - no site or installation address to check; "
+                                             "the number and SIM come from inventory at activation"))
+        assessment.outcome = FeasibilityOutcome.passed
+        assessment.resolved_at = utcnow()
+        db.flush()
+        return assessment
 
     check_types = (
         db.query(FeasibilityCheckType)
@@ -113,6 +165,19 @@ def run_assessment(db: Session, tenant_id: int, opportunity_id: int | None, loca
                     detail=detail,
                 )
             )
+
+    # GIS last mile: when the organisation keeps its network on the map - the site's zone and its distance along the
+    # fibre routes decide own fibre, own build, partner last mile, RF - or not feasible (crm_core/gis_service.py)
+    if address_ok and "PENDING" not in locator.upper():
+        from app.crm_core import gis_service
+
+        gis = gis_service.feasibility_result(db, tenant_id, locator)
+        if gis is not None:
+            outcome = {"passed": FeasibilityOutcome.passed, "failed": FeasibilityOutcome.failed}.get(gis[0], FeasibilityOutcome.pending)
+            any_failed = any_failed or outcome == FeasibilityOutcome.failed
+            any_pending = any_pending or outcome == FeasibilityOutcome.pending
+            db.add(FeasibilityCheckResult(assessment_id=assessment.id, check_type_name="GIS last mile", resource_type="gis",
+                                          outcome=outcome, detail=gis[1][:2000]))
 
     db.flush()
 

@@ -4,6 +4,7 @@ import {
   LIST_FIELDS,
   commitUseCases,
   deleteUseCaseSet,
+  downloadTraceability,
   downloadUseCaseTests,
   generateUseCaseTests,
   getUseCaseSet,
@@ -16,7 +17,10 @@ import {
   type UseCaseQuestion,
   type UseCaseSet,
   type UseCaseStatus,
+  type SwitchDone,
+  type SwitchMode,
 } from "../../api/useCases";
+import UseCaseSwitchModal from "./UseCaseSwitchModal";
 
 const STATUS: Record<UseCaseStatus, { label: string; tone: string }> = {
   brt: { label: "In BRT", tone: "bg-emerald-500/15 text-emerald-300" },
@@ -63,6 +67,8 @@ export default function UseCaseStudio({ setId, initial, intents, processes, onCl
   const [answers, setAnswers] = useState<Answers>({});
   const [result, setResult] = useState<UseCaseCommit | null>(null);
   const [showTests, setShowTests] = useState(false);
+  const [switching, setSwitching] = useState<{ useCase: UseCase; action: SwitchMode | "restore" } | null>(null);
+  const [switched, setSwitched] = useState<SwitchDone | null>(null);
 
   function take(s: UseCaseSet) {
     setSet(s);
@@ -186,6 +192,27 @@ export default function UseCaseStudio({ setId, initial, intents, processes, onCl
 
       {error && <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2 text-sm text-red-300">{error}</p>}
 
+      {switched && (
+        <div className="flex items-start gap-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-100">
+          <p className="flex-1">
+            ✓ {switched.use_case} {switched.state === "on" ? "is on again" : switched.state === "rolled_back" ? "is rolled back" : "is switched off"} -{" "}
+            {switched.activated
+              ? `map version ${switched.version?.label ?? switched.version?.number} is active. Activate the previous version to undo it.`
+              : switched.in_place
+                ? `in draft map version ${switched.version?.label ?? switched.version?.number}; nothing is live yet.`
+                : switched.version
+                  ? `in draft map version ${switched.version.label ?? switched.version.number} - simulate and activate it from Admin → Functional Map.`
+                  : "marked on; nothing on the map needed changing."}
+            {switched.activation_error && <span className="block text-amber-300">It wasn't activated: {switched.activation_error}</span>}
+          </p>
+          <button onClick={() => setSwitched(null)} className="text-emerald-300/70 hover:text-emerald-200">✕</button>
+        </div>
+      )}
+      {switching && (
+        <UseCaseSwitchModal setId={setId} useCase={switching.useCase} action={switching.action} onClose={() => setSwitching(null)}
+          onDone={(out) => { take(out.set); setSwitched(out); setSwitching(null); setResult(null); }} />
+      )}
+
       {/* ---------- new requirements and process gaps ---------- */}
       {set.gaps.length > 0 && (
         <section className="space-y-2 rounded-2xl border border-orange-500/30 bg-orange-500/[0.05] p-4 sm:p-5">
@@ -224,6 +251,36 @@ export default function UseCaseStudio({ setId, initial, intents, processes, onCl
             )}
             <span className="text-slate-500">{open === i ? "▾" : "▸"}</span>
           </button>
+          {(set.status === "committed" || set.status === "live") && !dirty && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {c.switch ? (
+                <>
+                  <span className="rounded bg-slate-700/60 px-1.5 py-0.5 font-semibold text-slate-300">
+                    {c.switch.state === "rolled_back" ? "Rolled back" : "Switched off"}
+                  </span>
+                  <span className="text-slate-500">{c.switch.at?.replace("T", " ")}{c.switch.by ? ` by ${c.switch.by}` : ""} · map version id {c.switch.version_id}</span>
+                  <button onClick={() => setSwitching({ useCase: c, action: "restore" })} disabled={busy !== ""}
+                    className="ml-auto rounded-lg border border-emerald-500/40 px-2.5 py-1 font-semibold text-emerald-300 hover:bg-emerald-500/10">
+                    ↺ Switch on again
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-300">{set.status === "live" ? "On - live" : "On - in a draft version"}</span>
+                  <button onClick={() => setSwitching({ useCase: c, action: "switch_off" })} disabled={busy !== ""}
+                    title="Off until switched on again - what other use cases share stays"
+                    className="ml-auto rounded-lg border border-slate-600 px-2.5 py-1 font-semibold text-slate-200 hover:border-amber-400 hover:text-amber-200">
+                    ⏻ Switch off
+                  </button>
+                  <button onClick={() => setSwitching({ useCase: c, action: "rollback" })} disabled={busy !== ""}
+                    title="Take it out of the set's design and off the map - restorable"
+                    className="rounded-lg border border-red-500/30 px-2.5 py-1 font-semibold text-red-300 hover:bg-red-500/10">
+                    Roll back
+                  </button>
+                </>
+              )}
+            </div>
+          )}
           {open === i && (
             <div className="space-y-4 pt-2">
               <div className="grid gap-3 sm:grid-cols-2">
@@ -414,6 +471,13 @@ export default function UseCaseStudio({ setId, initial, intents, processes, onCl
                 <button key={k} disabled={busy !== ""} onClick={() => job("download", () => downloadUseCaseTests(set, k))}
                   className="rounded-lg border border-slate-600 px-2.5 py-1 font-semibold text-slate-200 hover:border-sky-500">
                   ⬇ {{ "manual.docx": "Manual (Word)", "manual.xlsx": "Manual (Excel)", "manual.csv": "CSV", "automation.py": "Automation (pytest)" }[k]}
+                </button>
+              ))}
+              {(["pdf", "xlsx"] as const).map((f) => (
+                <button key={f} disabled={busy !== ""} onClick={() => job("download", () => downloadTraceability(set, f))}
+                  title="Every requirement → what implements it → the test cases that prove it"
+                  className="rounded-lg border border-emerald-600/60 px-2.5 py-1 font-semibold text-emerald-200 hover:border-emerald-400">
+                  ⬇ Traceability ({f === "pdf" ? "PDF" : "Excel"})
                 </button>
               ))}
               <button onClick={() => setShowTests((v) => !v)} className="ml-auto text-slate-400 hover:text-slate-200">{showTests ? "Hide" : "Show"} them</button>

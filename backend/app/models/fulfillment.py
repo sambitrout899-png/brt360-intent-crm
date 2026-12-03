@@ -67,6 +67,8 @@ class Asset(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"))
     service_account_id: Mapped[int] = mapped_column(ForeignKey("service_accounts.id"))
+    # billed on (the order's, carried over when installed) - the payer is the service account's billing account
+    billing_profile_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     order_item_id: Mapped[int | None] = mapped_column(ForeignKey("order_items.id"), nullable=True)
     asset_type: Mapped[str] = mapped_column(String(100))  # e.g. "connection", "CPE", "circuit"
     identifier: Mapped[str] = mapped_column(String(200))

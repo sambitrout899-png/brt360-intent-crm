@@ -208,6 +208,31 @@ from app.intent_engine.record_intents import TRAINING as _RECORD_TRAINING  # noq
 
 _T = _T + _RECORD_TRAINING
 
+# The Product Master (INT-166..172) - appended last, for the same reason.
+from app.intent_engine.catalog_intents import TRAINING as _PM_TRAINING  # noqa: E402
+
+_T = _T + _PM_TRAINING
+
+# Service Management (INT-176..179) - appended last, for the same reason.
+from app.intent_engine.svcops_intents import TRAINING as _SO_TRAINING  # noqa: E402
+
+_T = _T + _SO_TRAINING
+
+# Order revisions (INT-180, INT-181) - appended last, for the same reason.
+from app.intent_engine.revision_intents import TRAINING as _RV_TRAINING  # noqa: E402
+
+_T = _T + _RV_TRAINING
+
+# Material Management (INT-182..186) - appended last, for the same reason.
+from app.intent_engine.material_intents import TRAINING as _MM_TRAINING  # noqa: E402
+
+_T = _T + _MM_TRAINING
+
+# Performance & Incentives (INT-187..191) - appended last, for the same reason.
+from app.intent_engine.performance_intents import TRAINING as _PI_TRAINING  # noqa: E402
+
+_T = _T + _PI_TRAINING
+
 _INT_SLOTS = {"id", "id2", "price", "pct", "n"}
 
 
@@ -269,6 +294,11 @@ def history(db: Session, tenant_id: int | None) -> Iterator[tuple[str, str]]:
     if tenant_id is not None:
         q = q.filter(IntentExecutionLog.tenant_id == tenant_id)
     for row in q.order_by(IntentExecutionLog.id).yield_per(500):
+        # only real actions: the log also holds the platform's own bookkeeping rows (the assistant's journal and its
+        # outcomes, remembered chains, Functional Map and process-builder records ...) - their "intent" is a kind of
+        # record, not something a user asks for, and a model trained on them answers with those names
+        if not (row.intent_type in intent_registry.BUILTIN or str(row.intent_type or "").startswith("FLOW-")):
+            continue
         text = (row.raw_text or "").strip()
         label = intent_registry.label_of(db, row.tenant_id, row.intent_type) or ""
         # Form submissions carry the intent code or a generated summary, not words a user typed.
@@ -354,8 +384,13 @@ def build(db: Session, tenant_id: int | None, per_template: int = 12, include_sy
         old = json.loads(answer)
         answer = training_reasoning.reasoned_answer(old["intent_type"], old["entities"], i)
         yield _example(system(text, answer), classifier.user_prompt(text), answer)
+    # real chains from the command bar that ran to the end
+    yield from training_reasoning.journal_plans(db, tenant_id)
     if include_synthetic:
         for text, answer in training_reasoning.intents(per_template):
+            yield _example(system(text, answer), classifier.user_prompt(text), answer)
+        # "<action> for <customer>" - the goal planner fills the records, the model reads only the action
+        for text, answer in training_reasoning.customer_named(max(2, per_template // 4)):
             yield _example(system(text, answer), classifier.user_prompt(text), answer)
         yield from c360_examples()
         yield from training_reasoning.plans(max(2, per_template))

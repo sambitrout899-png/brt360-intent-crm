@@ -4,6 +4,7 @@ import type { Drill, Explanation, Filter, Narrative, RecordsResult } from "../..
 import { ENTITY_TYPES } from "../../api/types";
 import type { EntityType } from "../../api/types";
 import { fmtValue } from "../../components/analytics/format";
+import { Drawer } from "../../components/ui/Overlay";
 import { useWorkspace } from "../../workspace";
 
 export const btn = "rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-slate-500 hover:text-white disabled:opacity-50";
@@ -93,17 +94,28 @@ export function RecordsDrawer({ entity, filters, drill, title, onClose }: { enti
   }, [entity, filters, drill, sort, offset]);
   const openable = data?.record_type && (ENTITY_TYPES as readonly string[]).includes(data.record_type);
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-black/50" onClick={onClose}>
-      <div className="flex h-full w-full max-w-5xl flex-col border-l border-slate-800 bg-[var(--app-panel)] shadow-2xl" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-start gap-3 border-b border-slate-800 p-4">
-          <div className="min-w-0 flex-1">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Records behind</p>
-            <h3 className="truncate text-base font-semibold text-white">{title}</h3>
-            <p className="mt-0.5 text-xs text-slate-500">
-              {drill.map((d) => `${d.field}${d.grain ? ` (${d.grain})` : ""} = ${String(d.value)}`).join(" · ") || "every record in the report"}
-              {data ? ` · ${data.total.toLocaleString()} records` : ""}
-            </p>
-          </div>
+    <Drawer
+      onClose={onClose}
+      width="max-w-5xl"
+      flush
+      title={title}
+      subtitle={
+        <>
+          <span className="font-semibold uppercase tracking-wider text-slate-500">Records behind</span>
+          {" · "}
+          {drill.map((d) => `${d.field}${d.grain ? ` (${d.grain})` : ""} = ${String(d.value)}`).join(" · ") || "every record in the report"}
+          {data ? ` · ${data.total.toLocaleString()} records` : ""}
+        </>
+      }
+      footer={
+        <>
+          {data && data.total > limit && (
+            <span className="mr-auto flex items-center gap-2 text-xs text-slate-400">
+              <span>{offset + 1}–{Math.min(offset + limit, data.total)} of {data.total.toLocaleString()}</span>
+              <button type="button" className={btn} disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>‹ Prev</button>
+              <button type="button" className={btn} disabled={offset + limit >= data.total} onClick={() => setOffset(offset + limit)}>Next ›</button>
+            </span>
+          )}
           <button type="button" className={btn} onClick={() => exportCsv("records", { entity, filters, drill, columns: data?.columns.map((c) => c.key) }, `${entity}-records`, "pdf")}>
             📄 PDF
           </button>
@@ -113,54 +125,43 @@ export function RecordsDrawer({ entity, filters, drill, title, onClose }: { enti
           <button type="button" className={btn} onClick={() => exportCsv("records", { entity, filters, drill, columns: data?.columns.map((c) => c.key) }, `${entity}-records`)}>
             CSV
           </button>
-          <button type="button" className={btn} onClick={onClose}>Close</button>
-        </div>
-        {err && <p className="p-4 text-sm text-red-400">{err}</p>}
-        <div className="flex-1 overflow-auto">
-          {data && (
-            <table className="w-full text-xs">
-              <thead className="sticky top-0 bg-slate-900">
-                <tr>
-                  {openable && <th className="w-8" />}
-                  {data.columns.map((c) => (
-                    <th key={c.key} onClick={() => setSort((s) => ({ key: c.key, dir: s?.key === c.key && s.dir === "desc" ? "asc" : "desc" }))}
-                      className="cursor-pointer whitespace-nowrap px-2.5 py-2 text-left font-semibold text-slate-300 hover:text-white">
-                      {c.label} {sort?.key === c.key ? (sort.dir === "desc" ? "↓" : "↑") : ""}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {data.rows.map((r, i) => (
-                  <tr key={i} className="border-t border-slate-800/70 hover:bg-slate-800/40">
-                    {openable && (
-                      <td className="px-2">
-                        <button type="button" title="Open the record" className="text-sky-400 hover:text-sky-200"
-                          onClick={() => ws.openRecord(data.record_type as EntityType, Number(r.__id))}>↗</button>
-                      </td>
-                    )}
-                    {data.columns.map((c) => (
-                      <td key={c.key} className={`whitespace-nowrap px-2.5 py-1.5 ${c.kind === "number" ? "text-right tabular-nums text-slate-100" : "text-slate-300"}`}>
-                        {c.kind === "number" ? fmtValue(r[c.key] as number, c.fmt) : c.kind === "bool" ? (r[c.key] ? "Yes" : "No") :
-                          c.kind === "date" && r[c.key] ? String(r[c.key]).replace("T", " ").slice(0, 16) : String(r[c.key] ?? "—")}
-                      </td>
-                    ))}
-                  </tr>
+        </>
+      }
+    >
+      {err && <p className="p-4 text-sm text-red-400">{err}</p>}
+      {data && (
+        <table className="w-full text-xs">
+          <thead className="sticky top-0 bg-slate-900">
+            <tr>
+              {openable && <th className="w-8" />}
+              {data.columns.map((c) => (
+                <th key={c.key} onClick={() => setSort((s) => ({ key: c.key, dir: s?.key === c.key && s.dir === "desc" ? "asc" : "desc" }))}
+                  className="cursor-pointer whitespace-nowrap px-2.5 py-2 text-left font-semibold text-slate-300 hover:text-white">
+                  {c.label} {sort?.key === c.key ? (sort.dir === "desc" ? "↓" : "↑") : ""}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {data.rows.map((r, i) => (
+              <tr key={i} className="border-t border-slate-800/70 hover:bg-slate-800/40">
+                {openable && (
+                  <td className="px-2">
+                    <button type="button" title="Open the record" className="text-sky-400 hover:text-sky-200"
+                      onClick={() => ws.openRecord(data.record_type as EntityType, Number(r.__id))}>↗</button>
+                  </td>
+                )}
+                {data.columns.map((c) => (
+                  <td key={c.key} className={`whitespace-nowrap px-2.5 py-1.5 ${c.kind === "number" ? "text-right tabular-nums text-slate-100" : "text-slate-300"}`}>
+                    {c.kind === "number" ? fmtValue(r[c.key] as number, c.fmt) : c.kind === "bool" ? (r[c.key] ? "Yes" : "No") :
+                      c.kind === "date" && r[c.key] ? String(r[c.key]).replace("T", " ").slice(0, 16) : String(r[c.key] ?? "—")}
+                  </td>
                 ))}
-              </tbody>
-            </table>
-          )}
-        </div>
-        {data && data.total > limit && (
-          <div className="flex items-center justify-between border-t border-slate-800 p-3 text-xs text-slate-400">
-            <span>{offset + 1}–{Math.min(offset + limit, data.total)} of {data.total.toLocaleString()}</span>
-            <span className="flex gap-2">
-              <button type="button" className={btn} disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>‹ Prev</button>
-              <button type="button" className={btn} disabled={offset + limit >= data.total} onClick={() => setOffset(offset + limit)}>Next ›</button>
-            </span>
-          </div>
-        )}
-      </div>
-    </div>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Drawer>
   );
 }

@@ -10,6 +10,27 @@ chooses what powers their AI in **Admin → AI Settings**:
 | **Our own model** | `brt360-telecom` on this server | private, free per call, gets better with training |
 | Built-in rules | no model | fastest, no AI, still handles the standard phrasings |
 
+## Training on the GPU that also serves the model (shared GPU)
+
+When the live model runs on the same GPU you train on (`serve_on_gpu.ps1`), the GPU has the memory but not FREE:
+the served model holds ~10 GB. Training checks the free memory first and refuses to start short of it. Pause serving
+for the training - the CRM answers with its built-in rules meanwhile (about 30-45 min):
+
+```powershell
+cd deploy\llm
+.\train_on_gpu.ps1 -GpuHost brt_ai@192.168.1.233 -Action setup                 # once (asks the sudo password)
+.\train_on_gpu.ps1 -GpuHost brt_ai@192.168.1.233 -Action train -PauseServing   # Downloads\brt360_training_data.jsonl
+.\train_on_gpu.ps1 -GpuHost brt_ai@192.168.1.233 -Action status                # until FINISHED
+.\train_on_gpu.ps1 -GpuHost brt_ai@192.168.1.233 -Action deliver               # import here, serving back on, new vs previous scores
+```
+No room on that GPU server (disk full, GPUs busy)? `gpu_room.ps1` frees it and puts it back afterwards:
+`-Action inventory` (what uses the GPUs/disk, changes nothing) -> `-Action offload -Services ollama,<x> -Folders "~/.cache/huggingface"`
+(services stopped, folders copied to this PC's D:\BRT360-gpu-backup, checked by SHA-256, then removed) -> train ->
+deliver -> `-Action restore -CleanTraining` (folders back and checked, services started again; the PC copies are kept).
+
+Training failed or you stop it: `-Action resume` puts serving back on with the old model. The new model scores worse:
+`ssh brt_ai@192.168.1.233 "ollama cp brt360-telecom-previous brt360-telecom"`.
+
 Any model failure (down, slow, bad answer) automatically falls back to the
 built-in rules, so the CRM never stops working because of the model.
 

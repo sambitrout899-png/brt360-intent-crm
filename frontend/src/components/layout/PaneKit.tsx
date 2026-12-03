@@ -96,6 +96,21 @@ export default function PaneKit({ page, pages = [] }: { page: string; pages?: { 
     run();
     return () => { mo.disconnect(); window.clearTimeout(timer); window.removeEventListener("resize", onResize); };
   }, [page]);
+  // Clicking a collapsed section's title row expands it (its own buttons and links still work).
+  useEffect(() => {
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      const head = target?.closest?.("[data-pk-head]");
+      const el = head?.parentElement;
+      if (!head || !el?.hasAttribute("data-pk-collapsed") || target!.closest("button, a, input, select, textarea, [role=button]")) return;
+      e.preventDefault();
+      setPane(page, el, { c: undefined });
+      setDocked(layoutDock());
+      bump(n => n + 1);
+    };
+    document.addEventListener("click", onClick, true);
+    return () => document.removeEventListener("click", onClick, true);
+  }, [page]);
   // the density changes the top bar's height and the panes' title rows
   useEffect(() => { requestAnimationFrame(() => setDocked(layoutDock())); }, [layout.density, layout.dockWidth, zoom]);
 

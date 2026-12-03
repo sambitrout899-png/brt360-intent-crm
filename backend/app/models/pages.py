@@ -68,6 +68,37 @@ class ValidationRule(Base):
     created_at: Mapped[dt.datetime] = mapped_column(default=utcnow)
 
 
+class PageVersion(Base):
+    """A page's versions (crm_core/page_versions.py). The live page (PageLayout) is always the published one - what users
+    get, what Promote to production carries. The designer edits the page's one draft; publishing it makes a new
+    published version (the one before is kept, retired) - any version can be put back in the draft and published again.
+
+    status: draft (at most one per page) | published (the live one) | retired (an earlier published one)"""
+
+    __tablename__ = "page_versions"
+    __table_args__ = (UniqueConstraint("tenant_id", "page_key", "number", name="uq_page_versions_number"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id"), index=True)
+    page_key: Mapped[str] = mapped_column(String(80), index=True)
+    number: Mapped[int] = mapped_column(Integer)  # 0 = the draft; published versions count 1, 2, 3 ...
+    status: Mapped[str] = mapped_column(String(12), default="draft")
+    entity_type: Mapped[str] = mapped_column(String(30))
+    segment: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    name: Mapped[str] = mapped_column(String(150))
+    description: Mapped[str] = mapped_column(Text, default="")
+    layout_json: Mapped[str] = mapped_column(Text, default='{"sections": []}')
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    note: Mapped[str] = mapped_column(String(300), default="")  # what changed - written when it is published
+    source: Mapped[str] = mapped_column(String(30), default="designer")  # designer | ai | intent | release | promotion | baseline
+    based_on: Mapped[int | None] = mapped_column(Integer, nullable=True)  # the published number a draft started from
+    created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(default=utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+    published_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    published_at: Mapped[dt.datetime | None] = mapped_column(nullable=True)
+
+
 class LeadProduct(Base):
     __tablename__ = "lead_products"
 

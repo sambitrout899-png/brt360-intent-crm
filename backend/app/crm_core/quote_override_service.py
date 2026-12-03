@@ -168,7 +168,22 @@ def rounds(db: Session, quote_id: int) -> int:
 
 def describe(db: Session, quote_id: int) -> dict[str, Any] | None:
     """The quote's current override and its negotiation history (None = never overridden)."""
-    rows = db.query(QuotePriceOverride).filter(QuotePriceOverride.quote_id == quote_id).order_by(QuotePriceOverride.id).all()
+    return describe_rows(db.query(QuotePriceOverride).filter(QuotePriceOverride.quote_id == quote_id).order_by(QuotePriceOverride.id).all())
+
+
+def describe_many(db: Session, quote_ids) -> dict[int, dict[str, Any]]:
+    """describe() for many quotes in one query - only the quotes ever overridden are in it."""
+    from collections import defaultdict
+
+    from app.crm_core import batch
+
+    by: dict[int, list[QuotePriceOverride]] = defaultdict(list)
+    for r in sorted(batch.rows(db.query(QuotePriceOverride), QuotePriceOverride.quote_id, quote_ids), key=lambda r: r.id):
+        by[r.quote_id].append(r)
+    return {qid: describe_rows(rows) for qid, rows in by.items()}
+
+
+def describe_rows(rows: list[QuotePriceOverride]) -> dict[str, Any] | None:
     if not rows:
         return None
 

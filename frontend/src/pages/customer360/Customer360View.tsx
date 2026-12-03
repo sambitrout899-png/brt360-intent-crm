@@ -149,11 +149,13 @@ function WidgetBody({
 
 function SourcePill({ w }: { w: C360RenderedWidget }) {
   if (!w.source_label) return null;
-  const color = w.status === "error" ? "#f87171" : w.status === "not_connected" ? "#94a3b8" : w.source_label === "AI" ? "#a78bfa" : "#34d399";
+  // amber: shown from BRT 360's own data because the named system could not be reached (the note says why)
+  const fellBack = w.status !== "error" && !!w.message && w.status !== "not_connected";
+  const color = w.status === "error" ? "#f87171" : w.status === "not_connected" ? "#94a3b8" : fellBack ? "#f59e0b" : w.source_label === "AI" ? "#a78bfa" : "#34d399";
   return (
-    <span className="c360-source" title={`Data from ${w.source_label}`}>
+    <span className="c360-source" title={fellBack ? w.message! : `Data from ${w.source_label}`}>
       <span style={{ background: color }} />
-      {w.source_label}
+      {w.source_label}{fellBack ? " ⚠" : ""}
     </span>
   );
 }

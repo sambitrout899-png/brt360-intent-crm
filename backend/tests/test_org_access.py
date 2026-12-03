@@ -110,6 +110,24 @@ def test_scope_can_be_narrowed_but_never_widened(client, org):
     assert [s["key"] for s in me["available_scopes"]] == ["own"]
 
 
+def test_the_csr_desk_only_offers_callers_the_working_position_can_act_on(client, org):
+    admin = client.get("/api/access/me").json()["user"]["id"]
+    mine = client.post("/api/intents", json={"text": "Qualify this lead. company_name: Mine Corp, source: referral, region: North"}).json()
+    assert mine["status"] == "executed", mine["rationale"]
+    # like an administrator working as an Account Manager on their team's data
+    assert client.put(f"/api/admin/users/{admin}/access", json={"position_ids": [org["positions"]["support"]]}).status_code == 200
+    narrow = _as(admin, x_data_scope="own")
+    assert client.get("/api/csr/meta", headers=narrow).json()["restricted"] is True
+    seen = {h["name"] for h in client.get("/api/csr/customers?q=Corp", headers=narrow).json()}
+    assert "Mine Corp" in seen and "A Corp" not in seen
+    org_wide = _as(admin, x_data_scope="org")
+    found = {h["name"]: h["id"] for h in client.get("/api/csr/customers?q=Corp", headers=org_wide).json()}
+    assert {"A Corp", "Mine Corp"} <= set(found) and client.get("/api/csr/meta", headers=org_wide).json()["restricted"] is False
+    refused = client.get(f"/api/csr/customers/{found['A Corp']}", headers=narrow)
+    assert refused.status_code == 403 and "outside the data your position" in refused.text
+    assert client.post("/api/csr/interactions", json={"party_id": found["A Corp"]}, headers=narrow).status_code == 403
+
+
 def test_secondary_position_assignments_open_from_my_work(client, org):
     from app.models.lifecycle import EntityRecordMeta, Position
 

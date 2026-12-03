@@ -270,12 +270,30 @@ const KEY_LABELS: Record<string, string> = {
 };
 
 /** Which Integration Hub operation a Call external API step makes. */
-function HubOperationPicker({ value, waits, onChange }: { value: string; waits: boolean; onChange: (v: string) => void }) {
+function HubOperationPicker({ value, waits, hint = "", onChange }: { value: string; waits: boolean; hint?: string; onChange: (v: string) => void }) {
   const [operations, setOperations] = useState<HubOperation[] | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [problem, setProblem] = useState("");
   useEffect(() => {
     hubApi<HubOperation[]>("/operations").then(setOperations).catch(() => setOperations([]));
   }, []);
   const usable = (operations ?? []).filter((o) => !waits || o.pattern === "request_reply");
+  // ready-made operations on the simulated systems (Billing, Network Activation, ERP ...) - and pick the one the step is about
+  const addSimulated = () => {
+    setAdding(true);
+    setProblem("");
+    hubApi<{ added: string[]; operations: HubOperation[] }>("/simulated/operations", { method: "POST" })
+      .then((r) => {
+        setOperations(r.operations);
+        const words = hint.toLowerCase().match(/[a-z]{4,}/g) ?? [];
+        const fit = r.operations.filter((o) => !waits || o.pattern === "request_reply")
+          .map((o) => ({ o, score: words.filter((w) => `${o.code} ${o.name} ${o.description}`.toLowerCase().replace(/_/g, " ").includes(w)).length }))
+          .sort((a, b) => b.score - a.score)[0];
+        if (!value && fit && fit.score > 0) onChange(fit.o.code);
+      })
+      .catch((e) => setProblem(e instanceof Error ? e.message : "Could not add them"))
+      .finally(() => setAdding(false));
+  };
   const chosen = usable.find((o) => o.code === value);
   const how = !chosen ? "" : chosen.mode === "async" ? (chosen.pattern === "request_only" ? "Queued with this flow; retried; nothing comes back to the flow." : "Queued with this flow; the reply comes back to it.")
     : chosen.pattern === "request_only" ? "Called during the flow; holds it until accepted." : "Called during the flow; holds it for the answer: {{steps.<this step>.output.reply.*}}.";
@@ -287,6 +305,15 @@ function HubOperationPicker({ value, waits, onChange }: { value: string; waits: 
         {usable.map((o) => <option key={o.id} value={o.code}>{o.code} - {o.name}</option>)}
       </select>
       {how && <span className="mt-1 block text-[11px] text-slate-500">{how}{waits ? " Then {{reply.*}} holds it." : ""}</span>}
+      {operations !== null && !operations.some((o) => o.connection?.startsWith("stub_")) && (
+        <div className="mt-1.5 rounded-md border border-sky-500/30 bg-sky-500/5 p-2 text-[11px] text-slate-400">
+          {usable.length ? "Or try it against the simulated systems first: " : "No real system connected yet? Use the simulated ones - they answer like Billing, Network Activation, ERP … would: "}
+          <button type="button" onClick={addSimulated} disabled={adding} className="font-semibold text-sky-400 hover:underline disabled:opacity-50">
+            {adding ? "Adding…" : "Add ready-made operations"}
+          </button>
+          {problem && <span className="block text-red-400">{problem}</span>}
+        </div>
+      )}
     </>
   );
 }
@@ -354,7 +381,7 @@ export default function NodeConfigFields({
       case "entity":
         return <Select value={value} onChange={(v) => set(key, v)} options={recordEntities.map((e) => ({ value: e.name, label: e.label }))} />;
       case "operation":
-        if (node.type === "call_api" || node.type === "call_api_wait") return <HubOperationPicker value={value} waits={node.type === "call_api_wait"} onChange={(v) => set(key, v)} />;
+        if (node.type === "call_api" || node.type === "call_api_wait") return <HubOperationPicker value={value} waits={node.type === "call_api_wait"} hint={node.label} onChange={(v) => set(key, v)} />;
         return <Select value={value} onChange={(v) => set(key, v)} options={["read", "insert", "update", "upsert", "delete"].map((v) => ({ value: v, label: v }))} />;
       case "expire_minutes":
         return <input type="number" min={1} value={value} onChange={(e) => set(key, e.target.value.replace(/\D/g, ""))} placeholder="blank = a day" className={INPUT} />;

@@ -110,6 +110,47 @@ def resolve(db: Session | None, tenant_id: int | None, live: bool = False) -> Ll
     return None
 
 
+def resolve_strong(db: Session | None, tenant_id: int | None) -> LlmTarget | None:
+    """The stronger model a hard request is handed to when our own model leads: the external API (the tenant's key,
+    else the platform's), if the tenant allows it (AiSettings.escalate_external). None when the tenant already uses
+    the external API, uses rules only, switched escalation off, or no key is reachable."""
+    if db is None or tenant_id is None:
+        return None
+    from app.models.ai_settings import AiSettings
+
+    row = db.query(AiSettings).filter(AiSettings.tenant_id == tenant_id).first()
+    s = get_settings()
+    provider = (row.provider if row is not None and row.provider in PROVIDERS else None) or s.default_llm_provider
+    if provider != "local" or (row is not None and row.escalate_external is False):
+        return None
+    if row is not None and row.is_active and row.api_key:
+        return LlmTarget("external", row.model or s.openai_model, row.api_key, None, 30.0, tenant_id)
+    if platform_key_available():
+        return LlmTarget("external", s.openai_model, s.openai_api_key or "", None, 30.0, tenant_id)
+    return None
+
+
+def chat_json_smart(db: Session | None, tenant_id: int | None, system: str, user: str, check: Any = None,
+                    temperature: float = 0.0, max_tokens: int | None = None) -> tuple[dict[str, Any], LlmTarget]:
+    """Our own model first; when it fails (unreachable, bad JSON) or its answer fails `check(answer) -> bool`, the
+    stronger external model gets the same request (resolve_strong). Returns (answer, the model that gave it);
+    raises LlmUnavailable when neither could."""
+    first = resolve(db, tenant_id)
+    tried: list[str] = []
+    for target in (first, resolve_strong(db, tenant_id) if first is not None and first.provider == "local" else None):
+        if target is None:
+            continue
+        try:
+            answer = chat_json(target, system, user, temperature=temperature, max_tokens=max_tokens)
+        except LlmUnavailable as exc:
+            tried.append(str(exc))
+            continue
+        if check is None or check(answer):
+            return answer, target
+        tried.append(f"{target.label} gave an answer that didn't hold up")
+    raise LlmUnavailable("; ".join(tried) or "no AI model is set up")
+
+
 def _client(target: LlmTarget):
     from openai import OpenAI
 
@@ -235,11 +276,27 @@ def local_status() -> dict[str, Any]:
     try:
         resp = httpx.get(f"{_root(s.local_llm_base_url)}/api/tags", timeout=3.0)  # Ollama
         if resp.status_code == 200:
-            out["models"] = [
-                {"name": m.get("name"), "size_gb": round((m.get("size") or 0) / 1e9, 1),
-                 "parameters": (m.get("details") or {}).get("parameter_size"), "quantization": (m.get("details") or {}).get("quantization_level")}
-                for m in resp.json().get("models", [])
-            ]
+            # what is in memory now, and how much of it on the GPU (the rest runs on the CPU - much slower)
+            loaded: dict[str, int] = {}
+            try:
+                ps = httpx.get(f"{_root(s.local_llm_base_url)}/api/ps", timeout=3.0)
+                for m in ps.json().get("models", []) if ps.status_code == 200 else []:
+                    size, vram = m.get("size") or 0, m.get("size_vram") or 0
+                    loaded[m.get("name")] = round(100 * vram / size) if size else 0
+            except Exception:  # noqa: BLE001 - only extra detail
+                pass
+            ours = s.local_llm_model.split(":")[0]
+            out["models"] = sorted(
+                (
+                    {"name": m.get("name"), "size_gb": round((m.get("size") or 0) / 1e9, 1),
+                     "parameters": (m.get("details") or {}).get("parameter_size"), "quantization": (m.get("details") or {}).get("quantization_level"),
+                     # built for BRT 360 (brt360-telecom and its -previous fallback); the rest are whatever else that server holds
+                     "recommended": (m.get("name") or "").split(":")[0].startswith(ours),
+                     "loaded": m.get("name") in loaded, "gpu_percent": loaded.get(m.get("name"))}
+                    for m in resp.json().get("models", [])
+                ),
+                key=lambda m: (not m["recommended"], (m["name"] or "").split(":")[0] != ours, m["name"] or ""),  # the current one, then its fallback
+            )
             out["reachable"] = True
         else:
             resp = httpx.get(f"{s.local_llm_base_url.rstrip('/')}/models", timeout=3.0)  # any OpenAI-compatible server

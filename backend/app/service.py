@@ -30,8 +30,32 @@ def new_app(title: str, **kwargs: Any) -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Example-Count"],
+        expose_headers=["X-Example-Count", "X-Total-Count"],
     )
+    # responses compressed: a list of thousands of records is 1-2 MB of JSON, about a tenth of that gzipped
+    from starlette.middleware.gzip import GZipMiddleware
+
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+
+    @app.middleware("http")
+    async def _customization_gate(request, call_next):
+        """Customizations are committed only by administrators, and never directly on production (app/governance.py) -
+        refused here, before any route runs, with a plain explanation."""
+        from app import governance
+
+        path = request.url.path
+        if request.method in governance.WRITE_METHODS and path.startswith("/api/"):
+            from app.auth import decode_token
+
+            token = request.headers.get("authorization", "")
+            payload = decode_token(token[7:]) if token.lower().startswith("bearer ") else None
+            if payload and not payload.get("purpose"):  # no session: the route's own login check answers
+                message = governance.gate_message(request.method, path, payload.get("role"))
+                if message:
+                    from fastapi.responses import JSONResponse
+
+                    return JSONResponse({"detail": message, "refused": "customization"}, status_code=403)
+        return await call_next(request)
 
     @app.middleware("http")
     async def _record_who_acts(request, call_next):

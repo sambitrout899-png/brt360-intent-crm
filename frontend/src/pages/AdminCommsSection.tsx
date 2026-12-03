@@ -156,7 +156,7 @@ function SetupList({ spec }: { spec: (typeof KINDS)[number] }) {
   useEffect(load, [load]);
   useEffect(() => {
     if (!spec.cols.some((c) => c.type === "party")) return;
-    const t = setTimeout(() => listParties(q || undefined).then((p) => setParties(p.slice(0, 50))).catch(() => setParties([])), 200);
+    const t = setTimeout(() => listParties(q || undefined, 50).then((p) => setParties(p.slice(0, 50))).catch(() => setParties([])), 200);
     return () => clearTimeout(t);
   }, [q, spec.cols]);
   const act = useAction(load);

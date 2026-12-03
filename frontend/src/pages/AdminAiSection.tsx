@@ -2,6 +2,7 @@ import { intentLabel } from "../intentLabels";
 import { useEffect, useState } from "react";
 import { clearAiSettings, downloadTrainingData, getAiSettings, localModelStatus, testAi, updateAiSettings } from "../api/client";
 import type { AiProvider, AiSettings, AiTestResult, LocalModelStatus } from "../api/types";
+import AgentScorecardCard from "../components/intent/AgentScorecardCard";
 
 /** Admin -> AI Settings: which brain powers this tenant's AI - an external
  * API, the platform's own telecom model on this server, or rules only -
@@ -20,6 +21,7 @@ export default function AdminAiSection() {
   const [model, setModel] = useState("gpt-4o-mini");
   const [localModel, setLocalModel] = useState("brt360-telecom");
   const [liveAssist, setLiveAssist] = useState(false);
+  const [escalate, setEscalate] = useState(true);
   const [status, setStatus] = useState<LocalModelStatus | null>(null);
   const [testText, setTestText] = useState("Acme Telecom's internet has been down since this morning at the head office");
   const [test, setTest] = useState<AiTestResult | null>(null);
@@ -33,6 +35,7 @@ export default function AdminAiSection() {
     setModel(s.model);
     setLocalModel(s.local_model);
     setLiveAssist(s.local_live_assist);
+    setEscalate(s.escalate_external !== false);
   }
 
   useEffect(() => {
@@ -49,7 +52,7 @@ export default function AdminAiSection() {
     setBusy("save");
     setError("");
     try {
-      apply(await updateAiSettings({ api_key: apiKey.trim() || null, model: model.trim() || "gpt-4o-mini", is_active: true, provider: choice, local_model: localModel, local_live_assist: liveAssist }));
+      apply(await updateAiSettings({ api_key: apiKey.trim() || null, model: model.trim() || "gpt-4o-mini", is_active: true, provider: choice, local_model: localModel, local_live_assist: liveAssist, escalate_external: escalate }));
       setApiKey("");
       flash("Saved - new requests use this now.");
     } catch (e) {
@@ -102,8 +105,10 @@ export default function AdminAiSection() {
 
   const dirty =
     !!settings &&
-    (choice !== settings.provider || apiKey.trim() !== "" || model !== settings.model || localModel !== settings.local_model || liveAssist !== settings.local_live_assist);
-  const installed = status?.models.some((m) => m.name === localModel || m.name === `${localModel}:latest`);
+    (choice !== settings.provider || apiKey.trim() !== "" || model !== settings.model || localModel !== settings.local_model || liveAssist !== settings.local_live_assist ||
+      escalate !== (settings.escalate_external !== false));
+  const picked = status?.models.find((m) => m.name === localModel || m.name === `${localModel}:latest`);
+  const installed = !!picked;
 
   return (
     <div className="space-y-6">
@@ -172,11 +177,21 @@ export default function AdminAiSection() {
               {status?.reachable && status.models.length > 0 ? (
                 <select value={localModel} onChange={(e) => setLocalModel(e.target.value)} className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200">
                   {!installed && <option value={localModel}>{localModel} (not installed)</option>}
-                  {status.models.map((m) => (
-                    <option key={m.name} value={m.name.replace(/:latest$/, "")}>
-                      {m.name.replace(/:latest$/, "")} {m.parameters ? `· ${m.parameters}` : ""} {m.size_gb ? `· ${m.size_gb} GB` : ""}
-                    </option>
-                  ))}
+                  {[
+                    { label: "Built for BRT 360 (recommended)", items: status.models.filter((m) => m.recommended) },
+                    { label: "Other models on the model server", items: status.models.filter((m) => !m.recommended) },
+                  ]
+                    .filter((g) => g.items.length > 0)
+                    .map((g) => (
+                      <optgroup key={g.label} label={g.label}>
+                        {g.items.map((m) => (
+                          <option key={m.name} value={m.name.replace(/:latest$/, "")}>
+                            {m.name.replace(/:latest$/, "")} {m.parameters ? `· ${m.parameters}` : ""} {m.size_gb ? `· ${m.size_gb} GB` : ""}
+                            {m.loaded ? ` · loaded${m.gpu_percent != null && m.gpu_percent < 100 ? ` (${m.gpu_percent}% on GPU)` : ""}` : ""}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
                 </select>
               ) : (
                 <input value={localModel} onChange={(e) => setLocalModel(e.target.value)} className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200" />
@@ -190,6 +205,25 @@ export default function AdminAiSection() {
               </span>
             </label>
           </div>
+          <label className="flex items-start gap-2 rounded-lg border border-slate-700 bg-slate-950/40 p-3 text-xs text-slate-400">
+            <input type="checkbox" checked={escalate} onChange={(e) => setEscalate(e.target.checked)} className="mt-0.5" />
+            <span>
+              <b className="text-slate-300">Hand hard requests to the external AI.</b> Our model answers first. When it can't plan a multi-step request or read a question,
+              that one request goes to the external API. Everyday requests stay on your server.{" "}
+              {settings?.escalation_label
+                ? <span className="text-emerald-300">Now: {settings.escalation_label}.</span>
+                : <span className="text-amber-300">No external API key is set, so nothing is handed over yet. Add a key under External AI API.</span>}
+            </span>
+          </label>
+          {picked && !picked.recommended && (
+            <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-100">
+              {picked.name.replace(/:latest$/, "")} isn't built for BRT 360. The model server keeps one model in memory, so choosing it pushes out the BRT 360 one, and a large
+              model that doesn't fit on the GPU can take longer than the time limit and fail. Test it before you save.
+            </p>
+          )}
+          {picked?.loaded && picked.gpu_percent != null && picked.gpu_percent < 100 && (
+            <p className="text-xs text-amber-300">Only {picked.gpu_percent}% of this model fits on the GPU - the rest runs on the CPU, so answers are slow.</p>
+          )}
           {status?.reachable && <p className="text-[11px] text-slate-500">Server: {status.base_url} (only reachable from this machine)</p>}
         </div>
       )}
@@ -254,6 +288,8 @@ export default function AdminAiSection() {
         </button>
         {error && <span className="text-xs text-red-400">{error}</span>}
       </div>
+
+      <AgentScorecardCard />
 
       <div className="rounded-2xl border border-violet-500/25 bg-gradient-to-br from-violet-600/10 to-slate-900/60 p-5">
         <h3 className="text-base font-bold text-slate-100">🎓 Make the model yours - train it on your CRM</h3>

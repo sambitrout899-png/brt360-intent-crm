@@ -104,6 +104,103 @@ def test_the_numbers_are_right(client, world):
     assert _ask(client, world, "how many prospcts creted todya")["insight"]["value"]["display"] == "3"
 
 
+def test_records_created_by_me_are_listed_and_each_opens(client, world):
+    """"Open all leads created by me today": "open" is the verb (not the status), "by me" a filter (not a
+    breakdown) - every matching lead listed, each with its number and customer, the table rows openable."""
+    from app.models.crm import Lead, LeadStatus
+
+    with client.TestSessionLocal() as db:
+        other = db.query(User).filter(User.tenant_id == world["tid"], User.id != world["user_id"]).first()
+        mine = []
+        for i, status in enumerate([LeadStatus.pending_qualification, LeadStatus.qualified, LeadStatus.rejected]):
+            lead = Lead(tenant_id=world["tid"], party_id=world["acme"], source="direct", region="South", owner_name="Someone", propensity_score=0.5,
+                        status=status, created_at=NOW - dt.timedelta(minutes=3 + i), sys_created_by=world["user_id"])
+            db.add(lead)
+            db.flush()
+            mine.append(lead.id)
+        db.add(Lead(tenant_id=world["tid"], party_id=world["acme"], source="direct", region="South", owner_name="Someone", propensity_score=0.5,
+                    status=LeadStatus.pending_qualification, created_at=NOW - dt.timedelta(minutes=2),
+                    sys_created_by=other.id if other else None))
+        db.add(Lead(tenant_id=world["tid"], party_id=world["acme"], source="direct", region="South", owner_name="Someone", propensity_score=0.5,
+                    status=LeadStatus.qualified, created_at=NOW - dt.timedelta(days=3), sys_created_by=world["user_id"]))
+        db.commit()
+    for text in ("Open all leads created by me today", "show me the leads I created today", "list leads that I have created today",
+                 "open all leads created by me today?"):
+        ins = _ok(_ask(client, world, text), text, {"data"})
+        assert sorted(r["id"] for r in ins["records"]) == sorted(mine), (text, ins["answer"], ins["records"])
+        assert all(r["type"] == "lead" and r["title"].startswith(f"Lead #{r['id']}") and "Acme Fibre Holdings" in r["title"] for r in ins["records"])
+        assert ins["table"]["record_type"] == "lead" and sorted(ins["table"]["ids"]) == sorted(mine)
+        assert "you created" in ins["answer"]
+    counted = _ok(_ask(client, world, "how many leads did I create today?"), "count", {"data"})
+    assert counted["value"]["display"] == "3"
+    # "open leads" alone still means leads awaiting qualification
+    pending = _ok(_ask(client, world, "open leads created by me today"), "open leads", {"data"})
+    assert pending["value"]["display"] == "1"
+
+
+def test_a_value_from_the_data_filters_the_list(client, world):
+    """"show all leads created in the north region": North is a region the data holds - only those leads, said so."""
+    from app.analytics import nl
+    from app.models.crm import Lead, LeadStatus
+
+    nl._VALUE_CACHE.clear()
+    with client.TestSessionLocal() as db:
+        north = []
+        for i, (region, source, owner) in enumerate([("North", "referral", "Asha Mehta"), ("North", "campaign", "Ravi Kumar"),
+                                                     ("North East", "referral", "Asha Mehta"), ("South", "referral", "Asha Mehta")]):
+            lead = Lead(tenant_id=world["tid"], party_id=world["acme"], source=source, region=region, owner_name=owner, propensity_score=0.5,
+                        status=LeadStatus.qualified, created_at=NOW - dt.timedelta(minutes=1 + i))
+            db.add(lead)
+            db.flush()
+            north.append(lead.id)
+        db.commit()
+    ins = _ok(_ask(client, world, "show all leads created in the north region"), "north", {"data"})
+    assert {r["id"] for r in ins["records"]} >= set(north[:2]) and not {north[2], north[3]} & {r["id"] for r in ins["records"]}
+    assert all(r["region"] == "North" for r in ins["table"]["rows"]) and "north" in ins["answer"].lower()
+    ins = _ok(_ask(client, world, "list leads in North East from referral"), "ne", {"data"})
+    assert [r["id"] for r in ins["records"]] == [north[2]]
+    ins = _ok(_ask(client, world, "how many leads does Asha Mehta own in the north region today?"), "owner", {"data"})
+    assert ins["value"]["display"] == "1", (ins["answer"], ins["facts"])
+
+
+def test_people_questions_are_about_users_not_customers(client, world):
+    """"who there a sales person by the name Sahil": the users (position, leads owned) - not the customer Sahil Sharma."""
+    from app.models.crm import Lead, LeadStatus
+    from app.analytics import nl
+    from app.models.lifecycle import Position, PositionMember
+
+    nl._VALUE_CACHE.clear()
+    with client.TestSessionLocal() as db:
+        db.add(Party(tenant_id=world["tid"], name="Sahil Sharma"))
+        sahil = User(tenant_id=world["tid"], email="sahil.k@example.test", password_hash="x", name="Sahil Kumar", role=UserRole.agent)
+        clerk = User(tenant_id=world["tid"], email="priya.n@example.test", password_hash="x", name="Priya Nair", role=UserRole.agent)
+        db.add_all([sahil, clerk])
+        db.flush()
+        sales = Position(tenant_id=world["tid"], name="Sales Executive - North")
+        billing = Position(tenant_id=world["tid"], name="Billing Clerk")
+        db.add_all([sales, billing])
+        db.flush()
+        db.add_all([PositionMember(position_id=sales.id, user_id=sahil.id, is_primary=True), PositionMember(position_id=billing.id, user_id=clerk.id, is_primary=True)])
+        for status in (LeadStatus.pending_qualification, LeadStatus.qualified):
+            db.add(Lead(tenant_id=world["tid"], party_id=world["acme"], source="direct", region="North", owner_name="Sahil Kumar",
+                        propensity_score=0.5, status=status, created_at=NOW))
+        db.commit()
+    for text in ("who there a sales person by the name Sahil", "is there a salesperson named Sahil?", "Is there a sales rep called sahil"):
+        ins = _ok(_ask(client, world, text), text, {"people"})
+        assert ins["answer"].startswith("Yes") and "Sahil Kumar" in ins["answer"] and "Sahil Sharma" not in ins["answer"], (text, ins["answer"])
+        assert "Sales Executive - North" in ins["answer"] and "2 leads (1 to qualify)" in ins["answer"]
+    no = _ok(_ask(client, world, "is there a sales person named Priya"), "priya", {"people"})
+    assert no["answer"].startswith("No sales person is named") and "Priya Nair" in no["answer"]
+    none = _ok(_ask(client, world, "is there a user by the name Zubin"), "zubin", {"people"})
+    assert none["answer"].startswith("No, there is no user named")
+    listed = _ok(_ask(client, world, "list all sales people"), "list", {"people"})
+    assert "Sahil Kumar" in {r["title"] for r in listed["records"]} and "Priya Nair" not in {r["title"] for r in listed["records"]}
+    leads = _ok(_ask(client, world, "Show all leads where the owner is Sahil Kumar"), "owned", {"data"})
+    assert leads["value"]["display"] == "2"
+    # questions about records stay with the data
+    assert _ok(_ask(client, world, "how many leads were created today?"), "leads", {"data"})
+
+
 KPIS = ["MRR", "monthly recurring revenue", "ARR", "ARPU", "average revenue per user", "churn rate", "customer churn", "win rate",
         "pipeline", "average deal size", "sales cycle", "order backlog", "time to activate", "order fallout", "MTTR", "mean time to repair",
         "SLA breaches", "CSAT", "customer satisfaction", "NPS", "DSO", "collection rate", "overdue receivables", "data usage",
@@ -255,6 +352,44 @@ def test_what_the_readers_cant_place_goes_to_the_ai_model_and_its_query_is_run_h
     # a query of fields that don't exist is not run
     monkeypatch.setattr(llm, "chat_json", lambda *a, **k: {"kind": "query", "query": {"entity": "party", "dimensions": [{"field": "no_such"}]}})
     assert _ask(client, world, question) is None
+
+
+ADVICE_QUESTIONS = [
+    "Tell me how many Monthly revenue is looking and advise me from a business some guidance",
+    "What is our MRR and how can we improve it?",
+    "How can we grow our monthly revenue?",
+    "our churn rate - any recommendations?",
+    "ARPU, and what should we do about it",
+    "give me guidance on our collection rate",
+]
+
+
+def test_a_kpi_with_a_request_for_advice_gets_the_figure_and_guidance(client, world):
+    """"How is monthly revenue looking, advise me" - the KPI from the scorecard (not a count of orders), its trend, and what to do."""
+    for text in ADVICE_QUESTIONS:
+        ins = _ok(_ask(client, world, text), text, {"kpi"})
+        assert ins["value"]["display"] and ins.get("advice"), (text, ins)
+        assert all(isinstance(a, str) and len(a) > 20 for a in ins["advice"]), ins["advice"]
+    mrr = _ask(client, world, ADVICE_QUESTIONS[0])["insight"]
+    assert mrr["title"] == "MRR" and mrr["answer"].startswith("Your MRR is") and "orders" not in mrr["answer"].split(".")[0]
+    # "a business" is the business in general - plain MRR questions still come from the scorecard too
+    assert _ask(client, world, "how is monthly revenue looking for the business")["insight"]["kind"] == "kpi"
+    # with an AI model, its advice (grounded in the scorecard it was shown) replaces the built-in
+    from app.crm_core import llm
+
+    seen = []
+
+    def fake(target, system, user, **kw):
+        seen.append(user)
+        return {"advice": ["Upsell static IPs to the 40 live B2B services.", "Call the 3 high-risk accounts this week."]}
+
+    import pytest as _pt
+
+    with _pt.MonkeyPatch.context() as mp:
+        mp.setattr(llm, "resolve", lambda *a, **k: llm.local_target("test"))
+        mp.setattr(llm, "chat_json", fake)
+        ai = _ask(client, world, ADVICE_QUESTIONS[0])["insight"]
+    assert ai["advice"][0].startswith("Upsell static IPs") and ai["source"] != "Built-in analyst" and "MRR" in seen[0]
 
 
 def test_answers_respect_what_the_user_may_see(client, world):

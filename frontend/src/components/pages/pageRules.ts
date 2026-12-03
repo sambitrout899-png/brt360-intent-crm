@@ -1,19 +1,8 @@
 import type { CompiledRule, PageForm, RuleCondition } from "../../api/client";
+import { FORMATS, emailProblem, fieldProblem, formatProblem, mobileProblem } from "../../formats";
 
 /** The same checks the server runs on save (crm_core/page_service.py), so
  * the form can say what's wrong while you type - the server still decides. */
-
-const FORMATS: Record<string, [RegExp, string]> = {
-  gstin: [/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/, "a valid 15-character GSTIN"],
-  pan: [/^[A-Z]{5}[0-9]{4}[A-Z]$/, "a valid PAN (e.g. ABCDE1234F)"],
-  cin: [/^[LU][0-9]{5}[A-Z]{2}[0-9]{4}[A-Z]{3}[0-9]{6}$/, "a valid 21-character CIN"],
-  pincode: [/^[1-9][0-9]{5}$/, "a valid 6-digit PIN code"],
-  mobile: [/^(\+91[ -]?)?[6-9][0-9]{9}$/, "a valid 10-digit mobile number"],
-  aadhaar: [/^[2-9][0-9]{3} ?[0-9]{4} ?[0-9]{4}$/, "a valid 12-digit Aadhaar number"],
-  email: [/^[^@\s]+@[^@\s]+\.[^@\s]+$/i, "a valid email address"],
-  website: [/^(https?:\/\/)?([a-z0-9-]+\.)+[a-z]{2,}(\/.*)?$/i, "a valid website address"],
-  ifsc: [/^[A-Z]{4}0[A-Z0-9]{6}$/, "a valid IFSC code"],
-};
 
 export const isBlank = (v: unknown) => v === null || v === undefined || (typeof v === "string" && !v.trim()) || (Array.isArray(v) && v.length === 0);
 
@@ -51,9 +40,10 @@ export function test(cond: RuleCondition, values: Record<string, unknown>): bool
     return op === "in" ? inside : !inside;
   }
   if (op === "matches") {
-    const named = FORMATS[String(value).toLowerCase()];
+    const name = String(value).toLowerCase();
+    if (FORMATS[name]) return (name === "mobile" ? mobileProblem(text) : name === "email" ? emailProblem(text) : formatProblem(name, text)) === null;
     try {
-      return (named ? named[0] : new RegExp(String(value))).test(text);
+      return new RegExp(String(value)).test(text);
     } catch {
       return false;
     }
@@ -97,28 +87,30 @@ export function evaluate(rule: CompiledRule, values: Record<string, unknown>, la
   return [...new Set(out)];
 }
 
-const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
-const PHONE = /^\+?[0-9][0-9 ()-]{5,18}[0-9]$/;
-
 /** Field-by-field problems: mandatory, type and rule errors keyed by field ("" = the form). */
 export function checkForm(form: PageForm, values: Record<string, unknown>): Record<string, string[]> {
   const labels: Record<string, string> = {};
   const problems: Record<string, string[]> = {};
   const add = (key: string, msg: string) => (problems[key] = [...(problems[key] ?? []), msg]);
+  const context = { ...values, segment: values.segment ?? form.segment };
   for (const s of form.sections)
     for (const f of s.fields) {
       labels[f.key] = f.label;
       const v = values[f.key];
       if (f.mandatory && isBlank(v)) add(f.key, "Mandatory");
       else if (!isBlank(v)) {
-        if (f.type === "email" && !EMAIL.test(String(v).trim())) add(f.key, "Not an email address");
-        if (f.type === "phone" && !PHONE.test(String(v).trim())) add(f.key, "Not a phone number");
         if (f.type === "number" && num(v) === null) add(f.key, "Must be a number");
+        const wrong = fieldProblem(f.key, v, context, f.type);
+        if (wrong) add(f.key, `${wrong[0].toUpperCase()}${wrong.slice(1)}`);
       }
     }
   for (const r of form.rules) {
     for (const msg of evaluate(r.compiled, values, labels)) {
-      const target = (r.compiled.require ?? []).find((k) => msg.startsWith(labels[k] ?? k)) ?? (r.compiled.check ?? []).find((c) => msg.startsWith(labels[c.field] ?? c.field))?.field ?? "";
+      // the field the message names - else the rule's own field (a custom message such as "Enter the GST number
+      // for a company" still belongs under the field it requires or checks, not at the bottom of the page)
+      const target = (r.compiled.require ?? []).find((k) => msg.startsWith(labels[k] ?? k))
+        ?? (r.compiled.check ?? []).find((c) => msg.startsWith(labels[c.field] ?? c.field))?.field
+        ?? (r.compiled.require ?? []).find((k) => k in labels) ?? (r.compiled.check ?? []).find((c) => c.field in labels)?.field ?? "";
       add(target, msg);
     }
   }

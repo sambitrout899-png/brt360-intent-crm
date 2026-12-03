@@ -20,6 +20,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.crm_core import product_config_service as pc
+from app.crm_core import product_content
 from app.crm_core import product_model_service as pm
 from app.models.attributes import AttributeConstraintRule, ProductAttributeDefinition, ProductAttributeValue
 from app.models.catalog import BundleEligibilityRule, OfferingStatus, ProductOffering
@@ -70,7 +71,7 @@ def prices(db: Session, tenant_id: int, offering: ProductOffering) -> list[dict[
     return out
 
 
-def summary(db: Session, tenant_id: int, name: str, detail: bool = False) -> dict[str, Any]:
+def summary(db: Session, tenant_id: int, name: str, detail: bool = False, content: dict[str, Any] | None = None) -> dict[str, Any]:
     versions = (db.query(ProductOffering).filter(ProductOffering.tenant_id == tenant_id, ProductOffering.name.ilike(name))
                 .order_by(ProductOffering.version.desc()).all())
     if not versions:
@@ -97,6 +98,8 @@ def summary(db: Session, tenant_id: int, name: str, detail: bool = False) -> dic
             "classes": pc.classes_of(db, tenant_id, current.name),
         },
         "prices": prices(db, tenant_id, current),
+        # its selling points and pictures (crm_core/product_content.py)
+        **(content if content is not None else product_content.content_of(db, tenant_id, current.name)),
     }
     if detail:
         out["tree"] = pm.tree(db, tenant_id, current.name)
@@ -106,7 +109,8 @@ def summary(db: Session, tenant_id: int, name: str, detail: bool = False) -> dic
 
 def catalog(db: Session, tenant_id: int) -> list[dict[str, Any]]:
     names = sorted({o.name for o in db.query(ProductOffering).filter(ProductOffering.tenant_id == tenant_id)}, key=str.lower)
-    return [summary(db, tenant_id, n) for n in names]
+    content = product_content.content_many(db, tenant_id)
+    return [summary(db, tenant_id, n, content=content.get(n.lower(), {"features": [], "images": []})) for n in names]
 
 
 def launch_rule(db: Session, tenant_id: int, name: str) -> ProductRule:

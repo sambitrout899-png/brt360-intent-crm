@@ -42,6 +42,8 @@ export type UseCase = {
   trigger: string;
   main_flow: UseCaseStep[];
   mapping?: UseCaseMapping;
+  /** switched off / rolled back (backend: orchestration/use_case_rollback.py) - absent while it is on */
+  switch?: { state: "off" | "rolled_back"; at: string; by: string | null; version_id: number; key: string };
 } & Record<UseCaseListField, string[]>;
 
 export interface UseCaseSummary {
@@ -81,6 +83,8 @@ export interface UseCaseSetBrief {
   updated_at: string | null;
   committed_at: string | null;
   tests: { count: number; generated_at: string | null; stale: boolean };
+  /** use cases switched off or rolled back */
+  switched_off?: number;
 }
 
 export interface UseCaseSet extends UseCaseSetBrief {
@@ -145,6 +149,67 @@ export const commitUseCases = (id: number, answers: Answers, activate: boolean) 
   request<UseCaseCommit>(`${BASE}/${id}/commit`, { method: "POST", body: JSON.stringify({ answers, activate }) });
 export const generateUseCaseTests = (id: number) => request<UseCaseSet>(`${BASE}/${id}/tests`, { method: "POST" });
 
+/** switch_off: off until switched on again · rollback: taken out of the set's design (restorable) */
+export type SwitchMode = "switch_off" | "rollback";
+
+export interface SwitchConflict {
+  id: string;
+  /** dead_end · replaced · dependents · edited · in_flight · page · assignment · drafts · tests · regression · nothing */
+  kind: string;
+  /** blocker: it can't go ahead · decision: pick a fix (the default is chosen) · info: how it plays out */
+  severity: "blocker" | "decision" | "info";
+  text: string;
+  options: { value: string; label: string }[];
+  default: string | null;
+  chosen: string | null;
+}
+
+export interface SwitchVersion { id: number; label: string; name: string; status: string }
+
+export interface SwitchPlan {
+  use_case: { id: string; title: string; state: string };
+  mode: SwitchMode;
+  version: SwitchVersion;
+  /** the set's own draft changed in place (nothing live yet) - else a new draft from the version running */
+  in_place: boolean;
+  removes: { kind: string; text: string }[];
+  keeps: { text: string; why: string }[];
+  conflicts: SwitchConflict[];
+  decisions: number;
+  regression: { checked: number; use_cases: number; broken: string[] };
+  map: { changes: { engine: string; text: string }[]; problems: { text: string }[] } | null;
+  ready: boolean;
+}
+
+export interface RestorePlan {
+  use_case: { id: string; title: string; state: string };
+  version: SwitchVersion;
+  in_place: boolean;
+  puts: { kind: string; text: string }[];
+  conflicts: SwitchConflict[];
+  ready: boolean;
+}
+
+export interface SwitchDone {
+  done: boolean;
+  use_case: string;
+  state: "on" | "off" | "rolled_back";
+  activated: boolean;
+  activation_error: string | null;
+  in_place: boolean;
+  version: { id: number; number: number; label?: string; name: string; status: string } | null;
+  set: UseCaseSet;
+}
+
+const caseUrl = (id: number, caseId: string) => `${BASE}/${id}/cases/${encodeURIComponent(caseId)}`;
+export const planUseCaseSwitch = (id: number, caseId: string, mode: SwitchMode, resolutions: Record<string, string>) =>
+  request<SwitchPlan>(`${caseUrl(id, caseId)}/rollback-plan`, { method: "POST", body: JSON.stringify({ mode, resolutions }) });
+export const switchOffUseCase = (id: number, caseId: string, mode: SwitchMode, resolutions: Record<string, string>, activate: boolean) =>
+  request<SwitchDone>(`${caseUrl(id, caseId)}/rollback`, { method: "POST", body: JSON.stringify({ mode, resolutions, activate }) });
+export const planUseCaseRestore = (id: number, caseId: string) => request<RestorePlan>(`${caseUrl(id, caseId)}/restore-plan`, { method: "POST" });
+export const restoreUseCase = (id: number, caseId: string, activate: boolean) =>
+  request<SwitchDone>(`${caseUrl(id, caseId)}/restore`, { method: "POST", body: JSON.stringify({ activate }) });
+
 async function download(path: string, filename: string): Promise<void> {
   const token = getAccessToken();
   const res = await fetch(`${API_BASE}${path}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
@@ -163,4 +228,10 @@ export function downloadUseCaseTests(set: UseCaseSetBrief, kind: "manual.docx" |
   const stem = set.name.replace(/[^\w-]+/g, "-").toLowerCase() || "use-cases";
   const name = kind === "automation.py" ? `test_${stem.replace(/-/g, "_")}.py` : `test-cases-${stem}.${kind.split(".")[1]}`;
   return download(`${BASE}/${set.id}/tests/${kind}`, name);
+}
+
+/** The requirements traceability matrix - requirements → implementation → test cases. */
+export function downloadTraceability(set: UseCaseSetBrief, format: "pdf" | "xlsx"): Promise<void> {
+  const stem = set.name.replace(/[^\w-]+/g, "-").toLowerCase() || "use-cases";
+  return download(`${BASE}/${set.id}/traceability.${format}`, `traceability-${stem}.${format}`);
 }

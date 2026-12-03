@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { Drawer as AppDrawer } from "../../components/ui/Overlay";
 import { PRIORITY_COLOR, STATUS, fmtWhen, relative } from "./style";
 import type { Sla } from "./types";
 
@@ -115,29 +115,11 @@ export function Chip({ children, tone = "slate" }: { children: React.ReactNode; 
 
 /** A right-hand panel on a desktop, full screen on a phone. */
 export function Drawer({ open, onClose, title, subtitle, children, wide }: { open: boolean; onClose: () => void; title: React.ReactNode; subtitle?: React.ReactNode; children: React.ReactNode; wide?: boolean }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-40 flex justify-end">
-      <button type="button" aria-label="Close" className="absolute inset-0 bg-slate-950/70 backdrop-blur-[1px]" onClick={onClose} />
-      <aside className={`relative flex h-full w-full flex-col border-l border-slate-800 bg-slate-950 shadow-2xl ${wide ? "sm:max-w-3xl" : "sm:max-w-xl"}`}>
-        <header className="flex items-start gap-3 border-b border-slate-800 px-4 py-3 sm:px-5">
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-base font-bold text-slate-100">{title}</div>
-            {subtitle && <div className="mt-0.5 text-xs text-slate-400">{subtitle}</div>}
-          </div>
-          <button type="button" onClick={onClose} className="rounded-lg border border-slate-700 px-2.5 py-1 text-sm text-slate-300 hover:border-slate-500">
-            ✕
-          </button>
-        </header>
-        <div className="thin-scroll flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5">{children}</div>
-      </aside>
-    </div>
+    <AppDrawer onClose={onClose} title={title} subtitle={subtitle} width={wide ? "sm:max-w-3xl" : "sm:max-w-xl"}>
+      <div className="space-y-4">{children}</div>
+    </AppDrawer>
   );
 }
 

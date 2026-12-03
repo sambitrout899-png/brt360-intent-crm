@@ -53,22 +53,36 @@ PAGES: list[tuple[str, str]] = [
     ("training_audit", "Learning · Audit log"),
     ("dashboard", "Dashboard"),
     ("mywork", "My Work"),
+    ("csr", "CSR Desk"),
     ("customer", "Customer 360"),
     ("pipeline", "Sales Pipeline"),
+    ("campaigns", "Campaigns"),
     ("orders", "Orders & Billing"),
-    ("tickets", "Tickets"),
+    ("tickets", "Service Management (tickets, outages, maintenance, customer messages)"),
     ("field", "Field Service"),
     ("inventory", "Inventory"),
     ("mobile", "Mobile Subscribers"),
     ("bulk_orders", "Bulk Orders"),
+    ("materials", "Material Management (materials, stock, purchasing, order materials)"),
+    ("gis", "Map & coverage (GIS zones, fibre routes, site feasibility)"),
+    ("performance", "Performance & Incentives (scorecards, incentive plans, statements, payouts)"),
     ("catalog", "Catalog"),
     ("analytics", "Analytics & Reports"),
     ("records", "Custom Records"),
     ("intent", "Intent Command Bar"),
     ("audit", "Audit Log"),
+    ("architecture", "Architecture"),
     ("admin", "Admin"),
 ]
 PAGE_KEYS = [k for k, _ in PAGES]
+# The home dashboards a role can land on (analytics/role_dashboards.py builds them): key -> (title, what it is about)
+DASHBOARDS: dict[str, tuple[str, str]] = {
+    "sales": ("Sales", "Revenue, pipeline, the lead-to-cash funnel and the team"),
+    "service": ("Customer service", "Tickets, SLAs, outages and what customers get in touch about"),
+    "field": ("Field & delivery", "Orders in fulfilment, field jobs, installations, fallout and changes in flight"),
+    "finance": ("Finance", "Billing, collections, receivables and their age, adjustments, credit and fraud"),
+    "it": ("IT & platform", "Intents, integrations, users and sign-in security, failures to fix"),
+}
 TRAINING_PAGES = [k for k in PAGE_KEYS if k.startswith("training_")]
 
 
@@ -130,7 +144,7 @@ current_actor = brt_id.current_actor
 
 
 def default_pages(user: User) -> list[str]:
-    return list(PAGE_KEYS) if user.role == UserRole.admin else [k for k in PAGE_KEYS if k != "admin"]
+    return list(PAGE_KEYS) if user.role == UserRole.admin else [k for k in PAGE_KEYS if k not in ("admin", "architecture")]
 
 
 def user_roles(db: Session, user: User) -> list[AppRole]:
@@ -184,6 +198,12 @@ def pages_for(db: Session, user: User, roles: list[AppRole] | None = None) -> li
         granted.add("inventory")  # nor out of the network record they set up (types, pools, reconciliation)
         granted.add("mobile")  # nor out of the mobile catalog, vouchers and partners they keep
         granted.add("bulk_orders")  # nor out of the bulk orders they run
+        granted.add("materials")  # nor out of Material Management's setup (shown only where it is licensed)
+        granted.add("gis")  # nor out of the map they keep
+        granted.add("performance")  # nor out of the incentive schemes they run (shown only where it is licensed)
+        granted.add("campaigns")  # nor out of marketing's campaigns
+        granted.add("csr")  # nor out of the CSR desk
+        granted.add("architecture")  # nor out of the picture of what they run
         granted.add("analytics")  # nor out of reporting - other roles get it in Admin -> Roles
         granted.add("records")  # nor out of the record types they define
     return [k for k in PAGE_KEYS if k in granted]

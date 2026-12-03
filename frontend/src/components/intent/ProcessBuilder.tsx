@@ -76,6 +76,8 @@ export default function ProcessBuilder({
   const [placement, setPlacement] = useState<ProcessPlacement>({ mode: "new" });
   const [processes, setProcesses] = useState<{ key: string; label: string; steps: number; tenant: boolean }[]>([]);
   const [staged, setStaged] = useState<FunctionMap | null>(null);
+  // only fields and page changes: a one-time configuration, never a process on the map (function_map.is_configuration)
+  const configOnly = !!blueprint?.components.length && blueprint.components.every((c) => c.kind === "page");
   const [brdNote, setBrdNote] = useState("");
   // the AI solution architect on a whole document (a BRD, or a long description)
   const [architect, setArchitect] = useState<{ key: number; text: string; name: string | null; placement: ProcessPlacement | null } | null>(null);
@@ -208,7 +210,8 @@ export default function ProcessBuilder({
       // Decisions I can make myself (every one with a suggested answer) are made - only the rest are asked.
       const made: { prompt: string; answer: string }[] = given ? [...decided] : [];
       for (let round = 0; round < 4; round++) {
-        const sure = bp.questions.filter((q) => q.default && !(q.id in a));
+        // a new field's type and rules are always the admin's to confirm
+        const sure = bp.questions.filter((q) => q.default && !q.confirm && !(q.id in a));
         if (!auto || sure.length === 0 || sure.length !== bp.questions.length) break;
         for (const q of sure) {
           a = { ...a, [q.id]: q.default as string };
@@ -632,6 +635,12 @@ export default function ProcessBuilder({
                 )}
               </div>
 
+              {configOnly ? (
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-slate-500">2 · Configuration change</p>
+                  <p className="mt-1 text-sm text-slate-400">Fields and page changes only - no process is added to the map. It is kept in the map version, so it is promoted and rolled back with it.</p>
+                </div>
+              ) : (
               <div>
                 <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-slate-500">2 · Where it goes on the Functional Map</p>
                 <div className="mt-2 grid gap-2 sm:grid-cols-2">
@@ -674,6 +683,7 @@ export default function ProcessBuilder({
                   </label>
                 </div>
               </div>
+              )}
 
               <div>
                 <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-slate-500">3 · Go live through a map version</p>
@@ -691,7 +701,7 @@ export default function ProcessBuilder({
                 <div className="mt-3 flex flex-wrap justify-end gap-2">
                   <button
                     onClick={stage}
-                    disabled={busy !== "" || (placement.mode === "append" && !placement.process_key)}
+                    disabled={busy !== "" || (!configOnly && placement.mode === "append" && !placement.process_key)}
                     className="rounded-lg border border-slate-600 px-4 py-2.5 text-sm font-semibold text-slate-200 hover:border-slate-400 disabled:opacity-40"
                     title="Nothing is built - activate the version later from Admin → Functional Map"
                   >
@@ -699,7 +709,7 @@ export default function ProcessBuilder({
                   </button>
                   <button
                     onClick={() => run("execute")}
-                    disabled={!consent || busy !== "" || (placement.mode === "append" && !placement.process_key)}
+                    disabled={!consent || busy !== "" || (!configOnly && placement.mode === "append" && !placement.process_key)}
                     className="rounded-lg bg-emerald-600 px-5 py-2.5 text-sm font-bold text-white shadow-lg shadow-emerald-900/40 hover:bg-emerald-500 disabled:opacity-40"
                   >
                     {busy === "build" ? "Activating…" : "▶ Simulate, then activate now"}

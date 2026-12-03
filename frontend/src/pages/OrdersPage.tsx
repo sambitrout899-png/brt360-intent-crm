@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { listBillingAccounts, listOrders, omApi } from "../api/client";
+import { omApi, peek } from "../api/client";
+import { useIncremental, useList } from "../api/useData";
 import { OmStatus, OrderWorkbench } from "../components/orders/OrderWorkbench";
 import { useRecordButtons } from "../components/useRecordButtons";
 import { Drawer } from "./fieldservice/ui";
@@ -75,32 +76,31 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 }
 
 export default function OrdersPage({ onRequestIntent }: { onRequestIntent: (text: string) => void }) {
-  const [orders, setOrders] = useState<Order[]>([]);
-  const [billingAccounts, setBillingAccounts] = useState<BillingAccount[]>([]);
+  // shown at once from what was read last, refreshed behind; the first time, the first page first
+  const orderList = useList<Order>("/api/orders");
+  const billingList = useList<BillingAccount>("/api/billing-accounts");
+  const orders = orderList.rows;
+  const billingAccounts = billingList.rows;
   const [tab, setTab] = useState<"orders" | "billing" | "bills">("orders");
-  const [om, setOm] = useState<Record<number, OmInfo>>({});
+  const [om, setOm] = useState<Record<number, OmInfo>>(() => peek<Record<number, OmInfo>>("/api/order-management/orders") ?? {});
   const [manage, setManage] = useState<number | null>(null);
   const [open, setOpen] = useState<Set<number>>(new Set());
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState<StatusFilter>("all");
 
-  // null while the first list is on its way - so an empty page never says "No orders yet" before it knows
-  const [loaded, setLoaded] = useState<true | "error" | null>(null);
+  // "loading" while the first list is on its way - so an empty page never says "No orders yet" before it knows
+  const loaded = orderList.state === "error" ? "error" : orderList.state === "loading" ? null : true;
 
   function load() {
-    listOrders()
-      .then((o) => {
-        setOrders(o);
-        setLoaded(true);
-      })
-      .catch(() => setLoaded((l) => l ?? "error"));
-    listBillingAccounts().then(setBillingAccounts);
+    orderList.reload();
+    billingList.reload();
     omApi<Record<number, OmInfo>>("/orders").then(setOm).catch(() => setOm({}));
   }
-  useEffect(load, []);
+  useEffect(() => {
+    omApi<Record<number, OmInfo>>("/orders").then(setOm).catch(() => setOm({}));
+  }, []);
   useIntentRefresh(load);
   const { openRecord, runIntent } = useWorkspace();
-  const buttons = useRecordButtons(orders.map((o) => `order:${o.id}`));
 
   const toggle = (id: number) =>
     setOpen((s) => {
@@ -127,6 +127,10 @@ export default function OrdersPage({ onRequestIntent }: { onRequestIntent: (text
         (!q || `${o.id} ${om[o.id]?.order_number ?? ""} ${o.party_name} ${o.service_account_name} ${(o.configuration ?? []).map((c) => c.offering_name).join(" ")}`.toLowerCase().includes(q))
     );
   }, [orders, om, query, status]);
+  // only the orders near the screen are drawn - and only their buttons are asked for
+  const cards = useIncremental(shown, 30, `${query}|${status}`);
+  const buttons = useRecordButtons(cards.visible.map((o) => `order:${o.id}`));
+  const billingRows = useIncremental(billingAccounts, 50);
 
   const TABS = [
     ["orders", "Orders", orders.length],
@@ -207,7 +211,7 @@ export default function OrdersPage({ onRequestIntent }: { onRequestIntent: (text
             </span>
           </div>
 
-          {shown.map((o) => {
+          {cards.visible.map((o) => {
             const info = om[o.id];
             const milestones = o.milestones ?? [];
             const latest = milestones[milestones.length - 1];
@@ -456,6 +460,8 @@ export default function OrdersPage({ onRequestIntent }: { onRequestIntent: (text
               </article>
             );
           })}
+          {cards.hasMore && <div ref={cards.sentinel} className="py-3 text-center text-xs text-slate-500">Loading more orders…</div>}
+          {orderList.state === "partial" && <p className="text-center text-xs text-slate-500">Loading the rest of the orders…</p>}
           {orders.length === 0 && (
             <p className="rounded-2xl border border-dashed border-slate-800 p-10 text-center text-sm text-slate-500">
               {loaded === null ? "Loading orders…" : loaded === "error" ? "Couldn't load the orders - try Refresh." : "No orders yet."}
@@ -468,7 +474,7 @@ export default function OrdersPage({ onRequestIntent }: { onRequestIntent: (text
       {/* ---------- billing accounts ---------- */}
       {tab === "billing" && (
         <div className="grid gap-5 lg:grid-cols-2 2xl:grid-cols-3">
-          {billingAccounts.map((b) => (
+          {billingRows.visible.map((b) => (
             <article key={b.id} className="flex flex-col rounded-2xl border border-slate-800 bg-slate-900/40 p-5 sm:p-6">
               <div className="flex items-start gap-4">
                 <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sm font-bold text-sky-300">{initials(b.party_name)}</span>
@@ -495,7 +501,8 @@ export default function OrdersPage({ onRequestIntent }: { onRequestIntent: (text
               )}
             </article>
           ))}
-          {billingAccounts.length === 0 && <p className="rounded-2xl border border-dashed border-slate-800 p-10 text-center text-sm text-slate-500 lg:col-span-2">No billing accounts yet.</p>}
+          {billingRows.hasMore && <div ref={billingRows.sentinel} className="py-3 text-center text-xs text-slate-500 lg:col-span-2 2xl:col-span-3">Loading more…</div>}
+          {billingAccounts.length === 0 && <p className="rounded-2xl border border-dashed border-slate-800 p-10 text-center text-sm text-slate-500 lg:col-span-2">{billingList.state === "loading" ? "Loading billing accounts…" : "No billing accounts yet."}</p>}
         </div>
       )}
 

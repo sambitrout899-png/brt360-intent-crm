@@ -61,7 +61,9 @@ broadband, no SIM type on a fixed line).
 
 Two kinds belong in the selling model:
 - "pricing": chosen by the sales rep and changes the price - give values and price_impacts relative to the list price
-  ("flat" = amount per month, "percent" = % of the list price, "per_unit" with value "*" = amount per unit of a number).
+  ("flat" = an amount, "percent" = % of the list price - or of the child product's price for an attribute on a child,
+  "per_unit" with value "*" = amount per unit of a number the seller types - ONLY on an attribute with no values list; a list
+  is priced option by option). Each impact is monthly unless "charge": "one_time" (an installation, a device).
 - "technical" service attributes known while selling (Access Medium, Service Type, CPE Type, Handoff, Number of sites,
   Codec ...): what the customer chooses or the service needs, with no price.
 NETWORK-LEVEL attributes (VLAN, ports, interfaces, IP addresses/blocks, OLT/ONT/splitter, circuit or service ids, network
@@ -89,7 +91,8 @@ Return JSON only:
  "attributes": [{"action": "add"|"update"|"keep"|"move_to_installation"|"remove", "name": str,
    "kind": "pricing"|"technical", "component": str|null (a child product's name, null = the product itself),
    "data_type": "enum"|"number"|"string"|"boolean", "unit": str|null, "values": [str], "min": number|null, "max": number|null,
-   "required": bool, "default": str|null, "price_impacts": [{"value": str, "type": "flat"|"percent"|"per_unit", "amount": number}],
+   "required": bool, "default": str|null, "price_impacts": [{"value": str, "type": "flat"|"percent"|"per_unit", "amount": number,
+   "charge": "recurring"|"one_time"}],
    "description": str|null, "reason": "why, in one short sentence"}]}"""
 
 

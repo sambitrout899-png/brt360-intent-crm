@@ -167,6 +167,7 @@ export default function AdminLicensesSection() {
                 </tr>
               ))}
               {s.pricing.discount_monthly > 0 && <tr className="border-t border-slate-800"><td className="py-1.5 text-slate-400">Discount {s.pricing.discount_pct}%</td><td className="py-1.5 text-right font-mono text-emerald-300">−{money(s.pricing.discount_monthly, cur)}</td></tr>}
+              {s.pricing.support_pct > 0 && <tr className="border-t border-slate-800"><td className="py-1.5 text-slate-400">Support {s.pricing.support_pct}% of subscription charges</td><td className="py-1.5 text-right font-mono text-slate-300">{money(s.pricing.support_monthly, cur)}</td></tr>}
               <tr className="border-t border-slate-800"><td className="py-1.5 text-slate-400">{s.pricing.tax_name} {s.pricing.tax_pct}%</td><td className="py-1.5 text-right font-mono text-slate-300">{money(s.pricing.tax_monthly, cur)}</td></tr>
               <tr className="border-t border-slate-700"><td className="py-1.5 font-semibold text-slate-100">Total / month</td><td className="py-1.5 text-right font-mono font-bold text-slate-100">{money(s.pricing.total_monthly, cur)}</td></tr>
             </tbody>

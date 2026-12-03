@@ -1,15 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { EdgeHandle } from "./Resizable";
+import { Drawer } from "./ui/Overlay";
 import { useStoredSize } from "./useStoredSize";
-import { listAssignees, pageForm, recordApprovals, recordLifecycle, submitStructuredIntent, type FormField } from "../api/client";
-import { PageButton } from "./pages/PageFields";
+import { listAssignees, pageForm, recordApprovals, recordLifecycle, submitStructuredIntent, type FormField, type PageForm } from "../api/client";
+import { PageButton, PageReadView } from "./pages/PageFields";
 import { ENTITY_LABELS } from "../api/types";
 import type { ApprovalRequest, Assignees, EntityType, IntentResponse, RecordAction, RecordLifecycle } from "../api/types";
 import { notifyIntentExecuted, useIntentRefresh, useWorkspace } from "../workspace";
 import IntentFollowUp from "./IntentFollowUp";
 import IntentResult from "./intent/IntentResult";
 import QuoteDocuments from "./QuoteDocuments";
+import DealRevisions from "./DealRevisions";
 import PresalesNetwork from "./PresalesNetwork";
+import { MasterRecordEditor } from "./MasterDataEditor";
 
 type FieldValue = string | number | boolean | null;
 
@@ -33,14 +36,21 @@ export default function RecordPanel({
   onClose: () => void;
   onOpenRecord: (entityType: EntityType, entityId: number) => void;
 }) {
-  const { runIntent, canRun, openAbout } = useWorkspace();
+  const { runIntent, canRun, openAbout, role } = useWorkspace();
+  const [masterEdit, setMasterEdit] = useState(false);
   // the panel's width - drag its left edge (remembered)
-  const panel = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLDivElement | null>(null);
+  const grabPanel = useCallback((el: HTMLDivElement | null) => {
+    panel.current = el?.closest<HTMLDivElement>('[role="dialog"]') ?? null;
+  }, []);
   const [width, setWidth] = useStoredSize("recordPanel", null);
   const [record, setRecord] = useState<RecordLifecycle | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   // buttons the Page Designer put on this record type's page
   const [pageButtons, setPageButtons] = useState<FormField[]>([]);
+  // the record's published page (Page Designer) - its sections, names and order are how the record is shown
+  const [page, setPage] = useState<PageForm | null>(null);
+  const [allFields, setAllFields] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [mode, setMode] = useState<"view" | "edit" | "assign">("view");
   const [draft, setDraft] = useState<Record<string, FieldValue>>({});
@@ -61,8 +71,11 @@ export default function RecordPanel({
   function load() {
     recordApprovals(entityType, entityId).then(setApprovals).catch(() => setApprovals([]));
     pageForm(entityType, { recordId: entityId })
-      .then((f) => setPageButtons(f.sections.flatMap((s) => s.fields.filter((x) => x.kind === "button"))))
-      .catch(() => setPageButtons([]));
+      .then((f) => {
+        setPage(f);
+        setPageButtons(f.sections.flatMap((s) => s.fields.filter((x) => x.kind === "button")));
+      })
+      .catch(() => (setPage(null), setPageButtons([])));
     recordLifecycle(entityType, entityId)
       .then((r) => {
         setRecord(r);
@@ -83,11 +96,10 @@ export default function RecordPanel({
 
   useIntentRefresh(load);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  // the drag handle resizes the Drawer's panel itself; the remembered width is applied to it
+  useLayoutEffect(() => {
+    if (panel.current) panel.current.style.width = width ? `${width}px` : "";
+  }, [width]);
 
   async function run(text: string, intentType: string, entities: Record<string, unknown>) {
     setBusy(true);
@@ -214,7 +226,12 @@ export default function RecordPanel({
     );
   }
 
-  const coreLabel = (key: string) => record?.core_field_labels?.[key] ?? key.replace(/_/g, " ");
+  // the names the published page gives the fields win (a field renamed in the Page Designer is called that everywhere here)
+  const pageLabel: Record<string, string> = Object.fromEntries(
+    (page?.sections ?? []).flatMap((s) => s.fields).filter((f) => !f.kind || f.kind === "field").map((f) => [f.key, f.label]),
+  );
+  const hasPage = !!page && page.sections.some((s) => s.fields.some((f) => f.kind !== "button"));
+  const coreLabel = (key: string) => pageLabel[key] ?? record?.core_field_labels?.[key] ?? key.replace(/_/g, " ");
 
   const owner = record
     ? [record.owner_user?.name, record.owner_position && `[${record.owner_position.name}]`,
@@ -222,35 +239,28 @@ export default function RecordPanel({
     : "";
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-slate-950/60" onClick={onClose}>
-      <div
-        ref={panel}
-        style={width ? { width } : undefined}
-        className={`relative flex h-full max-w-[calc(100vw-40px)] flex-col border-l border-slate-700 bg-slate-900 shadow-2xl ${width ? "" : "w-full sm:w-[512px]"}`}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <EdgeHandle panel={panel} width={width} onWidth={setWidth} />
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-5">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <p className="text-xs font-bold uppercase tracking-wide text-slate-500">{ENTITY_LABELS[entityType]}</p>
-            <h2 className="text-lg font-bold text-slate-100">{record?.title ?? `#${entityId}`}</h2>
-          </div>
-          <div className="flex items-center gap-1">
-            {openAbout && (
-              <button
-                onClick={() => openAbout(entityType, entityId)}
-                title="Everything about this record - fields, related records, lines, payments, history"
-                className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-bold text-sky-300 hover:bg-sky-500/20"
-              >
-                ⓘ About
-              </button>
-            )}
-            <button onClick={onClose} className="rounded-md px-2 py-1 text-sm text-slate-400 hover:bg-slate-800 hover:text-slate-200">
-              ✕
+    <Drawer
+      onClose={onClose}
+      width="sm:w-[512px] max-w-[calc(100vw-40px)]"
+      flush
+      title={record?.title ?? `#${entityId}`}
+      subtitle={
+        <span className="flex items-center gap-2">
+          <span className="font-bold uppercase tracking-wide text-slate-500">{ENTITY_LABELS[entityType]}</span>
+          {openAbout && (
+            <button
+              onClick={() => openAbout(entityType, entityId)}
+              title="Everything about this record - fields, related records, lines, payments, history"
+              className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px] font-bold text-sky-300 hover:bg-sky-500/20"
+            >
+              ⓘ About
             </button>
-          </div>
-        </div>
+          )}
+        </span>
+      }
+    >
+      <div ref={grabPanel} className="relative flex min-h-full flex-col gap-4 p-5">
+        <EdgeHandle panel={panel} width={width} onWidth={setWidth} />
 
         {loadError && <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400">{loadError}</p>}
         {!record && !loadError && <p className="text-sm text-slate-500">Loading…</p>}
@@ -453,7 +463,7 @@ export default function RecordPanel({
             )}
 
             {error && <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400">{error}</p>}
-            {outcome && <IntentResult response={outcome} compact resizable />}
+            {outcome && <IntentResult response={outcome} compact resizable openedRecord={{ entityType, entityId }} />}
             {followUp && (
               <IntentFollowUp
                 key={followUp.intentType + followUp.text}
@@ -471,12 +481,24 @@ export default function RecordPanel({
             <div>
               <div className="mb-2 flex items-center justify-between">
                 <h3 className="text-xs font-bold uppercase tracking-wide text-slate-500">Fields</h3>
-                {mode !== "edit" && record.editable && !record.is_terminal && (
-                  <button onClick={startEdit} className="rounded-md border border-slate-700 px-2.5 py-1 text-xs font-bold text-slate-300 hover:border-sky-500 hover:text-sky-400">
-                    Edit
-                  </button>
-                )}
+                <div className="flex gap-1.5">
+                  {mode !== "edit" && record.editable && !record.is_terminal && (
+                    <button onClick={startEdit} className="rounded-md border border-slate-700 px-2.5 py-1 text-xs font-bold text-slate-300 hover:border-sky-500 hover:text-sky-400">
+                      Edit
+                    </button>
+                  )}
+                  {/* a prospect / customer is master data: an admin corrects any of its values, whatever its state */}
+                  {entityType === "party" && role === "admin" && (
+                    <button onClick={() => setMasterEdit(true)} title="Every value of this record, with a change history (admins)"
+                      className="rounded-md border border-slate-700 px-2.5 py-1 text-xs font-bold text-slate-300 hover:border-sky-500 hover:text-sky-400">
+                      ✏️ Edit all values
+                    </button>
+                  )}
+                </div>
               </div>
+              {masterEdit && (
+                <MasterRecordEditor kind="party" id={entityId} stacked onClose={() => { setMasterEdit(false); notifyIntentExecuted(); }} />
+              )}
 
               {mode === "edit" ? (
                 <div className="space-y-2 rounded-lg border border-sky-500/30 bg-slate-950 p-3">
@@ -494,7 +516,7 @@ export default function RecordPanel({
                   })}
                   {record.custom_fields.map((f) => (
                     <label key={f.key} className="block text-xs text-violet-300">
-                      {f.label}
+                      {pageLabel[f.key] ?? f.label}
                       {f.required && " *"}
                       {fieldInput(f.key, f.data_type, f.allowed_values)}
                     </label>
@@ -508,7 +530,18 @@ export default function RecordPanel({
                     </button>
                   </div>
                 </div>
+              ) : hasPage && !allFields ? (
+                <div className="space-y-1.5">
+                  <PageReadView form={page!} record={{ entityType: record.entity_type, id: record.entity_id }} />
+                  <button type="button" onClick={() => setAllFields(true)} className="text-[11px] text-slate-500 hover:text-sky-300">
+                    Show every field of the record
+                  </button>
+                </div>
               ) : (
+                <div className="space-y-1.5">
+                {hasPage && (
+                  <button type="button" onClick={() => setAllFields(false)} className="text-[11px] text-sky-400 hover:text-sky-300">← Back to the page ({page!.name})</button>
+                )}
                 <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 rounded-lg border border-slate-800 p-3 text-sm">
                   {Object.entries(record.core_fields).map(([k, v]) => (
                     <div key={k} className="contents">
@@ -526,11 +559,12 @@ export default function RecordPanel({
                   ))}
                   {record.custom_fields.map((f) => (
                     <div key={f.key} className="contents">
-                      <dt className="text-xs text-violet-400">{f.label}</dt>
+                      <dt className="text-xs text-violet-400">{pageLabel[f.key] ?? f.label}</dt>
                       <dd className="truncate text-slate-200">{display(f.value)}</dd>
                     </div>
                   ))}
                 </dl>
+                </div>
               )}
             </div>
 
@@ -555,6 +589,10 @@ export default function RecordPanel({
                   ))}
                 </div>
               </div>
+            )}
+
+            {(record.entity_type === "quote" || record.entity_type === "order") && (
+              <DealRevisions entityType={record.entity_type} entityId={record.entity_id} onOpenRecord={onOpenRecord} />
             )}
 
             {approvals.length > 0 && (
@@ -604,8 +642,7 @@ export default function RecordPanel({
             </div>
           </>
         )}
-        </div>
       </div>
-    </div>
+    </Drawer>
   );
 }

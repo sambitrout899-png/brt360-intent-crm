@@ -3,6 +3,7 @@ import { c360Agent, c360Preview, c360Restore, c360Save, c360Studio, c360Undo, li
 import type { C360ConnectorDraft, C360Layout, C360Pane, C360Plan, C360Studio, C360View, C360Widget, C360WidgetType, C360Width } from "../../api/c360Types";
 import type { Party } from "../../api/types";
 import { notifyIntentExecuted } from "../../workspace";
+import { Drawer as AppDrawer } from "../../components/ui/Overlay";
 import AccountWorkspace from "./AccountWorkspace";
 import AudienceEditor from "./AudienceEditor";
 import { PAGE_TABS, STANDARD_COMPONENTS, audienceLabel, paneTab, sectionState, tabOfDomain, workspaceFrame, type PageTabId } from "./workspacePresentation";
@@ -43,20 +44,9 @@ const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
 function Drawer({ title, sub, onClose, children }: { title: string; sub: string; onClose: () => void; children: React.ReactNode }) {
   return (
-    <div className="fixed inset-0 z-[70] flex justify-end bg-slate-950/60" onClick={onClose}>
-      <aside className="flex h-full w-full max-w-md flex-col border-l border-slate-800 bg-slate-900 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-        <header className="flex items-center gap-3 border-b border-slate-800 px-5 py-4">
-          <div className="flex-1">
-            <h3 className="text-base font-semibold text-slate-100">{title}</h3>
-            <p className="text-xs text-slate-500">{sub}</p>
-          </div>
-          <button type="button" onClick={onClose} className={GHOST}>
-            ✕
-          </button>
-        </header>
-        <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
-      </aside>
-    </div>
+    <AppDrawer title={title} subtitle={sub} onClose={onClose} width="max-w-md">
+      {children}
+    </AppDrawer>
   );
 }
 

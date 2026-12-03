@@ -67,7 +67,8 @@ def test_prospect_page_is_segment_specific_with_mandatory_fields_and_rules(clien
     values = {f["key"]: f["value"] for s in form["sections"] for f in s["fields"]}
     assert values["tax_id"] == "27AAACI1234A1Z5" and values["payment_terms"] == "30 days" and values["segment"] == "B2B"
     # B2C prospects are untouched by the B2B page and rules; a plain "add prospect" works as before
-    assert _run(client, "INT-15", name="Priya Sharma", segment="B2C", details={"date_of_birth": "1990-04-01"})["status"] == "executed"
+    assert _run(client, "INT-15", name="Priya Sharma", segment="B2C", phone="98450 12345",
+                details={"date_of_birth": "1990-04-01", "id_type": "PAN", "id_number": "ABCPS1234K"})["status"] == "executed"
     assert client.post("/api/intents", json={"text": "Add a prospect. name: Globex, email: ops@globex.com"}).json()["status"] == "executed"
 
 
@@ -78,9 +79,9 @@ def test_lead_interest_crosses_segments_and_prospect_becomes_account_on_activati
     offered = client.get("/api/pages/offerings", params={"party_id": party_id}).json()
     assert "Fiber 800 Biz" in offered and "Home Fiber 100" not in offered
 
-    interest = _run(client, "INT-46", party_id=party_id, products=["Home Fiber 100", "Fiber 800 Biz"])
+    interest = _run(client, "INT-46", party_id=party_id, products=["Home Fiber 100"])
     assert interest["status"] == "executed", interest
-    assert {p["offering_name"] for p in interest["result"]["interested_products"]} == {"Home Fiber 100", "Fiber 800 Biz"}
+    assert [p["offering_name"] for p in interest["result"]["interested_products"]] == ["Home Fiber 100"]
     lead = _run(client, "INT-46", party_id=party_id, source="referral", products=[{"offering_name": "Fiber 800 Biz", "quantity": 3}],
                 details={"requirement_summary": "Internet for 3 branches"})
     assert lead["status"] == "executed", lead
@@ -133,7 +134,8 @@ def test_rule_compiler_and_flow_rules(client):
     assert rule.status_code == 200 and rule.json()["kind"] == "flow"
     blocked = _run(client, "INT-15", name="Rival Staff", segment="B2C", details={"current_provider": "OurRival"})
     assert blocked["status"] == "failed" and "OurRival's staff" in str(blocked)
-    assert _run(client, "INT-15", name="Happy Home", segment="B2C", details={"current_provider": "Jio"})["status"] == "executed"
+    assert _run(client, "INT-15", name="Happy Home", segment="B2C", phone="98450 12345",
+                details={"current_provider": "Jio", "id_type": "Aadhaar", "id_number": "2345 6789 0123"})["status"] == "executed"
 
 
 def test_bim_loads_need_issued_brt_ids(client):
@@ -143,12 +145,12 @@ def test_bim_loads_need_issued_brt_ids(client):
     lead_ids = client.post("/api/bim/brt-ids", json={"entity": "lead", "count": 1}).json()["brt_ids"]
     forged = ids[0][:-1] + ("A" if ids[0][-1] != "A" else "B")
     csv_text = "\n".join([
-        "brt_id,name,email,segment,tax_id,city",
-        f"{ids[0]},Tata Steel,it@tata.example,B2B,27AAACT2727Q1ZW,Jamshedpur",
-        f",No Id Co,,B2B,,",
-        f"{forged},Forged Co,,B2B,,",
-        f"{lead_ids[0]},Wrong Entity,,B2B,,",
-        f"{ids[1]},Asha Rao,asha@example.com,B2C,,Bhubaneswar",
+        "brt_id,name,email,phone,segment,tax_id,id_type,id_number,city",
+        f"{ids[0]},Tata Steel,it@tata.example,,B2B,27AAACT2727Q1ZW,,,Jamshedpur",
+        f",No Id Co,,,B2B,,,,",
+        f"{forged},Forged Co,,,B2B,,,,",
+        f"{lead_ids[0]},Wrong Entity,,,B2B,,,,",
+        f"{ids[1]},Asha Rao,asha@example.com,98450 12345,B2C,,Aadhaar,2345 6789 0123,Bhubaneswar",  # B2C: mobile + ID (CRM-BUG-016/017)
     ])
     dry = client.post("/api/bim/load", json={"entity": "prospect", "content": csv_text, "dry_run": True}).json()
     assert (dry["inserted"], dry["failed"]) == (2, 3) and dry["dry_run"]
@@ -215,10 +217,31 @@ def test_lead_selection_includes_drafts_and_other_segments(client):
     assert prepared.status_code == 200, prepared.text
     field = next(f for f in prepared.json()["fields"] if f["key"] == "products")
     assert {"Transmission Leased Line", "Home Fiber 100"} <= {o["value"] for o in field["options"]}
-    selected = ["Transmission Leased Line", "Home Fiber 100"]
-    lead = _run(client, "INT-46", party_id=party_id, products=selected)
-    assert lead["status"] == "executed", lead
-    saved = client.get(f"/api/pages/lead/{lead['result']['lead_id']}/products").json()
-    assert [p["offering_name"] for p in saved] == selected
+    for selected in (["Transmission Leased Line"], ["Home Fiber 100"]):
+        lead = _run(client, "INT-46", party_id=party_id, products=selected)
+        assert lead["status"] == "executed", lead
+        saved = client.get(f"/api/pages/lead/{lead['result']['lead_id']}/products").json()
+        assert [p["offering_name"] for p in saved] == selected
     invalid = _run(client, "INT-46", party_id=party_id, products=["Unknown product"])
     assert invalid["status"] == "failed", invalid
+
+
+def test_a_lead_takes_a_single_product_of_interest_for_now(client):
+    _launch(client, "Fiber 800 Biz", "B2B-SMB")
+    _launch(client, "Fiber 500 Biz", "B2B-SMB")
+    party_id = _run(client, "INT-15", name="Single Product Co", segment="B2B")["result"]["party_id"]
+    two = _run(client, "INT-46", party_id=party_id, products=["Fiber 800 Biz", "Fiber 500 Biz"])
+    assert two["status"] == "failed" and "only one product" in str(two), two
+
+    lead = _run(client, "INT-46", party_id=party_id, products=["Fiber 800 Biz"])
+    assert lead["status"] == "executed", lead
+    lead_id = lead["result"]["lead_id"]
+    # adding a product to the lead replaces its product rather than adding a second
+    changed = _run(client, "INT-16", lead_id=lead_id, offering_name="Fiber 500 Biz")
+    assert changed["status"] == "executed", changed
+    assert [p["offering_name"] for p in client.get(f"/api/pages/lead/{lead_id}/products").json()] == ["Fiber 500 Biz"]
+    db = client.TestSessionLocal()
+    from app.models.crm import Lead
+
+    assert db.get(Lead, lead_id).interested_offering_name == "Fiber 500 Biz"
+    db.close()

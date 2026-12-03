@@ -38,6 +38,10 @@ class LeadOut(BaseModel):
     interested_offering_name: str | None
     created_at: dt.datetime
     approval_chain: dict | None = None
+    # who the lead is for and who logged it - so the pipeline can be searched by name, not by number
+    party_name: str | None = None
+    created_by: int | None = None
+    created_by_name: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -46,6 +50,9 @@ class OpportunityOut(BaseModel):
     id: int
     lead_id: int
     name: str
+    party_name: str | None = None
+    created_by: int | None = None
+    created_by_name: str | None = None
     stage: str
     offering_name: str | None = None
     quantity: int = 1
@@ -100,6 +107,10 @@ class ProposalOut(BaseModel):
 class QuoteOut(BaseModel):
     id: int
     opportunity_id: int
+    opportunity_name: str | None = None
+    party_name: str | None = None
+    created_by: int | None = None
+    created_by_name: str | None = None
     status: str
     total_price: float
     requested_discount_pct: float
@@ -121,6 +132,8 @@ class QuoteOut(BaseModel):
     order_id: int | None = None
     # The negotiated price (INT-116): {"active": {...} | None, "history": [...]} - None = never overridden
     price_override: dict | None = None
+    # A quote that prices a change of an installed B2B service (crm_core/change_quote.py): what changes, the price before / after
+    change: dict | None = None
 
     model_config = {"from_attributes": True}
 
@@ -194,6 +207,9 @@ class OrderOut(BaseModel):
     monthly_price: float
     contract_months: int
     created_at: dt.datetime
+    # asset-based ordering: what a change order does (Modify, Suspend, Resume, Disconnect, ...) and the asset it changes
+    order_action: str | None = None
+    asset_id: int | None = None
     service_orders: list[ServiceOrderOut] = []
     # Phase 5 fulfillment chain - order_control_chain is the Order Control
     # Unit's polymorphic approval chain (None if auto-approved/unconfigured

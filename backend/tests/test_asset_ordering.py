@@ -1,4 +1,5 @@
 import json
+from test_post_order_scenarios import _changes_held  # noqa: F401 - change orders stay in flight until INT-108
 import pytest
 from test_offering_order_intent import setup_order, invoke
 from app.models.orders import Order, OrderItem, OrderStatus
@@ -20,7 +21,7 @@ def installed(client):
         return asset.id, order.id
 
 
-@pytest.mark.parametrize('operation', ['modify', 'disconnect', 'terminate', 'suspend', 'number_portability'])
+@pytest.mark.parametrize('operation', ['modify', 'disconnect', 'terminate', 'suspend'])
 def test_change_creates_order_and_updates_same_asset_only_on_completion(client, operation):
     asset_id, source_order = installed(client)
     changed = invoke(client, 'INT-107', asset_id=asset_id, asset_operation=operation, port_number='9876543210', donor_operator='Example', quantity=2)
@@ -131,3 +132,11 @@ def test_multi_line_completion_and_catalog_changes_do_not_mutate_assets(client):
         db.flush()
         abo_service.complete(db, order)
         assert snapshots == [a.instance_json for a in db.query(Asset).filter(Asset.order_item_id.in_([i.id for i in order.items])).order_by(Asset.id)]
+
+
+def test_number_portability_needs_a_service_with_a_number(client):
+    """Port-in / port-out are for mobile and VoIP services - a broadband service has no number to port (the full MNP
+    cycle on a voice service: test_post_order_scenarios.test_mnp_port_in_and_port_out)."""
+    asset_id, _ = installed(client)
+    refused = invoke(client, 'INT-107', asset_id=asset_id, asset_operation='number_portability', port_number='9876543210', donor_operator='Example')
+    assert refused['status'] == 'failed' and 'no phone number' in refused['rationale'], refused

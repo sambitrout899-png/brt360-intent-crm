@@ -43,15 +43,15 @@ case "$SERVICE" in
   all)        CONTAINERS="" ;;
   training)   CONTAINERS="training training-worker" ;;
   ai-gateway) CONTAINERS="ai-gateway" ;;
-  bim|product|metadata|intent) CONTAINERS="$SERVICE" ;;
+  bim|product|metadata|intent|materials) CONTAINERS="$SERVICE" ;;
   flow)       CONTAINERS="flow flow-worker" ;;
   notification) CONTAINERS="notification notification-worker" ;;
   api)        CONTAINERS="api worker" ;;
   web)        CONTAINERS="web" ;;
-  *) die "SERVICE must be all, training, bim, product, metadata, intent, flow, notification, ai-gateway, api or web (got '$SERVICE')" ;;
+  *) die "SERVICE must be all, training, bim, product, metadata, intent, flow, notification, materials, ai-gateway, api or web (got '$SERVICE')" ;;
 esac
 # the split services' web containers, which must report healthy after a deploy
-HEALTHCHECKED="training bim product metadata intent flow notification ai-gateway"
+HEALTHCHECKED="training bim product metadata intent flow notification materials ai-gateway"
 if [[ -n "$CONTAINERS" ]]; then
   # a migration changes the database every service shares: release everything together then
   new_migrations=""
@@ -76,6 +76,46 @@ if ! grep -qE '^AI_GATEWAY_TOKEN=.+' .env; then
   echo "AI_GATEWAY_TOKEN=$(openssl rand -hex 24)" >> .env
 fi
 
+# Where this install sits in the release path (backend app/governance.py): staging makes and approves customizations,
+# production receives them only by promotion. Written once; an existing line is never changed.
+#   /opt/brt360-staging -> staging, anything else -> production
+# Both installs on this server share one PROMOTION_TOKEN (made by whichever is deployed first); staging learns
+# production's address and production staging's, from each one's CORS_ALLOWED_ORIGINS.
+APP_ENV_FILE="$APP_DIR/backend/.env"
+PROD_ENV_FILE="/opt/brt360/backend/.env"
+STAGE_ENV_FILE="/opt/brt360-staging/backend/.env"
+setting() { grep -E "^$1=.+" "$2" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
+first_origin() { setting CORS_ALLOWED_ORIGINS "$1" | cut -d, -f1; }
+if [[ -f "$APP_ENV_FILE" ]]; then
+  if [[ "$APP_DIR" == *-staging ]]; then WANT_ENV=staging; else WANT_ENV=production; fi
+  CURRENT_ENV="$(setting BRT_ENVIRONMENT "$APP_ENV_FILE")"
+  if [[ -z "$CURRENT_ENV" || "$CURRENT_ENV" == "development" ]]; then  # a server is never "development" (copied from .env.example)
+    step "Marking this install as $WANT_ENV (BRT_ENVIRONMENT in backend/.env)"
+    sed -i '/^BRT_ENVIRONMENT=/d' "$APP_ENV_FILE"
+    echo "BRT_ENVIRONMENT=$WANT_ENV" >> "$APP_ENV_FILE"
+  fi
+  TOKEN="$(setting PROMOTION_TOKEN "$PROD_ENV_FILE")"
+  [[ -n "$TOKEN" ]] || TOKEN="$(setting PROMOTION_TOKEN "$STAGE_ENV_FILE")"
+  [[ -n "$TOKEN" ]] || TOKEN="$(openssl rand -hex 32)"
+  for f in "$PROD_ENV_FILE" "$STAGE_ENV_FILE"; do
+    if [[ -f "$f" && -z "$(setting PROMOTION_TOKEN "$f")" ]]; then
+      step "Sharing the promotion token with $f"
+      sed -i '/^PROMOTION_TOKEN=/d' "$f"
+      echo "PROMOTION_TOKEN=$TOKEN" >> "$f"
+    fi
+  done
+  if [[ -f "$STAGE_ENV_FILE" && -f "$PROD_ENV_FILE" ]]; then
+    if [[ -z "$(setting PROMOTION_TARGET_URL "$STAGE_ENV_FILE")" && -n "$(first_origin "$PROD_ENV_FILE")" ]]; then
+      sed -i '/^PROMOTION_TARGET_URL=/d' "$STAGE_ENV_FILE"
+      echo "PROMOTION_TARGET_URL=$(first_origin "$PROD_ENV_FILE")" >> "$STAGE_ENV_FILE"
+    fi
+    if [[ -z "$(setting STAGING_URL "$PROD_ENV_FILE")" && -n "$(first_origin "$STAGE_ENV_FILE")" ]]; then
+      sed -i '/^STAGING_URL=/d' "$PROD_ENV_FILE"
+      echo "STAGING_URL=$(first_origin "$STAGE_ENV_FILE")" >> "$PROD_ENV_FILE"
+    fi
+  fi
+fi
+
 # ---------- 1. backups ----------
 step "Backing up the database -> $COMPOSE_DIR/backups/pre-deploy-$STAMP.dump"
 mkdir -p backups "$BACKUP"
@@ -91,7 +131,7 @@ failed() {
   printf '\n\033[31mDEPLOY FAILED at line %s.\033[0m\n' "$1" >&2
   cat >&2 <<EOF
 To roll back:
-  cd $COMPOSE_DIR && docker compose stop ${CONTAINERS:-api worker web training training-worker bim product metadata intent flow flow-worker notification notification-worker ai-gateway}
+  cd $COMPOSE_DIR && docker compose stop ${CONTAINERS:-api worker web training training-worker bim product metadata intent flow flow-worker notification notification-worker materials ai-gateway}
   tar -xzf $BACKUP/code.tar.gz -C $APP_DIR
   # only if a migration changed the database:
   docker compose exec -T postgres pg_restore -U brt360 -d brt360 --clean --if-exists < backups/pre-deploy-$STAMP.dump

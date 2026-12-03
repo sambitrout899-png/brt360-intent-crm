@@ -606,10 +606,11 @@ def test_wfa_009_unsubscribe_stops_reminders_not_invitations(client):
 def test_org_004_import_validates_every_row(client):
     licensed(client)
     location(client, "HYD")
-    csv_text = "name,email,phone,location,roles\nA One,a1@x.test,1,HYD,participant\n,bad,2,,\nB Two,b2@x.test,3,NOPE,\nC,a1@x.test,4,,\nD,d@x.test,,,hr\n"
+    csv_text = "name,email,phone,location,roles\nA One,a1@x.test,98450 12301,HYD,participant\n,bad,2,,\nB Two,b2@x.test,3,NOPE,\nC,a1@x.test,4,,\nD,d@x.test,,,hr\nE Five,e5@x.test,12,,\n"
     dry = client.post("/api/training/people/import", json={"csv": csv_text}).json()
     assert dry["valid"] == 1 and dry["created"] == 0
-    assert [r["ok"] for r in dry["rows"]] == [True, False, False, False, False]
+    assert [r["ok"] for r in dry["rows"]] == [True, False, False, False, False, False]
+    assert any("phone" in e for e in dry["rows"][5]["errors"]), dry["rows"][5]  # a phone number of 2 digits
     real = client.post("/api/training/people/import", json={"csv": csv_text, "commit": True}).json()
     assert real["created"] == 1
     again = client.post("/api/training/people/import", json={"csv": csv_text, "commit": True}).json()

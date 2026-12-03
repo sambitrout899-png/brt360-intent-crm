@@ -27,7 +27,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.intent_engine import abo_intents, b2c_intents, comm_intents, config_intents, om_intents, fulfillment_intents, inventory_intents, mobile_intents, bulk_intents, record_intents, quote_intents, sto_intents, understanding
+from app.intent_engine import abo_intents, b2c_intents, comm_intents, config_intents, om_intents, fulfillment_intents, inventory_intents, mobile_intents, bulk_intents, record_intents, quote_intents, sto_intents, catalog_intents, svcops_intents, revision_intents, material_intents, performance_intents, understanding
 
 SUPPORTED_INTENTS = (
     "INT-01", "INT-02", "INT-03",
@@ -47,7 +47,8 @@ SUPPORTED_INTENTS = (
     "INT-62", "INT-63", "INT-64", "INT-65", "INT-66", "INT-67", "INT-68", "INT-69", "INT-70", "INT-71",
     # Communications - see comm_intents.py; configuration - config_intents.py; B2C direct order - b2c_intents.py
 ) + comm_intents.CODES + config_intents.CODES + b2c_intents.CODES + sto_intents.CODES + abo_intents.CODES + quote_intents.CODES + fulfillment_intents.CODES \
-    + inventory_intents.CODES + mobile_intents.CODES + bulk_intents.CODES + record_intents.CODES
+    + inventory_intents.CODES + mobile_intents.CODES + bulk_intents.CODES + record_intents.CODES + catalog_intents.CODES + svcops_intents.CODES + revision_intents.CODES \
+    + material_intents.CODES + performance_intents.CODES
 
 _SYSTEM_PROMPT = """You are the NLU classifier for BRT 360, a telecom Intent CRM.
 
@@ -297,6 +298,11 @@ INTENT_LABELS.update(inventory_intents.LABELS)
 INTENT_LABELS.update(mobile_intents.LABELS)
 INTENT_LABELS.update(bulk_intents.LABELS)
 INTENT_LABELS.update(record_intents.LABELS)
+INTENT_LABELS.update(catalog_intents.LABELS)
+INTENT_LABELS.update(svcops_intents.LABELS)
+INTENT_LABELS.update(revision_intents.LABELS)
+INTENT_LABELS.update(material_intents.LABELS)
+INTENT_LABELS.update(performance_intents.LABELS)
 
 # The Sales-to-Order / B2C steps added after the intent model was trained
 # (INT-35..41). They are recognised by these phrase rules before any model
@@ -306,7 +312,8 @@ INTENT_LABELS.update(record_intents.LABELS)
 NEW_PROCESS_INTENTS = ("INT-35", "INT-36", "INT-37", "INT-38", "INT-39", "INT-40", "INT-41", "INT-42", "INT-43", "INT-44", "INT-45", "INT-46",
                        "INT-47", "INT-48", "INT-49", "INT-50") + om_intents.CODES + comm_intents.CODES + config_intents.CODES + b2c_intents.CODES \
     + sto_intents.CODES + abo_intents.CODES + quote_intents.CODES + fulfillment_intents.CODES + inventory_intents.CODES \
-    + mobile_intents.CODES + bulk_intents.CODES + record_intents.CODES
+    + mobile_intents.CODES + bulk_intents.CODES + record_intents.CODES + catalog_intents.CODES + svcops_intents.CODES + revision_intents.CODES \
+    + material_intents.CODES + performance_intents.CODES
 # Each pattern needs its words together ("attach the PO", "send ... to
 # Presales") so a sentence about something else that merely mentions a PO
 # or an account is never taken for one of these steps.
@@ -359,6 +366,16 @@ _PROCESS_RULES = mobile_intents.RULES + _PROCESS_RULES
 _PROCESS_RULES = bulk_intents.RULES + _PROCESS_RULES
 # Record types - "design a record type: ..." (a record of one is found by record_step, which knows the tenant's types).
 _PROCESS_RULES = record_intents.RULES + _PROCESS_RULES
+# The Product Master - "publish the catalog", "submit Home Fiber 300 for review", "map X to Internet Access".
+_PROCESS_RULES = catalog_intents.RULES + _PROCESS_RULES
+# Service Management - "BLR-EX-01 is down", "schedule maintenance on ... 02:00 to 04:00", "resolve INC-000012", "notify the customers of INC-3".
+_PROCESS_RULES = svcops_intents.RULES + _PROCESS_RULES
+# Order revisions - "withdraw REV-4", "order 12: VLAN ID 340 instead of 120" (quote revisions are INT-30).
+_PROCESS_RULES = revision_intents.RULES + _PROCESS_RULES
+# Material Management - "reserve the materials for order 12", "receive PO-000004", "raise a purchase requisition for 100 ONT-GPON".
+_PROCESS_RULES = material_intents.RULES + _PROCESS_RULES
+# Performance & Incentives - "compute the performance index for Sales West", "approve INC-000012", "pay out the incentives".
+_PROCESS_RULES = performance_intents.RULES + _PROCESS_RULES
 _ENTITY_OF_ID = {"party_id": "party", "lead_id": "lead", "opportunity_id": "opportunity", "quote_id": "quote", "order_id": "order"}
 
 
@@ -378,11 +395,12 @@ def _process_step(text: str, context: dict[str, Any] | None) -> ClassificationRe
 
     if code in om_intents.CODES or code in comm_intents.CODES or code in config_intents.CODES or code in b2c_intents.CODES \
             or code in sto_intents.CODES or code in abo_intents.CODES or code in quote_intents.CODES or code in fulfillment_intents.CODES \
-            or code in inventory_intents.CODES or code in mobile_intents.CODES or code in bulk_intents.CODES or code in record_intents.CODES:
-        mod = (om_intents if code in om_intents.CODES else comm_intents if code in comm_intents.CODES
+            or code in inventory_intents.CODES or code in mobile_intents.CODES or code in bulk_intents.CODES or code in record_intents.CODES or code in catalog_intents.CODES or code in svcops_intents.CODES or code in revision_intents.CODES \
+            or code in material_intents.CODES or code in performance_intents.CODES:
+        mod = (performance_intents if code in performance_intents.CODES else om_intents if code in om_intents.CODES else comm_intents if code in comm_intents.CODES
                else config_intents if code in config_intents.CODES else sto_intents if code in sto_intents.CODES
                else abo_intents if code in abo_intents.CODES else quote_intents if code in quote_intents.CODES else fulfillment_intents if code in fulfillment_intents.CODES
-               else inventory_intents if code in inventory_intents.CODES else mobile_intents if code in mobile_intents.CODES else bulk_intents if code in bulk_intents.CODES else record_intents if code in record_intents.CODES else b2c_intents)
+               else inventory_intents if code in inventory_intents.CODES else mobile_intents if code in mobile_intents.CODES else bulk_intents if code in bulk_intents.CODES else record_intents if code in record_intents.CODES else catalog_intents if code in catalog_intents.CODES else svcops_intents if code in svcops_intents.CODES else revision_intents if code in revision_intents.CODES else material_intents if code in material_intents.CODES else b2c_intents)
         entities.update(mod.extract(code, text, fields, loose))
         required = mod.REQUIRED[code]
         if context and context.get("entity_id"):
@@ -837,9 +855,14 @@ _SHORT_TAIL = (
 )
 
 
+# picked on the form, never understood from what the user wrote - not worth the model's context
+_FORM_ONLY = {"service_account_party_id", "billing_account_party_id", "billing_profile_id"}
+
+
 def _block(entry: dict[str, Any]) -> str:
     """An intent the hand-written prompt doesn't describe, in the same shape."""
-    fields = ", ".join(f"{f['key']} ({f.get('type') or 'text'}{'' if f.get('required') else ', optional'})" for f in entry.get("fields") or [])
+    fields = ", ".join(f"{f['key']} ({f.get('type') or 'text'}{'' if f.get('required') else ', optional'})"
+                       for f in entry.get("fields") or [] if f["key"] not in _FORM_ONLY)
     examples = "; ".join([*(entry.get("examples") or []), *(entry.get("phrases") or [])][:3])
     return (f'{entry["code"]} "{entry["label"]}" - {(entry.get("description") or "").rstrip(".")}. '
             f'Entities: {fields or "none"}.' + (f" Examples: {examples}." if examples else ""))
@@ -1175,6 +1198,12 @@ def _keyword_chain(
         entities.update({k: fields[k] for k in ("decision", "notes") if fields.get(k)})
         confidence = 0.85 if entities["opportunity_id"] else 0.4
         return ClassificationResult("INT-18", entities, confidence, "Matched keyword 'feasibility' + parsed fields")
+    # "check feasibility for Beta Networks" - the opportunity comes from the customer named (the agent's goal planner)
+    if re.search(r"\b(?:check|run|do|assess|confirm)\w*\s+(?:the\s+)?feasibility\b|\bfeasibility\s+(?:check|assessment|study)\b", lowered) \
+            and not re.search(r"\b(?:sync|refresh|import|types?)\b", lowered):
+        entities = {"opportunity_id": None}
+        entities.update({k: fields[k] for k in ("decision", "notes", "address") if fields.get(k)})
+        return ClassificationResult("INT-18", entities, 0.8, "Matched 'check feasibility'")
 
     if "qualify" in lowered:
         entities = {
@@ -1185,6 +1214,14 @@ def _keyword_chain(
         confidence = 0.9 if entities["company_name"] else 0.4
         return ClassificationResult("INT-04", entities, confidence, "Matched keyword 'qualify' + parsed fields")
 
+    # "Configure Fiber 500 for Gamma Telecom" - configuring the product (INT-37), not quoting it: quoting is said as such
+    m = re.match(r"\s*(?:please\s+)?configure\s+(?:the\s+)?(?!.*\b(?:quote|quotation|price|pricing)\b)(.+?)(?:\s+(?:for|on|to|of)\s+.+)?\s*$", text or "", re.I)
+    if m and "opportunity_id" not in fields and not re.search(r"\b(?:page|field|form|layout|approval|flow|rule|product\s+model|catalog)\b", lowered):
+        offering = m.group(1).strip(" .,'\"")
+        # "configure the default configuration", "configure it" - the product already on the opportunity
+        offering = "" if offering.lower() in ("it", "this", "the product", "product", "them") or re.match(
+            r"(?:the\s+)?(?:default|standard|basic|usual|recommended)\b|.*\bconfiguration\b", offering, re.I) else offering
+        return ClassificationResult("INT-37", {"offering_name": offering} if offering else {}, 0.8, "Matched 'configure <product>'")
     if "configure" in lowered:
         entities = {
             "opportunity_id": _as_int(fields, "opportunity_id"),

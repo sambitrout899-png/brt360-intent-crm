@@ -35,6 +35,7 @@ from __future__ import annotations
 import calendar
 import datetime as dt
 import hashlib
+import json
 import re
 import secrets
 from typing import Any
@@ -167,7 +168,61 @@ def product_kind(db: Session, tenant_id: int, offering) -> str | None:
                                                                             ProductSpecification.name.in_(names or [""]))}
     if "mobile" in lines:
         return "plan"
-    return next((MOBILE_PRODUCT_LINES[l] for l in ("roaming", "mobile_vas", "mobile_addon") if l in lines), None)
+    kind = next((MOBILE_PRODUCT_LINES[l] for l in ("roaming", "mobile_vas", "mobile_addon") if l in lines), None)
+    if kind is None and not (lines & _INSTALLED_LINES) and looks_mobile(db, tenant_id, offering, names):
+        return "plan"
+    return kind
+
+
+# A plan made in the Product Modeller may sit on no "mobile" product line - it is still a mobile plan when its name or
+# its parts say so (Postpaid 599, Prepaid Unlimited, Mobile Family, eSIM plan) or its attributes are a mobile plan's
+# (SIM type, voice minutes, SMS, validity) - and nothing about it is installed (fibre, broadband, router, 5G home ...).
+_INSTALLED_LINES = {"connectivity", "voip", "fwa", "fixed_wireless", "wireless"}
+_MOBILE_WORDS = re.compile(r"(?<![a-z0-9])(?:mobile|prepaid|pre-paid|postpaid|post-paid|sim|e-?sim|cellular|talk\s*time|recharge|"
+                           r"unlimited\s+calls|calls?\s*\+\s*data|mnp)(?![a-z0-9])", re.I)
+_INSTALLED_WORDS = re.compile(r"(?<![a-z0-9])(?:fib(?:er|re)|ftth|fttx|fttb|broadband|dsl|adsl|vdsl|leased|landline|wi-?fi|router|ont|cpe|"
+                              r"cable|dia|mpls|sd-?wan|ethernet|voip|sip|5g\s+home|4g\s+home|home\s+internet|fwa|air\s*fib(?:er|re)|"
+                              r"fixed[\s-]*wireless|installation)(?![a-z0-9])", re.I)
+_MOBILE_ATTRS = {"simtype", "voiceminutes", "voice", "minutes", "sms", "smsallowance", "validity", "validitydays", "talktime",
+                 "dataallowance", "roaming"}
+
+
+def looks_mobile(db: Session, tenant_id: int, offering, parts: list[str] | None = None) -> bool:
+    """A mobile plan by what it says about itself: its name or parts (mobile / prepaid / postpaid / SIM ...) or its
+    attributes (SIM type, voice minutes, SMS, validity) - never one that names anything installed."""
+    if offering is None:
+        return False
+    texts = [offering.name or "", *(parts or [])]
+    if any(_INSTALLED_WORDS.search(t) for t in texts):
+        return False
+    if any(_MOBILE_WORDS.search(t) for t in texts):
+        return True
+    from app.crm_core import product_config_service as pc
+
+    try:
+        keys = {re.sub(r"[^a-z]", "", str(a.get("name") or "").lower()) for a in pc.schema(db, tenant_id, offering.name).get("attributes", [])}
+    except (ValueError, LookupError):
+        return False
+    hits = keys & _MOBILE_ATTRS
+    return "simtype" in hits or len(hits) >= 2  # a SIM type, or two of the allowances a plan gives
+
+
+def site_free(db: Session, tenant_id: int, names: Any) -> bool:
+    """True when every product named is a mobile one (plan, pack, add-on, roaming): nothing is installed, so the lead to
+    activation journey asks for no installation / site address and no installation details. False with no product yet,
+    or with one that is installed. Names that are no product (equipment typed in) don't decide it."""
+    if isinstance(names, str):
+        names = [n for n in names.split(",")]
+    known = [o for o in (offering_of(db, tenant_id, n) for n in names or []) if o is not None]
+    return bool(known) and all(product_kind(db, tenant_id, o) for o in known)
+
+
+def opportunity_site_free(db: Session, tenant_id: int, opportunity) -> bool:
+    """site_free for what an opportunity sells - its product, else the lead's."""
+    if opportunity is None:
+        return False
+    lead = getattr(opportunity, "lead", None)
+    return site_free(db, tenant_id, [opportunity.offering_name or (lead.interested_offering_name if lead is not None else None) or ""])
 
 
 def profile(db: Session, tenant_id: int, offering_name: Any, configuration: dict[str, Any] | None = None,
@@ -371,6 +426,12 @@ def _bar(line: MbLine, name: str, on: bool = True) -> bool:
 def _event(db: Session, line: MbLine, action: str, summary: str, **detail: Any) -> None:
     db.add(MbLineEvent(tenant_id=line.tenant_id, line_id=line.id, action=action, summary=summary[:400],
                        detail={k: v for k, v in detail.items() if isinstance(v, (str, int, float, bool, list, dict)) or v is None}))
+    from app.integration import network_activation_adapter
+
+    if action in network_activation_adapter.LINE_CHANGES and line.msisdn:
+        # the change reaches the network: HSS / SM-DP+ / PCF / OCS, each exchange in the Integration Hub's log
+        network_activation_adapter.line_change(action, line.msisdn, {"plan": line.plan, "status": line.status, **detail},
+                                               db=db, tenant_id=line.tenant_id, source=f"Line {line.msisdn} · {action.replace('_', ' ')}")
 
 
 def _wallet(db: Session, line: MbLine, kind: str, amount: float, method: str = "", reference: str = "", partner_id: int | None = None) -> MbWalletTxn:
@@ -538,6 +599,112 @@ def _free_in_range(db: Session, tenant_id: int, rng: tuple[int, int], skip: set[
     return None
 
 
+# ------------------------------------------------------------------ vanity (fancy / golden) numbers
+
+VANITY_TIERS = ("platinum", "gold", "silver")
+_DEFAULT_VANITY_PRICES = {"platinum": 25000.0, "gold": 5000.0, "silver": 1000.0}
+
+
+def _trailing_same(d: str) -> int:
+    n = 1
+    while n < len(d) and d[-n - 1] == d[-1]:
+        n += 1
+    return n
+
+
+def _sequence(s: str) -> bool:
+    if len(s) < 3:
+        return False
+    steps = {int(b) - int(a) for a, b in zip(s, s[1:])}
+    return steps in ({1}, {-1})
+
+
+def number_class(msisdn: str) -> dict[str, str]:
+    """How memorable a number is - its vanity tier and why: platinum (the last 5+ digits the same - 99999; the last
+    6 a run - 123456), gold (4 the same - 7777; the last 4 a run - 6789; a repeated pair / triple - 454545, 786786),
+    silver (a mirror - 123321; 3 the same - 000; two pairs - 7788; a repeated pair - 4545), else standard."""
+    d = re.sub(r"\D", "", str(msisdn or ""))
+    if len(d) < 6:
+        return {"tier": "standard", "pattern": ""}
+    tail, same = d[-6:], _trailing_same(d)
+    if same >= 5:
+        return {"tier": "platinum", "pattern": f"ends in {d[-same:]}"}
+    if _sequence(tail):
+        return {"tier": "platinum", "pattern": f"run {tail}"}
+    if same == 4:
+        return {"tier": "gold", "pattern": f"ends in {d[-4:]}"}
+    if _sequence(d[-4:]):
+        return {"tier": "gold", "pattern": f"run {d[-4:]}"}
+    if tail[:2] * 3 == tail or tail[:3] * 2 == tail:
+        return {"tier": "gold", "pattern": f"repeats {tail}"}
+    if tail == tail[::-1]:
+        return {"tier": "silver", "pattern": f"mirror {tail}"}
+    if same == 3:
+        return {"tier": "silver", "pattern": f"ends in {d[-3:]}"}
+    last4 = d[-4:]
+    if last4[0] == last4[1] and last4[2] == last4[3]:
+        return {"tier": "silver", "pattern": f"pairs {last4}"}
+    if last4[:2] == last4[2:]:
+        return {"tier": "silver", "pattern": f"repeats {last4}"}
+    return {"tier": "standard", "pattern": ""}
+
+
+def vanity_price(db: Session, tenant_id: int, tier: str) -> float:
+    prices = {**_DEFAULT_VANITY_PRICES, **(settings(db, tenant_id).get("vanity_prices") or {})}
+    return float(prices.get(tier) or 0) if tier in VANITY_TIERS else 0.0
+
+
+def number_choices(db: Session, tenant_id: int, search: str = "", per_tier: int = 6, standard: int = 12,
+                   held: set[str] | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Free numbers to choose from for a new line, split into vanity (by tier, with its one-time charge) and standard
+    (free of charge): from Inventory's phone-number pools, else the tenant's number range. search: digits the number
+    must contain (e.g. 786, 9999). held: numbers already picked on other open orders."""
+    digits = re.sub(r"\D", "", str(search or ""))
+    blocked = _blocked_numbers(db, tenant_id) | (held or set())
+    scan = 200_000 if digits else 20_000
+    found = inv.free_values(db, tenant_id, "phone_number", limit=scan, scan=scan)
+    if found:
+        candidates = (str(f["value"]) for f in found)
+    else:
+        rng = _parse_range(settings(db, tenant_id)["number_range"])
+        if rng is None:
+            return {"vanity": [], "standard": []}
+        width = len(str(rng[0]))
+        candidates = (str(n).zfill(width) for n in range(rng[0], min(rng[1], rng[0] + scan) + 1))
+    tiers: dict[str, list[dict[str, Any]]] = {t: [] for t in (*VANITY_TIERS, "standard")}
+    for value in candidates:
+        if value in blocked or norm_msisdn(value) in blocked or (digits and digits not in norm_msisdn(value)):
+            continue
+        cls = number_class(value)
+        bucket = tiers[cls["tier"]]
+        if len(bucket) >= (standard if cls["tier"] == "standard" else per_tier):
+            if all(len(tiers[t]) >= per_tier for t in VANITY_TIERS) and len(tiers["standard"]) >= standard:
+                break
+            continue
+        bucket.append({"value": value, "tier": cls["tier"], "pattern": cls["pattern"], "price": vanity_price(db, tenant_id, cls["tier"])})
+    return {"vanity": [n for t in VANITY_TIERS for n in tiers[t]], "standard": tiers["standard"]}
+
+
+def free_numbers(db: Session, tenant_id: int, limit: int = 12) -> list[dict[str, Any]]:
+    """Numbers that can be picked for a new line: Inventory's phone-number pools, else the tenant's number range."""
+    found = inv.free_values(db, tenant_id, "phone_number", limit)
+    if found:
+        return found
+    rng = _parse_range(settings(db, tenant_id)["number_range"])
+    if rng is None:
+        return []
+    blocked = _blocked_numbers(db, tenant_id)
+    width = len(str(rng[0]))
+    out = []
+    for n in range(rng[0], min(rng[1], rng[0] + len(blocked) + limit * 4) + 1):
+        value = str(n).zfill(width)
+        if value not in blocked:
+            out.append({"value": value, "pool": "number range"})
+            if len(out) >= limit:
+                break
+    return out
+
+
 def _number(db: Session, tenant_id: int, party_id: int, partner: MbPartner | None, given: str, reference: str, skip: set[str]) -> str:
     if given:
         msisdn = norm_msisdn(given)
@@ -693,6 +860,8 @@ def _activate_line(db: Session, tenant_id: int, party: Party, prof: dict[str, An
         iccid, imsi, code = held_sim.identifier, str(inv._j(held_sim.attributes_json, {}).get("imsi") or ""), ""
     else:
         iccid, imsi, code = _sim(db, tenant_id, party.id, sim_type, str(req.get("iccid") or ""), reference, pending_ok=order_item_id is not None)
+    if iccid and not imsi:  # a SIM not kept in Inventory (typed in) or an eSIM: the HSS allocates its IMSI under the operator's MCC+MNC
+        imsi = f"{s['imsi_prefix']}{secrets.randbelow(10 ** 10):010d}"[:15]
     postpaid = prof["payment_type"] == "postpaid"
     limit = _r(req["credit_limit"] if req.get("credit_limit") not in (None, "") else s["credit_limit_default"]) if postpaid else 0.0
     line = MbLine(tenant_id=tenant_id, party_id=party.id, partner_id=partner.id if partner else None, order_id=order_id, order_item_id=order_item_id,
@@ -761,8 +930,10 @@ def activate(db: Session, tenant_id: int, e: dict[str, Any]) -> dict[str, Any]:
     base, _ = pc.base_price(db, tenant_id, price_list, offering, 1)
     configured = pc.configure(db, tenant_id, offering.name, e.get("pricing_attributes") or {}, e.get("technical_attributes") or {}, base,
                               party=party, price_list=price_list)
-    billing = order_adapter.get_or_create_billing_account(db, tenant_id, party.id)
-    service_account = account_service.get_or_create_service_account(db, tenant_id, billing.id, f"{offering.name} Service")
+    from app.crm_core import account_hierarchy
+
+    accounts = account_hierarchy.resolve(db, tenant_id, party, e, f"{offering.name} Service")
+    billing, service_account = accounts.billing_account, accounts.service_account
     orders, codes, made = [], {}, []
     taken: list[str] = []
     for i in range(quantity):
@@ -812,22 +983,36 @@ def _dumps(value: Any) -> str:
 
 
 def _fulfil(db: Session, tenant_id: int, order, plan: str) -> None:
-    """A fulfilment pattern designed for this plan (it lists the product) runs the order; otherwise the
-    mobile activation fulfils it at once - a mobile line needs no field work."""
+    """An active fulfilment plan that fits the order runs it through COM / SOM / TOM - one designed for this plan
+    (it lists the product) or one for mobile orders (the out-of-the-box Mobile - prepaid / postpaid: number and SIM,
+    network activation, no field work) - so it shows in the order monitor like every other order. With none, the
+    mobile activation fulfils it at once."""
     from app.crm_core import abo_service
     from app.orchestration import fulfillment_engine
 
     pattern = fulfillment_engine.matching_pattern(db, tenant_id, order)
     named = pattern is not None and cs._key(plan) in {cs._key(p) for p in (pattern.products or "").split(",")}
-    if named:
+    if named or (pattern is not None and pattern.service_type == "mobile"):
         f_order = fulfillment_engine.receive(db, tenant_id, order, pattern=pattern)
         fulfillment_engine.advance(db, f_order)
+        # a line that can't be given out now (number in use or quarantined, SIM taken ...) is refused, as the
+        # direct activation refuses it - not left as a fallout of an order the customer never got
+        failed = fulfillment_engine.failed_tasks(db, f_order)
+        if failed:
+            raise ValueError(failed[0].note or f"Activation failed at {failed[0].label}")
         return
     from app.integration import network_activation_adapter, orchestration_adapter
 
     orchestration_adapter.submit_order_for_orchestration(order.id)
-    network_activation_adapter.activate_connection(order.items[0].id)
+    trace = {"db": db, "tenant_id": tenant_id, "source": f"Order {order.id} · mobile activation"}
+    network_activation_adapter.activate_connection(order.items[0].id, **trace)
     abo_service.complete(db, order)
+    # no fulfilment plan ran the elements: the subscriber is provisioned on each one here, as the plan's steps would
+    for line in db.query(MbLine).filter(MbLine.order_id == order.id).all():
+        for element in network_activation_adapter.MOBILE_ELEMENTS:
+            if element == "smdp" and line.sim_type != "esim":
+                continue
+            network_activation_adapter.provision(element, {"msisdn": line.msisdn, "iccid": line.iccid, "imsi": line.imsi, "plan": line.plan}, **trace)
     from app.crm_core import om_service
 
     om_service.order_detail(db, tenant_id, order).om_status = "fulfilled"  # the Order Module sees it done too
@@ -855,6 +1040,7 @@ def on_asset_installed(db: Session, order, item, asset, data: dict[str, Any]) ->
             taken.append(line.msisdn)
             if code:
                 _event(db, line, "esim_code", "eSIM activation code issued", code=code)
+        stamp_asset(db, asset)
         return
     targets = [l for l in db.query(MbLine).filter(MbLine.order_id == order.id, MbLine.status != "terminated").order_by(MbLine.id)]
     if not targets:
@@ -864,6 +1050,37 @@ def on_asset_installed(db: Session, order, item, asset, data: dict[str, Any]) ->
         paid = "asset" if line.payment_type == "postpaid" else _charge(db, order.tenant_id, line, prof["price"], prof["name"])
         _add_pack(db, line, prof, paid)
         _event(db, line, "pack_added", f"Added {prof['name']} (order {order.id})")
+
+
+def stamp_asset(db: Session, asset) -> None:
+    """The installed asset shows what its mobile line runs on - the number (MSISDN), the SIM (ICCID), its IMSI and the
+    SIM type (and the vanity class of the number): kept in the asset's attributes and its instance, beside the plan's
+    configuration. Several lines on one asset (an SME's) are listed together."""
+    lines = db.query(MbLine).filter(MbLine.asset_id == asset.id, MbLine.status != "terminated").order_by(MbLine.id).all()
+    if not lines:
+        return
+    join = lambda key: ", ".join(str(getattr(l, key) or "") for l in lines if getattr(l, key))  # noqa: E731
+    mobile = {"MSISDN": join("msisdn"), "ICCID": join("iccid") or "waiting for a SIM", "IMSI": join("imsi"),
+              "SIM type": "eSIM" if all(l.sim_type == "esim" for l in lines) else "Physical SIM"}
+    tiers = {number_class(l.msisdn)["tier"] for l in lines}
+    mobile["Number class"] = ", ".join(sorted(t.capitalize() for t in tiers))
+    mobile = {k: v for k, v in mobile.items() if v}
+    attrs = json.loads(asset.attributes or "{}")
+    attrs.update(mobile)
+    asset.attributes = json.dumps(attrs)
+    instance = json.loads(asset.instance_json or "{}")
+    instance["mobile_line"] = mobile
+    asset.instance_json = json.dumps(instance)
+    db.flush()
+
+
+def _restamp(db: Session, line: MbLine) -> None:
+    """A SIM swap or a number change: the line's asset shows the new SIM / number."""
+    from app.models.fulfillment import Asset
+
+    asset = db.get(Asset, line.asset_id) if line.asset_id else None
+    if asset is not None:
+        stamp_asset(db, asset)
 
 
 def wallet_paid(db: Session, row: Any) -> bool:
@@ -1339,6 +1556,7 @@ def swap_sim(db: Session, tenant_id: int, e: dict[str, Any]) -> dict[str, Any]:
     _event(db, line, "sim_swapped", f"First SIM {iccid} ({sim_type}) - the line is active" if first else
            f"SIM {old} -> {iccid} ({reason}, {sim_type}); international and premium blocked until {line.swap_cooldown_until:%Y-%m-%d %H:%M}")
     db.flush()
+    _restamp(db, line)
     return {"line_id": line.id, "msisdn": line.msisdn, "old_iccid": old, "iccid": iccid, "sim_type": sim_type, "fee": fee, "paid_from": paid,
             "status": line.status, "cooldown_until": line.swap_cooldown_until.isoformat() if line.swap_cooldown_until else None,
             **({"esim_activation_code": code} if code else {})}
@@ -1359,6 +1577,7 @@ def change_number(db: Session, tenant_id: int, e: dict[str, Any]) -> dict[str, A
     line.msisdn = new
     _event(db, line, "number_changed", f"Number {old} -> {new}; {old} is quarantined until {until}" + (f" ({e['reason']})" if e.get("reason") else ""))
     db.flush()
+    _restamp(db, line)
     return {"line_id": line.id, "msisdn": new, "old_msisdn": old, "quarantined_until": until, "fee": fee, "paid_from": paid}
 
 

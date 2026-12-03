@@ -180,6 +180,8 @@ class OpportunityConfig(Base):
     price_list_id: Mapped[int | None] = mapped_column(ForeignKey("price_lists.id"), nullable=True)
     # Technical attributes captured while selling (e.g. by Presales) - they flow to the order
     technical_attributes_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The service duration the customer asked for, in months (Configure the product) - its quotes start from it
+    service_term_months: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     opportunity: Mapped[Opportunity] = relationship(back_populates="config")
 

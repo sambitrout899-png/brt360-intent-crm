@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -149,8 +150,82 @@ def asset_label(db: Session, asset: Asset | None) -> str:
 
 
 def assets_of_party(db: Session, tenant_id: int, party_id: int) -> list[Asset]:
+    """The customer's own services that are still in use (decommissioned ones can't have a fault)."""
     from app.crm_core import abo_service
-    return sorted(abo_service.customer_assets(db, tenant_id, party_id), key=lambda a: a.id)
+    return sorted((a for a in abo_service.customer_assets(db, tenant_id, party_id) if a.status != AssetStatus.decommissioned),
+                  key=lambda a: a.id)
+
+
+def is_mobile_asset(db: Session, tenant_id: int, asset: Asset | None) -> bool:
+    """A mobile plan / SIM service: nothing is installed at the customer's site, so no technician can fix it."""
+    if asset is None:
+        return False
+    from app.crm_core import comm_mobile
+    return comm_mobile.site_free(db, tenant_id, [product_of(db, asset)])
+
+
+_MOBILE_HINTS = re.compile(r"\b(mobile|e?sim|postpaid|prepaid|signal|coverage|roaming|sms|recharge|msisdn|4g|volte|cellular|phone network)\b")
+_FIXED_HINTS = re.compile(r"\b(fib(er|re)|broadband|router|wi-?fi|landline|ont|cable|ftth|installation|leased line|modem)\b")
+
+
+def match_asset(db: Session, tenant_id: int, party_id: int | None, description: str) -> tuple[Asset | None, bool | None]:
+    """The customer's service a complaint is about: (the asset when it is clear which one, mobile?) -
+    from the customer's own services only. A customer with one service -> that one; with several, the words
+    of the complaint (a mobile number, a product name, mobile / broadband words) narrow it down."""
+    if not party_id:
+        return None, None
+    assets = assets_of_party(db, tenant_id, party_id)
+    if not assets:
+        return None, None
+    text = f" {(description or '').lower()} "
+    kinds = {a.id: is_mobile_asset(db, tenant_id, a) for a in assets}
+    named = [a for a in assets if (a.identifier and len(a.identifier) > 3 and a.identifier.lower() in text)
+             or (product_of(db, a) and product_of(db, a).lower() in text)]
+    if len(named) == 1:
+        return named[0], kinds[named[0].id]
+    pool = assets
+    if _MOBILE_HINTS.search(text) and not _FIXED_HINTS.search(text):
+        pool = [a for a in assets if kinds[a.id]] or assets
+    elif _FIXED_HINTS.search(text):
+        pool = [a for a in assets if not kinds[a.id]] or assets
+    pool_kinds = {kinds[a.id] for a in pool}
+    kind = pool_kinds.pop() if len(pool_kinds) == 1 else None
+    return (pool[0] if len(pool) == 1 else None), kind
+
+
+def ticket_is_mobile(db: Session, tenant_id: int, ticket: TroubleTicket) -> bool:
+    """The complaint is about a mobile service: its linked asset is a mobile one, or it was classified mobile,
+    or (no asset picked yet) every service the customer has is mobile."""
+    detail = db.query(FsRequestDetail).filter(FsRequestDetail.ticket_id == ticket.id).first()
+    asset = db.get(Asset, detail.asset_id) if detail and detail.asset_id else None
+    if asset is not None:
+        return is_mobile_asset(db, tenant_id, asset)
+    if ticket.product_line == "mobile":
+        return True
+    return match_asset(db, tenant_id, ticket.party_id, ticket.description or "")[1] is True
+
+
+MOBILE_NO_DISPATCH = ("This complaint is about a mobile service - nothing is installed at the customer's site, so no technician "
+                      "is sent. Fix it remotely: check usage and the line, swap the SIM, or resolve the ticket.")
+
+
+def link_service(db: Session, tenant_id: int, ticket: TroubleTicket, asset_id: int | None = None) -> None:
+    """Tie a new complaint to the customer's service it is about (asset_id given, or the clear match) and
+    set its product line from that service - so a mobile complaint is handled as mobile."""
+    asset = db.get(Asset, asset_id) if asset_id else None
+    mobile = is_mobile_asset(db, tenant_id, asset) if asset else None
+    if asset is None:
+        asset, mobile = match_asset(db, tenant_id, ticket.party_id, ticket.description or "")
+    detail = request_detail(db, tenant_id, ticket)
+    if asset is not None and not detail.asset_id:
+        detail.asset_id = asset.id
+    if mobile is True and ticket.product_line != "mobile":
+        ticket.product_line = "mobile"
+        ticket.category = f"mobile_{ticket.severity}"
+    elif mobile is False and ticket.product_line in ("general", "mobile"):
+        ticket.product_line = "connectivity"
+        ticket.category = f"connectivity_{ticket.severity}"
+    db.flush()
 
 
 def register_asset(db: Session, tenant_id: int, *, party_id: int, product_name: str, serial_number: str = "",
@@ -384,8 +459,11 @@ def skills_of(profile: FsEngineer | None, tech: Technician) -> dict[str, int]:
 
 
 def engineers(db: Session, tenant_id: int, region_id: int | None = None) -> list[tuple[Technician, FsEngineer]]:
+    """The field engineers who may be sent - the people on the roster (crm_core/fs_roster.py), never a retired one."""
+    from app.crm_core import fs_roster
+
     out = []
-    for tech in db.query(Technician).filter(Technician.tenant_id == tenant_id).order_by(Technician.name).all():
+    for tech in fs_roster.active(db, tenant_id).order_by(Technician.name).all():
         profile = engineer_profile(db, tenant_id, tech)
         if region_id and profile.region_id not in (region_id, None) and _key(tech.region) != "all":
             continue
@@ -408,18 +486,18 @@ def engineer_out(db: Session, tech: Technician, profile: FsEngineer) -> dict[str
 
 
 def save_engineer(db: Session, tenant_id: int, technician_id: int | None, data: dict[str, Any]) -> Technician:
-    if technician_id:
-        tech = _own(db, Technician, technician_id, tenant_id, "Engineer")
-    else:
-        name = str(data.get("name") or "").strip()
-        if not name:
-            raise ValueError("The engineer needs a name")
-        tech = Technician(tenant_id=tenant_id, name=name, skills="", region="ALL", status="available")
-        db.add(tech)
-        db.flush()
+    from app.crm_core import fs_roster
+
+    if not technician_id:
+        p = fs_roster.policy(db, tenant_id)
+        holds = " or ".join(x for x in (f"the {', '.join(p['positions'])} position" if p["positions"] else "",
+                                        f"the {', '.join(p['roles'])} role" if p["roles"] else "") if x)
+        raise ValueError(f"Field engineers are people: give the user {holds} (Admin -> Users) and they appear here")
+    tech = _own(db, Technician, technician_id, tenant_id, "Engineer")
+    if tech.status == fs_roster.RETIRED:
+        raise ValueError(f"{tech.name} is no longer a field engineer")
     profile = engineer_profile(db, tenant_id, tech)
-    if data.get("name"):
-        tech.name = str(data["name"]).strip()
+    # the name is the user's own (Admin -> Users); here only the field details change
     if data.get("status") in ("available", "busy"):
         tech.status = data["status"]
     if data.get("skills") is not None:
@@ -678,6 +756,7 @@ def create_request(db: Session, tenant_id: int, *, description: str, party_id: i
     detail.source = source
     detail.asset_id = asset_id
     db.flush()
+    link_service(db, tenant_id, ticket, asset_id)
     return ticket
 
 
@@ -724,6 +803,7 @@ def request_out(db: Session, tenant_id: int, ticket: TroubleTicket, full: bool =
         out["charges"] = charges_out(db, tenant_id, ticket_id=ticket.id)
         out["candidates"] = [entitlement_out(db, e) for e in entitlement_candidates(db, tenant_id, ticket.party_id, out["asset_id"], ticket.product_line)]
         out["customer_assets"] = [{"id": a.id, "label": asset_label(db, a)} for a in assets_of_party(db, tenant_id, ticket.party_id)] if ticket.party_id else []
+        out["mobile"] = ticket_is_mobile(db, tenant_id, ticket)
     return out
 
 
@@ -793,6 +873,8 @@ def create_activity(db: Session, tenant_id: int, *, ticket_id: int | None = None
                     earliest_start: Any = None, due_at: Any = None, region_id: int | None = None, address: str = "",
                     billable: bool | None = None, instructions: str = "", pm_action_id: int | None = None) -> FsActivity:
     ticket = _own(db, TroubleTicket, ticket_id, tenant_id, "Service request") if ticket_id else None
+    if ticket is not None and ticket_is_mobile(db, tenant_id, ticket):
+        raise ValueError(MOBILE_NO_DISPATCH)
     detail = request_detail(db, tenant_id, ticket) if ticket else None
     template = _own(db, FsActivityTemplate, template_id, tenant_id, "Template") if template_id else None
     asset_id = asset_id or (detail.asset_id if detail else None)
@@ -1122,6 +1204,10 @@ def complete(db: Session, tenant_id: int, activity_id: int, resolution_code: str
     tech = assigned_technician(db, wo)
     if tech is None:
         raise ValueError("Assign an engineer first")
+    if wo.kind == "tom" and wo.order_id:
+        from app.crm_core import deal_revision
+
+        deal_revision.guard_close(db, wo)  # a price change found on site is being requoted
     if wo.kind == "tom" and wo.order_id and act.category == "installation":
         from app.crm_core import network_guidance
 
@@ -1367,7 +1453,9 @@ def sample_setup(db: Session, tenant_id: int, timezone: str = "UTC") -> dict[str
     if not db.query(FsInventoryLocation).filter(FsInventoryLocation.tenant_id == tenant_id, FsInventoryLocation.kind == "repair_center").first():
         db.add(FsInventoryLocation(tenant_id=tenant_id, name="Repair Center", kind="repair_center", parent_id=warehouse.id))
         made.append("Repair Center")
-    for tech in db.query(Technician).filter(Technician.tenant_id == tenant_id).all():
+    from app.crm_core import fs_roster
+
+    for tech in fs_roster.active(db, tenant_id).all():  # the real engineers only - no sample ones are made
         profile = engineer_profile(db, tenant_id, tech)
         if profile.region_id is None:
             region = region_by_name(db, tenant_id, tech.region)

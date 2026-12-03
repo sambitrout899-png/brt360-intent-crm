@@ -5,6 +5,7 @@ commitment costs its penalty; a pricelist prices only while it is in effect,
 with volume tiers; a retired product names its replacement."""
 
 import datetime as dt
+from test_post_order_scenarios import _changes_held  # noqa: F401 - change orders stay in flight until INT-108
 import json
 
 from test_offering_order_intent import invoke

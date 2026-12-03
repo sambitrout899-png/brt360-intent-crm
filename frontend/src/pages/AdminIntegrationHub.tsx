@@ -658,7 +658,66 @@ function Webhooks({ targets, operations }: { targets: HubTargets | null; operati
 
 const STATUSES = ["queued", "sending", "processing", "awaiting_reply", "delivered", "replied", "succeeded", "failed", "dead", "timed_out", "cancelled"];
 
-function Messages({ initialStatus }: { initialStatus: string }) {
+type SimSystem = { code: string; name: string; standard: string; what: string; base_url: string; connection_id: number; mode: "on" | "off" | "fail"; calls: number; failed: number };
+const MODES: { id: SimSystem["mode"]; label: string; on: string }[] = [
+  { id: "on", label: "On", on: "bg-emerald-600 text-white" }, { id: "fail", label: "Fail", on: "bg-red-600 text-white" }, { id: "off", label: "Off", on: "bg-slate-600 text-white" },
+];
+
+function Simulated({ goTraffic }: { goTraffic: (s: SimSystem) => void }) {
+  const [rows, setRows] = useState<SimSystem[] | null>(null);
+  const [error, setError] = useState("");
+  const load = useCallback(() => {
+    setError("");
+    setRows(null);
+    hubApi<SimSystem[]>("/simulated")
+      .then((r) => {
+        if (Array.isArray(r)) setRows(r);
+        else { setRows([]); setError("The integration service answered with something unexpected - it may still be on an older release."); }
+      })
+      .catch((e) => { setRows([]); setError(clean(e) || "The simulated systems could not be loaded."); });
+  }, []);
+  useEffect(load, [load]);
+  const set = (code: string, mode: SimSystem["mode"]) =>
+    hubApi<SimSystem>(`/simulated/${code}`, { method: "PUT", body: JSON.stringify({ mode }) }).then((s) => setRows((r) => (r ?? []).map((x) => (x.code === code ? s : x)))).catch((e) => setError(clean(e)));
+  return (
+    <section className="space-y-3">
+      <p className="text-xs text-slate-400">Stand-ins for Billing, the warehouse and the network. Orders talk to them like real systems; every call is in Messages. <b>Fail</b> rehearses fallout.</p>
+      {error && (
+        <p className="flex items-center gap-3 text-sm text-red-300">{error} <button type="button" className={BTN} onClick={load}>Try again</button></p>
+      )}
+      {rows === null && <p className="text-sm text-slate-400">Loading the simulated systems…</p>}
+      {rows !== null && rows.length === 0 && !error && (
+        <p className="flex items-center gap-3 text-sm text-slate-400">No simulated systems were returned. <button type="button" className={BTN} onClick={load}>Refresh</button></p>
+      )}
+      <div className="grid gap-3 md:grid-cols-2">
+        {(rows ?? []).map((s) => (
+          <div key={s.code} className={CARD}>
+            <div className="flex items-start gap-2">
+              <div className="min-w-0 flex-1">
+                <p className="font-semibold text-slate-100">{s.name}</p>
+                <p className="text-[11px] text-slate-500">{s.standard}</p>
+              </div>
+              <div role="radiogroup" aria-label={`${s.name} mode`} className="flex overflow-hidden rounded-lg border border-slate-700 text-[11px] font-semibold">
+                {MODES.map((m) => (
+                  <button key={m.id} type="button" role="radio" aria-checked={s.mode === m.id} onClick={() => set(s.code, m.id)}
+                    className={`px-2 py-1 ${s.mode === m.id ? m.on : "text-slate-400 hover:text-slate-100"}`}>{m.label}</button>
+                ))}
+              </div>
+            </div>
+            <p className="text-xs text-slate-400">{s.what}</p>
+            <div className="flex items-center gap-3 text-xs">
+              <span className="font-mono text-slate-500">{s.base_url.replace(/^https:\/\//, "")}</span>
+              <span className="ml-auto text-slate-300">{s.calls} call{s.calls === 1 ? "" : "s"}{s.failed ? <span className="text-red-300"> · {s.failed} failed</span> : null}</span>
+              <button type="button" className={LINK} onClick={() => goTraffic(s)} disabled={!s.calls}>Traffic</button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function Messages({ initialStatus, connection, clearConnection }: { initialStatus: string; connection?: { id: number; name: string } | null; clearConnection?: () => void }) {
   const [rows, setRows] = useState<HubMessage[]>([]);
   const [direction, setDirection] = useState("");
   const [status, setStatus] = useState(initialStatus);
@@ -672,8 +731,9 @@ function Messages({ initialStatus }: { initialStatus: string }) {
     if (direction) params.set("direction", direction);
     if (status) params.set("status", status);
     if (q.trim()) params.set("q", q.trim());
+    if (connection) params.set("connection_id", String(connection.id));
     hubApi<HubMessage[]>(`/messages?${params}`).then(setRows).catch((e) => setError(clean(e)));
-  }, [direction, status, q]);
+  }, [direction, status, q, connection]);
   useEffect(() => {
     const handle = window.setTimeout(load, q ? 300 : 0);
     const timer = window.setInterval(load, 10000);
@@ -699,6 +759,11 @@ function Messages({ initialStatus }: { initialStatus: string }) {
         <select value={status} onChange={(e) => setStatus(e.target.value)} className={`${INPUT_CLS} w-auto`}><option value="">Any status</option>{STATUSES.map((s) => <option key={s} value={s}>{s.replace(/_/g, " ")}</option>)}</select>
         <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Correlation id, service, address, error…" className={`${INPUT_CLS} min-w-48 flex-1`} />
         <button type="button" className={BTN} onClick={load}>Refresh</button>
+        {connection && (
+          <button type="button" onClick={clearConnection} className="rounded-full bg-sky-500/15 px-2.5 py-1 text-xs text-sky-200 hover:bg-sky-500/25" title="Show every system">
+            {connection.name} ✕
+          </button>
+        )}
       </div>
       {error && <p className="text-sm text-red-300">{error}</p>}
       {rows.length === 0 && <p className="text-xs text-slate-500">No messages.</p>}
@@ -747,14 +812,16 @@ function Messages({ initialStatus }: { initialStatus: string }) {
 
 // ---------------------------------------------------------------- the page
 
-type Tab = "overview" | "inbound" | "outbound" | "webhooks" | "messages";
+type Tab = "overview" | "inbound" | "outbound" | "webhooks" | "simulated" | "messages";
 const TABS: { id: Tab; label: string }[] = [
-  { id: "overview", label: "Overview" }, { id: "inbound", label: "Inbound" }, { id: "outbound", label: "Outbound" }, { id: "webhooks", label: "Webhooks" }, { id: "messages", label: "Messages" },
+  { id: "overview", label: "Overview" }, { id: "inbound", label: "Inbound" }, { id: "outbound", label: "Outbound" }, { id: "webhooks", label: "Webhooks" },
+  { id: "simulated", label: "Simulated systems" }, { id: "messages", label: "Messages" },
 ];
 
 export default function AdminIntegrationHub() {
   const [tab, setTab] = useState<Tab>("overview");
   const [status, setStatus] = useState("");
+  const [connection, setConnection] = useState<{ id: number; name: string } | null>(null);
   const [targets, setTargets] = useState<HubTargets | null>(null);
   const [operations, setOperations] = useState<HubOperation[]>([]);
   const reloadOps = useCallback(() => { hubApi<HubOperation[]>("/operations").then(setOperations).catch(() => null); }, []);
@@ -770,7 +837,7 @@ export default function AdminIntegrationHub() {
       </div>
       <div role="tablist" className="flex flex-wrap gap-1 border-b border-slate-800">
         {TABS.map((t) => (
-          <button key={t.id} role="tab" aria-selected={tab === t.id} type="button" onClick={() => { setTab(t.id); if (t.id !== "messages") setStatus(""); }}
+          <button key={t.id} role="tab" aria-selected={tab === t.id} type="button" onClick={() => { setTab(t.id); setConnection(null); if (t.id !== "messages") setStatus(""); }}
             className={`rounded-t-lg px-3 py-1.5 text-sm font-medium ${tab === t.id ? "border-b-2 border-sky-500 text-slate-100" : "text-slate-400 hover:text-slate-200"}`}>
             {t.label}
           </button>
@@ -780,7 +847,8 @@ export default function AdminIntegrationHub() {
       {tab === "inbound" && <Inbound targets={targets} operations={operations} />}
       {tab === "outbound" && <Outbound targets={targets} operations={operations} reloadOps={reloadOps} />}
       {tab === "webhooks" && <Webhooks targets={targets} operations={operations} />}
-      {tab === "messages" && <Messages initialStatus={status} />}
+      {tab === "simulated" && <Simulated goTraffic={(s) => { setStatus(""); setConnection({ id: s.connection_id, name: s.name }); setTab("messages"); }} />}
+      {tab === "messages" && <Messages initialStatus={status} connection={connection} clearConnection={() => setConnection(null)} />}
     </div>
   );
 }

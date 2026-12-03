@@ -35,7 +35,7 @@ from app.models.system_tests import SystemTestCase, SystemTestResult, SystemTest
 from app.timeutils import utcnow
 
 # intents an automatic end-to-end case leaves alone: they talk to systems outside this database
-NO_AUTO_RUN = {"INT-34"}
+NO_AUTO_RUN = {"INT-34", "INT-167"}  # INT-167 asks the tenant's AI model - not on every test pass
 # the tenant's own record types are covered per type, from their own labels
 RECORD_INTENTS = {"INT-151", "INT-152", "INT-153", "INT-154", "INT-155", "INT-156", "INT-157"}
 MAX_EXAMPLES = 2
@@ -574,12 +574,16 @@ def _auto(db: Session, tenant_id: int, user, access, code: str) -> dict[str, Any
     for f in prepared["fields"]:
         if not f.get("required") or values.get(f["key"]) not in (None, "", [], {}):
             continue
+        # a value another field already has is the last choice: "Retire a product" retires one product and
+        # replaces it with another - the same one twice is refused (CRM-BUG-013)
+        taken = {str(v) for v in values.values() if isinstance(v, (str, int))}
         if f.get("suggestions"):
-            values[f["key"]] = f["suggestions"][0]["id"]
+            picks = [s["id"] for s in f["suggestions"]]
+            values[f["key"]] = next((p for p in picks if str(p) not in taken), picks[0])
         elif f.get("options"):
-            usable = [o for o in f["options"] if not o.get("via")]
+            usable = [o["value"] for o in f["options"] if not o.get("via")]
             if usable:
-                values[f["key"]] = usable[0]["value"]
+                values[f["key"]] = next((u for u in usable if str(u) not in taken), usable[0])
     again = copilot.prepare(db, tenant_id, user, access, code, values)
     missing = [m for m in (again or {}).get("missing", []) if " or " not in m]
     if missing:

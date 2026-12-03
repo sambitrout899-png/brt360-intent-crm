@@ -73,7 +73,10 @@ def gate_state_of(template: ApprovalChainTemplate) -> str | None:
 
 
 def _active_rules(db: Session, tenant_id: int, entity_type: str) -> list[ApprovalChainTemplate]:
-    return (
+    """Read once per request until a rule (or one of its steps) changes."""
+    from app.db import cached
+
+    return cached(db, ("approval_rules", tenant_id, entity_type), (ApprovalChainTemplate, ApprovalChainTier), lambda: (
         db.query(ApprovalChainTemplate)
         .filter(
             ApprovalChainTemplate.tenant_id == tenant_id,
@@ -82,18 +85,39 @@ def _active_rules(db: Session, tenant_id: int, entity_type: str) -> list[Approva
         )
         .order_by(ApprovalChainTemplate.id)
         .all()
-    )
+    ))
+
+
+def in_band(pct: float, low: float, high: float) -> bool:
+    """A discount band is "above `low`, up to and including `high`" (a band from 0 includes 0): 0-10, 10-20, 20-30
+    meet without overlapping - 10% is in 0-10 only, 10.5% in 10-20. (Before, 10% fell in both.)"""
+    return (pct >= low if low <= 0 else pct > low) and pct <= high
+
+
+def segment_family(segment: str | None) -> str | None:
+    """'B2B-Enterprise' -> 'B2B': a rule for B2B covers every B2B sub-segment that has no rule of its own."""
+    return str(segment).split("-")[0].strip() or None if segment else None
+
+
+def _by_segment(rules: list[ApprovalChainTemplate], segment: str | None) -> list[ApprovalChainTemplate]:
+    """The rules for this segment: its own, else its family's (B2B for B2B-SMB), else the ones for every segment."""
+    for pool in ([t for t in rules if segment and t.segment == segment],
+                 [t for t in rules if segment and t.segment and t.segment == segment_family(segment)],
+                 [t for t in rules if t.segment is None]):
+        if pool:
+            return pool
+    return []
 
 
 def resolve_monetary(
     db: Session, tenant_id: int, entity_type: str, discount_pct: float, segment: str | None, amount: float | None = None
 ) -> ApprovalChainTemplate | None:
     """The monetary rule covering this discount (and deal value, when the
-    rule sets a value band). A rule scoped to the exact segment wins over
-    a generic (segment=None) one; ties go to the narrowest band."""
+    rule sets a value band). A rule for the exact segment wins, then its family's (B2B for B2B-Enterprise), then a
+    generic (segment=None) one; ties go to the narrowest band."""
 
     def covers(t: ApprovalChainTemplate) -> bool:
-        if kind_of(t) != MONETARY or not (t.min_discount_pct <= discount_pct <= t.max_discount_pct):
+        if kind_of(t) != MONETARY or not in_band(discount_pct, t.min_discount_pct, t.max_discount_pct):
             return False
         if t.min_amount is not None and (amount is None or amount < t.min_amount):
             return False
@@ -101,14 +125,57 @@ def resolve_monetary(
             return False
         return True
 
-    candidates = [t for t in _active_rules(db, tenant_id, entity_type) if covers(t)]
-    if not candidates:
-        return None
-    segment_matches = [t for t in candidates if t.segment == segment]
-    pool = segment_matches or [t for t in candidates if t.segment is None]
+    pool = _by_segment([t for t in _active_rules(db, tenant_id, entity_type) if covers(t)], segment)
     if not pool:
         return None
     return min(pool, key=lambda t: t.max_discount_pct - t.min_discount_pct)
+
+
+# A step with one of these names is no person: the band is within the seller's own authority - approved on the spot.
+AUTO_TIERS = {"auto-approved", "auto approved", "autoapproved", "automatic", "auto", "no approval", "none"}
+
+
+def is_auto(template: ApprovalChainTemplate | None) -> bool:
+    """A rule whose every step is "Auto-Approved" (no position): it approves itself the moment it is opened."""
+    return template is not None and bool(template.tiers) and all(
+        str(t.approver_tier or "").strip().lower() in AUTO_TIERS and t.position_id is None for t in template.tiers)
+
+
+def needs_approval(template: ApprovalChainTemplate | None) -> bool:
+    """A rule covers it and somebody has to decide it (not an automatic band)."""
+    return template is not None and not is_auto(template)
+
+
+def record_segment(db: Session, entity_type: str, obj) -> str:
+    """The segment a record belongs to, for its approvals: B2C for a consumer, the party's own segment
+    (B2B, B2B-Enterprise ...), else B2B - a business, as the sales process always assumed."""
+    from app.models.crm import Opportunity, Party
+
+    party = None
+    if obj is None:
+        return "B2B"
+    if entity_type == "party":
+        party = obj
+    elif entity_type == "lead":
+        party = obj.party
+    elif entity_type == "opportunity":
+        party = obj.lead.party if obj.lead is not None else None
+    elif entity_type == "quote":
+        opp = db.get(Opportunity, obj.opportunity_id)
+        party = opp.lead.party if opp is not None and opp.lead is not None else None
+    elif entity_type == "order":
+        profile = getattr(obj, "profile", None)
+        if profile is not None and profile.segment:
+            return str(profile.segment)
+        party = db.get(Party, obj.party_id) if getattr(obj, "party_id", None) else None
+    elif getattr(obj, "party_id", None):
+        party = db.get(Party, obj.party_id)
+    if party is None:
+        return "B2B"
+    segment = party.profile.segment if party.profile is not None else None
+    if segment:
+        return str(segment)
+    return "B2C" if party.party_type == "individual" else "B2B"
 
 
 def resolve_template(
@@ -122,39 +189,50 @@ def resolve_template(
     return resolve_monetary(db, tenant_id, "quote", discount_pct, segment, amount)
 
 
-def resolve_record(db: Session, tenant_id: int, entity_type: str, state: str) -> ApprovalChainTemplate | None:
-    """The record rule gating entry into `state`, if the tenant has one."""
-    return next(
-        (t for t in _active_rules(db, tenant_id, entity_type) if kind_of(t) == RECORD and gate_state_of(t) == state and t.tiers),
-        None,
-    )
+_ANY = object()  # no segment given: any rule for the stage (callers that don't know the record)
 
 
-def resolve_simple_template(db: Session, tenant_id: int, entity_type: str) -> ApprovalChainTemplate | None:
+def resolve_record(db: Session, tenant_id: int, entity_type: str, state: str, segment: Any = _ANY) -> ApprovalChainTemplate | None:
+    """The record rule gating entry into `state`, if the tenant has one - for the record's segment: a rule for B2B
+    orders never holds a consumer's order (its own, else its family's, else one for every segment)."""
+    rules = [t for t in _active_rules(db, tenant_id, entity_type) if kind_of(t) == RECORD and gate_state_of(t) == state and t.tiers]
+    if segment is _ANY:
+        return rules[0] if rules else None
+    pool = _by_segment(rules, segment)
+    return pool[0] if pool else None
+
+
+def resolve_simple_template(db: Session, tenant_id: int, entity_type: str, segment: Any = _ANY) -> ApprovalChainTemplate | None:
     """A chain gate with no discount band to match on - a tenant either
-    has one active chain of this entity_type configured (opt-in) or
-    none, in which case the caller auto-approves immediately with no
-    gate, exactly as it always has. Used for "lead" (Sales Director
-    qualification) and "order" (Order Control Unit, Phase 5) gates.
+    has an active chain of this entity_type configured (opt-in) for the
+    record's segment or none, in which case the caller auto-approves
+    immediately with no gate, exactly as it always has. Used for "lead"
+    (Sales Director qualification) and "order" (Order Control Unit) gates.
     """
     state = CLASSIC_GATES.get(entity_type)
-    return next(
-        (t for t in _active_rules(db, tenant_id, entity_type) if kind_of(t) == RECORD and gate_state_of(t) == state),
-        None,
-    )
+    rules = [t for t in _active_rules(db, tenant_id, entity_type) if kind_of(t) == RECORD and gate_state_of(t) == state]
+    if segment is _ANY:
+        return rules[0] if rules else None
+    pool = _by_segment(rules, segment)
+    return pool[0] if pool else None
 
 
-def resolve_lead_qualification_template(db: Session, tenant_id: int) -> ApprovalChainTemplate | None:
-    return resolve_simple_template(db, tenant_id, "lead")
+def resolve_lead_qualification_template(db: Session, tenant_id: int, segment: Any = _ANY) -> ApprovalChainTemplate | None:
+    return resolve_simple_template(db, tenant_id, "lead", segment)
 
 
-def resolve_order_control_template(db: Session, tenant_id: int) -> ApprovalChainTemplate | None:
-    return resolve_simple_template(db, tenant_id, "order")
+def resolve_order_control_template(db: Session, tenant_id: int, segment: Any = _ANY) -> ApprovalChainTemplate | None:
+    return resolve_simple_template(db, tenant_id, "order", segment)
 
 
 def get_chain_instance(db: Session, entity_type: str, entity_id: int, gate: str | None = None) -> ApprovalChainInstance | None:
     """The record's approval for `gate` (default: its classic one)."""
     gate = gate or CLASSIC_GATES.get(entity_type, DISCOUNT_GATE)
+    from app.db import primed
+
+    known = primed(db, ("approvals", entity_type, entity_id), None)  # a list's records, read at once (routes_records._warm)
+    if known is not None:
+        return next((i for i in sorted(known, key=lambda i: i.id) if i.gate == gate), None)
     return (
         db.query(ApprovalChainInstance)
         .filter(
@@ -212,6 +290,14 @@ def instantiate_chain(
         )
     db.flush()
     db.refresh(instance)
+    if is_auto(template):
+        # within the seller's own authority: approved the moment it is asked for - nobody's queue, but on the audit trail
+        now = utcnow()
+        for step in instance.steps:
+            step.status, step.decided_at, step.reasoning = ApprovalStatus.approved, now, "Within the seller's authority - approved automatically"
+        instance.status, instance.current_sequence, instance.decided_at = ApprovalStatus.approved, len(instance.steps), now
+        db.flush()
+        return instance
     hand_to_approver(db, instance)
     return instance
 
@@ -429,6 +515,8 @@ def _deciders(db: Session, tenant_id: int, tier, requested_by: int | None) -> li
 
 def stuck_reason(db: Session, tenant_id: int, tier, requested_by: int | None) -> str | None:
     """Why nobody can decide this step (None = someone can) - shown to administrators to fix."""
+    if str(tier.approver_tier or "").strip().lower() in AUTO_TIERS and getattr(tier, "position_id", None) is None:
+        return None  # an automatic step - nobody needs to
     if str(tier.approver_tier or "").strip().lower() in CONSENT_WORDS:
         return f"The step is called \"{tier.approver_tier}\" - that is not an approver; send it to a real position"
     if _deciders(db, tenant_id, tier, requested_by):
@@ -677,11 +765,11 @@ def classic_waiting(db: Session, tenant_id: int, entity_type: str, entity_id: in
     if entity_type == "lead":
         lead = db.get(Lead, entity_id)
         if lead is not None and lead.tenant_id == tenant_id and lead.status == LeadStatus.pending_qualification:
-            return resolve_lead_qualification_template(db, tenant_id)
+            return resolve_lead_qualification_template(db, tenant_id, record_segment(db, "lead", lead))
     if entity_type == "order":
         order = db.get(Order, entity_id)
         if order is not None and order.tenant_id == tenant_id and order.status == OrderStatus.created:
-            return resolve_order_control_template(db, tenant_id)
+            return resolve_order_control_template(db, tenant_id, record_segment(db, "order", order))
     return None
 
 
@@ -702,10 +790,12 @@ def classic_waiting_for_user(db: Session, tenant_id: int, user_id: int) -> list[
         ("lead", Lead, Lead.status, LeadStatus.pending_qualification),
         ("order", Order, Order.status, OrderStatus.created),
     ):
-        template = resolve_simple_template(db, tenant_id, entity_type)
-        if template is None or not _first_tier_open_to(db, template, user_id):
-            continue
+        if resolve_simple_template(db, tenant_id, entity_type) is None:
+            continue  # no gate for any segment
         for obj in db.query(model).filter(model.tenant_id == tenant_id, status_col == status).order_by(model.id).all():
+            template = resolve_simple_template(db, tenant_id, entity_type, record_segment(db, entity_type, obj))  # the record's segment's gate
+            if template is None or not template.tiers:
+                continue
             if get_chain_instance(db, entity_type, obj.id) is None and _first_tier_open_to(db, template, user_id, obj.sys_created_by):
                 out.append({
                     "id": None, "entity_type": entity_type, "entity_id": obj.id, "kind": RECORD, "rule": template.name,
@@ -789,8 +879,8 @@ def open_embedded(
     """Opens the approval the matrix asks for, or None when no rule covers it."""
     entity_type, gate, _ = EMBEDDED[rule_type]
     template = resolve_monetary(db, tenant_id, rule_type, discount_pct, None, amount)
-    if template is None or not template.tiers:
-        return None
+    if template is None or not template.tiers or is_auto(template):
+        return None  # no rule, or a band within the seller's authority: nothing to wait for
     existing = get_chain_instance(db, entity_type, entity_id, gate)
     if existing is not None:
         if existing.status == ApprovalStatus.pending:
@@ -815,6 +905,11 @@ def decide(db: Session, instance: ApprovalChainInstance, decision: str, reasonin
 
 
 def latest_for(db: Session, entity_type: str, entity_id: int) -> list[ApprovalChainInstance]:
+    from app.db import primed
+
+    known = primed(db, ("approvals", entity_type, entity_id), None)  # a list's records, read at once (routes_records._warm)
+    if known is not None:
+        return list(known)
     return (
         db.query(ApprovalChainInstance)
         .filter(ApprovalChainInstance.entity_type == entity_type, ApprovalChainInstance.entity_id == entity_id)

@@ -14,6 +14,24 @@ def _rows(client, **params):
     return [json.loads(line) for line in resp.text.splitlines()]
 
 
+def test_history_teaches_only_real_actions_not_the_platforms_own_records(client):
+    """The log also keeps the assistant's journal, its outcomes, remembered chains, Functional Map rows - a model
+    trained on those learned to answer "ASSISTANT-OUTCOME" or "FUNCTION-MAP" (the first real model's two odd answers)."""
+    from app.crm_core import training_data
+    from app.data_intelligence import audit
+
+    with client.TestSessionLocal() as db:
+        for code, text in (("INT-05", "Quote Fiber 500 for Acme on opportunity 12"), ("ASSISTANT-OUTCOME", "Create a quote for Beta"),
+                           ("FUNCTION-MAP", "Map version 3 activated by admin"), ("CHAIN-RECIPE", "Approve the lead for Gamma")):
+            log = audit.start_execution(db, 1, text, channel="test")
+            audit.record_classification(log, code, {}, 0.9, "test")
+            audit.complete(log, "executed")
+        db.commit()
+        learned = {json.loads(answer)["intent_type"] for _, answer in training_data.history(db, 1)}
+    assert "INT-05" in learned
+    assert not learned & {"ASSISTANT-OUTCOME", "FUNCTION-MAP", "CHAIN-RECIPE", "ASSISTANT"}
+
+
 def test_reasoned_training_data(client):
     rows = _rows(client)
     answers = [r["messages"][2]["content"] for r in rows]

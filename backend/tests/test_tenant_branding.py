@@ -28,7 +28,7 @@ def test_platform_admin_edits_tenant_and_branding_reaches_its_users(client):
 
     seen = client.get("/api/auth/branding").json()  # as the tenant's own admin
     assert seen == {"name": "Salam Telecom", "display_name": "Salam", "logo_data_url": PNG, "brand_color": "#0ea5e9",
-                    "theme": "dark", "theme_user_choice": False, "accent": "sky"}
+                    "theme": "light", "theme_user_choice": False, "accent": "blue"}
 
     # removing the logo and the display name falls back to the plain name
     client.put(f"/api/platform/tenants/{tenant_id}", json={"logo_data_url": "", "display_name": ""}, headers=_as_platform_admin(client))
@@ -60,8 +60,8 @@ def test_theme_is_set_at_creation_and_edited_later(client):
     assert client.put(f"/api/platform/tenants/{tenant_id}", json={"accent": "plaid"}, headers=headers).status_code == 422
     assert client.put(f"/api/platform/tenants/{tenant_id}", json={"name": "Daylight"}, headers=headers).json()["theme"] == "dim"
     assert client.put(f"/api/platform/tenants/{tenant_id}", json={"theme": "neon"}, headers=headers).status_code == 422
-    # the default organization was never given a theme: dark, as before
-    assert client.get("/api/auth/branding").json()["theme"] == "dark"
+    # the default organization was never given a theme: the Classic look (light, blue)
+    assert client.get("/api/auth/branding").json()["theme"] == "light"
     # the organization's users get it with their branding
     from app.auth import hash_password
     from app.models.auth import User, UserRole

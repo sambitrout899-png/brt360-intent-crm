@@ -531,6 +531,38 @@ def customer_of(db: Session, entity_type: str | None, record: Any) -> Any:
 
 def run_flow(db: Session, tenant_id: int, execution_id: int, flow: FlowDefinition, ctx: dict[str, Any],
              resume: dict[str, Any] | None = None) -> dict[str, Any]:
+    """_run_flow, with every run - however it ends - in the flow run log (flow_logs: Flow Studio's run history
+    and the audit trail). A simulation leaves no entry: nothing of it is kept."""
+    import time
+
+    from app import outbound_guard
+    from app.orchestration import flow_logs
+    from app.timeutils import utcnow
+
+    if outbound_guard.simulating():
+        return _run_flow(db, tenant_id, execution_id, flow, ctx, resume)
+    started, clock = utcnow(), time.perf_counter()
+    try:
+        summary = _run_flow(db, tenant_id, execution_id, flow, ctx, resume)
+    except FlowRejected as exc:
+        flow_logs.record(db, tenant_id, execution_id, flow, getattr(exc, "run", None), "rejected", started, clock, resume,
+                         {"code": "REJECTED", "message": str(exc)}, ctx)
+        raise
+    except Exception as exc:
+        if isinstance(exc, (flow_errors.FlowError, ValueError)):
+            err = flow_errors.classify(exc, flow)
+            error, run = err.as_dict(), err.run
+        else:  # unexpected: logged with a reference where it is classified - here only what to show
+            error, run = {"code": "SYSTEM", "message": f"An unexpected error stopped the flow ({type(exc).__name__})"}, None
+        flow_logs.record(db, tenant_id, execution_id, flow, run, "failed", started, clock, resume, error, ctx)
+        raise
+    outcome = summary.get("outcome") or ("skipped" if summary.get("skipped") else "completed")
+    flow_logs.record(db, tenant_id, execution_id, flow, summary, outcome, started, clock, resume, None, ctx)
+    return summary
+
+
+def _run_flow(db: Session, tenant_id: int, execution_id: int, flow: FlowDefinition, ctx: dict[str, Any],
+              resume: dict[str, Any] | None = None) -> dict[str, Any]:
     """Runs the flow from its Start step - or, with `resume` (flow_runs.resume),
     continues a paused run: {"graph", "node_id", "branch", "trace", "caught",
     "touched"} from where it waited, ctx as it was then. A Wait step pauses the

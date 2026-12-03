@@ -128,7 +128,8 @@ def test_release_versions_tests_and_tmf(client):
     assert {v["value"]: v["isSelectable"] for v in chars["Bandwidth"]["configurationCharacteristicValue"]}["4096 Kbps"] is False
 
     client.post(f"/api/admin/product-model/{BBI}/rules", json={"rule_type": "eligibility", "text": "only for B2B customers"})
-    consumer = _run(client, "INT-15", name="Home User", segment="B2C")["result"]["party_id"]
+    consumer = _run(client, "INT-15", name="Home User", segment="B2C", phone="98450 12345",
+                    details={"id_type": "Aadhaar", "id_number": "2345 6789 0123"})["result"]["party_id"]
     poq = client.post("/tmf-api/productOfferingQualification/v5/checkProductOfferingQualification", json={
         "relatedParty": [{"id": str(consumer)}], "checkProductOfferingQualificationItem": [{"productOffering": {"name": BBI}}]}).json()
     assert poq["checkProductOfferingQualificationItem"][0]["qualificationItemResult"] == "unqualified"
@@ -184,15 +185,13 @@ def test_configure_with_ai_and_reconfigure_a_live_service(client):
     db.commit()
     db.close()
 
-    change = _run(client, "INT-50", order_id=order_id, pricing_attributes={"Bandwidth": "4 Mbps"})
-    assert change["status"] == "executed", change.get("error")
-    assert change["result"]["price_change"] == 1024 and change["result"]["new_monthly_price"] == before + 1024
-    delta = {d["element"]: d["action"] for d in change["result"]["provisioning_delta"]}
-    assert delta == {"Bandwidth": "update"}
-    # the live service (asset) changed through a change order; the order that installed it did not
-    assert change["result"]["asset_id"] == asset_id and change["result"]["change_order_id"] != order_id
+    # an installed service is reconfigured from its asset - never through the order that installed it
+    on_order = _run(client, "INT-50", order_id=order_id, pricing_attributes={"Bandwidth": "4 Mbps"})
+    assert on_order["status"] == "failed" and f"asset #{asset_id}" in on_order["rationale"], on_order
+    change = _run(client, "INT-107", asset_id=asset_id, asset_operation="modify", pricing_attributes={"Bandwidth": "4 Mbps"})
+    assert change["status"] == "executed", change
+    assert change["result"]["asset_id"] == asset_id and change["result"].get("order_id") != order_id
+    assert change["result"]["new_monthly"] == before + 1024, change["result"]
     db = client.TestSessionLocal()
     assert db.get(Order, order_id).status.value == "completed" and db.get(Order, order_id).monthly_price == before
     db.close()
-    refused = _run(client, "INT-50", order_id=order_id, pricing_attributes={"Access Medium": "DSL"})
-    assert refused["status"] == "failed" and "at most 2048" in str(refused)

@@ -299,6 +299,12 @@ def type_out(db: Session, tenant_id: int, rt: CustomRecordType, with_fields: boo
 
 def field_out(db: Session, tenant_id: int, d: CustomFieldDefinition) -> dict[str, Any]:
     target = custom_field_service.lookup_target(d)
+    if not custom_field_service.is_stored(d):  # joined: shown from the parent / grandparent
+        from app.crm_core import joined_fields
+
+        return {"id": d.id, "key": d.key, "label": d.label, "data_type": d.data_type, "allowed_values": [], "required": False,
+                "default_value": None, "section": d.section, "help_text": d.help_text or joined_fields.describe(d),
+                "target": None, "target_label": None, "joined": joined_fields.describe(d)}
     return {"id": d.id, "key": d.key, "label": d.label, "data_type": d.data_type,
             "allowed_values": [] if target else custom_field_service.allowed_values(d),
             "required": d.required, "default_value": d.default_value, "section": d.section, "help_text": d.help_text,

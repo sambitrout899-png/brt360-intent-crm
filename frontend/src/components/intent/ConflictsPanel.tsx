@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { conflictClear, conflictResolve } from "../../api/client";
 import type { Conflict, ConflictCondition } from "../../api/conflictTypes";
+import { Modal } from "../ui/Overlay";
 
 const OPERATORS: [string, string][] = [
   ["eq", "is"],
@@ -181,11 +182,31 @@ function SettleModal({ conflict, onClose, onSaved }: { conflict: Conflict; onClo
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => !busy && onClose()}>
-      <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-        <h3 className="text-lg font-bold text-slate-100">⚖️ {conflict.title}</h3>
-        {conflict.trigger && <p className="text-sm text-slate-400">{conflict.trigger}</p>}
-        <ul className="mt-2 space-y-0.5 text-xs text-slate-300">
+    <Modal
+      onClose={onClose}
+      busy={busy}
+      size="md"
+      icon="⚖️"
+      title={conflict.title}
+      subtitle={conflict.trigger || undefined}
+      footer={
+        <>
+          {error && <p className="mr-auto text-sm text-red-400">{error}</p>}
+          <button type="button" onClick={onClose} disabled={busy} className="rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-300 hover:border-slate-500">
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={save}
+            disabled={busy || (conflict.type === "actions" && winner === null)}
+            className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-bold text-white hover:bg-violet-500 disabled:opacity-40"
+          >
+            {busy ? "Saving…" : "Save the rule"}
+          </button>
+        </>
+      }
+    >
+        <ul className="space-y-0.5 text-xs text-slate-300">
           {conflict.reasons.map((r) => (
             <li key={r}>• {r}</li>
           ))}
@@ -273,22 +294,6 @@ function SettleModal({ conflict, onClose, onSaved }: { conflict: Conflict; onClo
             </div>
           </div>
         )}
-
-        {error && <p className="mt-3 text-sm text-red-400">{error}</p>}
-        <div className="mt-5 flex justify-end gap-2">
-          <button type="button" onClick={onClose} disabled={busy} className="rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-300 hover:border-slate-500">
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={save}
-            disabled={busy || (conflict.type === "actions" && winner === null)}
-            className="rounded-lg bg-violet-600 px-4 py-2 text-sm font-bold text-white hover:bg-violet-500 disabled:opacity-40"
-          >
-            {busy ? "Saving…" : "Save the rule"}
-          </button>
-        </div>
-      </div>
-    </div>
+    </Modal>
   );
 }

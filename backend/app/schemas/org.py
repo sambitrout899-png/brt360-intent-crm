@@ -23,6 +23,7 @@ class AppRoleIn(BaseModel):
     name: str = Field(min_length=1, max_length=150)
     description: str = ""
     pages: list[str] = []
+    dashboard: str = ""  # home dashboard: sales / service / field / finance / it, blank = worked out
 
 
 class AppRoleOut(BaseModel):
@@ -30,6 +31,7 @@ class AppRoleOut(BaseModel):
     name: str
     description: str
     pages: list[str]
+    dashboard: str = ""
     is_active: bool
     user_count: int
 
@@ -55,6 +57,7 @@ class UserAccessOut(BaseModel):
 class AccessCatalogOut(BaseModel):
     pages: list[dict[str, str]]
     data_scopes: list[dict[str, str]]
+    dashboards: list[dict[str, str]] = []
 
 
 class MyAccessOut(BaseModel):

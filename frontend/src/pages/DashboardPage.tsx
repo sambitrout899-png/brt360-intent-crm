@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
-import { dashboardInsights, type DashKpi, type DashboardInsights } from "../api/client";
+import {
+  dashboardInsights,
+  homeDashboards,
+  roleDashboard,
+  type DashKpi,
+  type DashboardInsights,
+  type HomeDashboards,
+  type RoleChart,
+  type RoleDashboard,
+} from "../api/client";
 import type { EntityType } from "../api/types";
 import { useIntentRefresh, useWorkspace } from "../workspace";
 
@@ -9,12 +18,16 @@ const PALETTE = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f472b6", "#60a5fa
 const TONE_DOT: Record<string, string> = { good: "bg-emerald-400", bad: "bg-red-400", warn: "bg-amber-400", info: "bg-sky-400" };
 const SEV: Record<string, string> = { critical: "bg-red-500", high: "bg-amber-500", medium: "bg-sky-500", low: "bg-slate-500" };
 
-function value(k: DashKpi) {
+type AnyKpi = Omit<DashKpi, "format"> & { format: string };
+
+function value(k: AnyKpi) {
   if (k.value === null || k.value === undefined) return "—";
+  if (k.format === "hours") return k.value >= 48 ? `${(k.value / 24).toFixed(1)} d` : `${k.value} h`;
+  if (k.format === "ms") return k.value >= 1000 ? `${(k.value / 1000).toFixed(1)} s` : `${k.value} ms`;
   return k.format === "money" ? money(k.value) : k.format === "pct" ? `${k.value}%` : k.format === "days" ? `${k.value} d` : k.value.toLocaleString();
 }
 
-function Delta({ k }: { k: DashKpi }) {
+function Delta({ k }: { k: AnyKpi }) {
   if (k.delta === null) return null;
   const good = k.lower_is_better ? k.delta <= 0 : k.delta >= 0;
   return (
@@ -43,7 +56,7 @@ function Sparkline({ values }: { values: number[] }) {
 }
 
 /** The headline number: bigger, with its trend. */
-function HeroKpi({ k, spark }: { k: DashKpi; spark: number[] }) {
+function HeroKpi({ k, spark }: { k: AnyKpi; spark: number[] }) {
   return (
     <div className="rounded-2xl border border-slate-800 bg-gradient-to-br from-slate-900 to-sky-950/40 p-5 sm:col-span-2 lg:col-span-1 lg:row-span-2">
       <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">{k.label}</p>
@@ -57,7 +70,7 @@ function HeroKpi({ k, spark }: { k: DashKpi; spark: number[] }) {
   );
 }
 
-function Kpi({ k }: { k: DashKpi }) {
+function Kpi({ k }: { k: AnyKpi }) {
   return (
     <div className="rounded-2xl border border-slate-800 bg-slate-900/60 px-4 py-3.5">
       <p className="truncate text-[11px] font-semibold uppercase tracking-wider text-slate-500">{k.label}</p>
@@ -217,9 +230,8 @@ function Activity({ data }: { data: DashboardInsights["activity"] }) {
   );
 }
 
-export default function DashboardPage() {
+function SalesDashboard({ days }: { days: number }) {
   const ws = useWorkspace();
-  const [days, setDays] = useState(30);
   const [d, setD] = useState<DashboardInsights | null>(null);
   const [error, setError] = useState("");
   const [allInsights, setAllInsights] = useState(false);
@@ -233,18 +245,7 @@ export default function DashboardPage() {
   useIntentRefresh(load);
 
   if (error) return <p className="text-sm text-red-400">{error}</p>;
-  if (!d)
-    return (
-      <div className="page space-y-4">
-        <div className="h-10 w-48 animate-pulse rounded-lg bg-slate-800/60" />
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          {[0, 1, 2, 3].map((i) => (
-            <div key={i} className="h-24 animate-pulse rounded-2xl bg-slate-900/60" />
-          ))}
-        </div>
-        <div className="h-64 animate-pulse rounded-2xl bg-slate-900/60" />
-      </div>
-    );
+  if (!d) return <Loading />;
 
   const spark = d.mrr_trend.map((m) => m.mrr);
   const stageMax = Math.max(...d.pipeline_by_stage.map((s) => s.count), 1);
@@ -259,23 +260,10 @@ export default function DashboardPage() {
   const openTickets = Object.values(d.tickets_by_severity).reduce((n, x) => n + x, 0);
 
   return (
-    <div className="page space-y-6 sm:space-y-8">
-      {/* ---------------- header */}
-      <div className="flex flex-wrap items-end gap-3">
-        <div className="min-w-0 flex-1">
-          <h1 className="text-2xl font-bold text-slate-100">Dashboard</h1>
-          <p className="mt-1 text-xs text-slate-400 sm:text-sm">
-            {scopeLabel} · updated {new Date(d.as_of).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-          </p>
-        </div>
-        <div className="flex rounded-lg border border-slate-700 bg-slate-900/60 p-0.5">
-          {[7, 30, 90].map((n) => (
-            <button key={n} type="button" onClick={() => setDays(n)} className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${days === n ? "bg-sky-600 text-white" : "text-slate-400 hover:text-slate-200"}`}>
-              {n}d
-            </button>
-          ))}
-        </div>
-      </div>
+    <div className="space-y-6 sm:space-y-8">
+      <p className="-mt-3 text-xs text-slate-500">
+        {scopeLabel} · updated {new Date(d.as_of).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+      </p>
 
       {/* ---------------- the numbers, then what they mean */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -435,6 +423,327 @@ export default function DashboardPage() {
           </Card>
         </div>
       </Group>
+    </div>
+  );
+}
+
+function Loading() {
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className="h-24 animate-pulse rounded-2xl bg-slate-900/60" />
+        ))}
+      </div>
+      <div className="h-64 animate-pulse rounded-2xl bg-slate-900/60" />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- the other desks: service, field, finance, IT
+
+const TONE_BAR: Record<string, string> = { good: "bg-emerald-400", bad: "bg-red-400", warn: "bg-amber-400", info: "bg-sky-400" };
+const RECORD_TYPES = ["party", "lead", "opportunity", "quote", "order"];
+
+function fmt(v: number, format?: string) {
+  return format === "money" ? money(v) : Math.round(v).toLocaleString();
+}
+
+/** Bars per day or month, one per series (or stacked). */
+function TrendChart({ c }: { c: RoleChart }) {
+  const points = c.points ?? [];
+  const series = c.series ?? [];
+  const num = (p: Record<string, number | string>, k: string) => Number(p[k] ?? 0);
+  const max = Math.max(1, ...points.map((p) => (c.stacked ? series.reduce((n, s) => n + num(p, s.key), 0) : Math.max(0, ...series.map((s) => num(p, s.key))))));
+  const totals = series.map((s) => points.reduce((n, p) => n + num(p, s.key), 0));
+  if (!points.length) return <p className="text-xs text-slate-500">No data yet.</p>;
+  return (
+    <div>
+      <div className="flex h-40 items-end gap-px sm:h-44 sm:gap-1">
+        {points.map((p) => (
+          <div key={p.label} className="flex h-full min-w-0 flex-1 items-end justify-center gap-px" title={`${p.label}: ${series.map((s) => `${fmt(num(p, s.key), c.format)} ${s.label}`).join(", ")}`}>
+            {c.stacked ? (
+              <div className="flex h-full w-full flex-col justify-end">
+                {[...series].reverse().map((s) => num(p, s.key) > 0 && <div key={s.key} className={`${TONE_BAR[s.tone]} opacity-80`} style={{ height: `${(num(p, s.key) / max) * 100}%` }} />)}
+              </div>
+            ) : (
+              series.map((s) => <div key={s.key} className={`w-full rounded-t-sm ${TONE_BAR[s.tone]} opacity-80`} style={{ height: `${Math.max(num(p, s.key) ? 2 : 0, (num(p, s.key) / max) * 100)}%` }} />)
+            )}
+          </div>
+        ))}
+      </div>
+      <div className="mt-2 flex flex-wrap justify-between gap-2 text-[10px] text-slate-500">
+        <span>{points[0].label}</span>
+        <span className="flex flex-wrap gap-3">
+          {series.map((s, i) => (
+            <span key={s.key}>
+              <span className={`inline-block h-2 w-2 rounded-sm ${TONE_BAR[s.tone]}`} /> {s.label} <b className="text-slate-300">{fmt(totals[i], c.format)}</b>
+            </span>
+          ))}
+        </span>
+        <span>{points[points.length - 1].label}</span>
+      </div>
+    </div>
+  );
+}
+
+function BarList({ c }: { c: RoleChart }) {
+  const items = c.items ?? [];
+  if (!items.length) return <p className="text-xs text-slate-500">Nothing yet.</p>;
+  const max = Math.max(...items.map((i) => i.value), 1);
+  return (
+    <div className="space-y-2.5">
+      {items.map((i, n) => (
+        <div key={i.name} className="text-xs">
+          <div className="mb-1 flex items-center gap-2">
+            <span className="min-w-0 flex-1 truncate text-slate-300">{i.name}</span>
+            <span className="font-semibold text-slate-100">{fmt(i.value, c.format)}</span>
+            <span className="w-11 text-right text-[11px] text-slate-500">{i.share}%</span>
+          </div>
+          <div className="h-2 rounded-full bg-slate-800/80">
+            <div className="h-2 rounded-full" style={{ width: `${Math.max(3, (i.value / max) * 100)}%`, background: PALETTE[n % PALETTE.length] }} />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function DeskDashboard({ kind, days, onOpenTab }: { kind: string; days: number; onOpenTab?: (page: string) => void }) {
+  const ws = useWorkspace();
+  const [d, setD] = useState<RoleDashboard | null>(null);
+  const [error, setError] = useState("");
+  const load = useCallback(() => {
+    roleDashboard(kind, days)
+      .then((r) => (setD(r), setError("")))
+      .catch((e) => setError(e instanceof Error ? e.message : "Could not load the dashboard."));
+  }, [kind, days]);
+  useEffect(() => {
+    setD(null);
+    load();
+  }, [load]);
+  useIntentRefresh(load);
+
+  if (error) return <p className="text-sm text-red-400">{error}</p>;
+  if (!d || d.kind !== kind) return <Loading />;
+  const open = (entity: string | undefined, id: number | null | undefined, page?: string | null) => {
+    if (entity && id && RECORD_TYPES.includes(entity)) ws.openRecord(entity as EntityType, id);
+    else if (page) onOpenTab?.(page);
+  };
+  const [hero, ...rest] = d.kpis;
+  const actions = d.actions.filter((a) => ws.canRun(a.code));
+  const trends = d.charts.filter((c) => c.type === "trend");
+  const lists = d.charts.filter((c) => c.type === "breakdown");
+  return (
+    <div className="space-y-6 sm:space-y-8">
+      <p className="-mt-3 text-xs text-slate-500">updated {new Date(d.as_of).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</p>
+      {actions.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {actions.map((a) => (
+            <button key={a.code} type="button" onClick={() => ws.runIntent(a.code)} className="rounded-full border border-slate-700 bg-slate-900/60 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-500 hover:text-sky-300">
+              {a.label}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {hero && <HeroKpi k={hero} spark={(trends[0]?.points ?? []).map((p) => Number(p[trends[0].series?.[0]?.key ?? ""] ?? 0))} />}
+        <div className="grid grid-cols-2 gap-3 sm:col-span-2 lg:col-span-3 lg:grid-cols-3">
+          {rest.map((k) => (
+            <Kpi key={k.key} k={k} />
+          ))}
+        </div>
+      </div>
+
+      {d.insights.length > 0 && (
+        <section className="rounded-2xl border border-slate-800 bg-slate-900/40 p-4 sm:p-5">
+          <h3 className="mb-2 text-sm font-semibold text-slate-100">✨ What stands out</h3>
+          <ul className="divide-y divide-slate-800/80">
+            {d.insights.map((i) => (
+              <li key={i.text} className="flex items-start gap-3 py-2.5 text-sm leading-relaxed text-slate-300">
+                <span className={`mt-2 h-1.5 w-1.5 shrink-0 rounded-full ${TONE_DOT[i.tone] ?? "bg-slate-500"}`} />
+                <span>{i.text}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <div className="grid gap-4 lg:grid-cols-3">
+        <Card title="Needs attention" sub={d.attention.length ? `${d.attention.reduce((n, a) => n + a.count, 0)} waiting` : undefined} className="lg:col-span-2">
+          {d.attention.length === 0 && <p className="text-sm text-emerald-400">✓ Nothing needs you right now.</p>}
+          <div className="divide-y divide-slate-800">
+            {d.attention.map((a) => (
+              <div key={a.title} className="py-3 first:pt-0 last:pb-0">
+                <div className="flex items-center gap-2 text-sm">
+                  <span className={`h-2 w-2 shrink-0 rounded-full ${SEV[a.severity]}`} />
+                  <span className="min-w-0 flex-1 truncate font-medium text-slate-200">{a.title}</span>
+                  <span className="rounded-full bg-slate-800 px-2 text-xs text-slate-300">{a.count}</span>
+                  {a.intent && ws.canRun(a.intent) && (
+                    <button type="button" onClick={() => ws.runIntent(a.intent as string)} className="shrink-0 rounded-md bg-sky-600/20 px-2 py-0.5 text-xs font-semibold text-sky-300 hover:bg-sky-600/30">
+                      Act
+                    </button>
+                  )}
+                  {a.page && onOpenTab && (
+                    <button type="button" onClick={() => onOpenTab(a.page as string)} className="shrink-0 rounded-md border border-slate-700 px-2 py-0.5 text-xs text-slate-300 hover:border-sky-500">
+                      Open
+                    </button>
+                  )}
+                </div>
+                <div className="mt-2 flex flex-wrap gap-1.5 pl-4">
+                  {a.records.map((r, i) => (
+                    <button key={`${r.id}-${i}`} type="button" onClick={() => open(a.entity_type, r.id, a.page)} className="max-w-full truncate rounded-md border border-slate-700 px-2 py-0.5 text-[11px] text-slate-300 hover:border-sky-500">
+                      {r.label}
+                      {r.age_days !== null && <span className="text-slate-500"> · {Math.round(r.age_days)}d</span>}
+                    </button>
+                  ))}
+                  {a.count > a.records.length && <span className="py-0.5 text-[11px] text-slate-500">+ {a.count - a.records.length}</span>}
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+        {lists[0] && (
+          <Card title={lists[0].title} sub={lists[0].sub}>
+            <BarList c={lists[0]} />
+          </Card>
+        )}
+      </div>
+
+      {trends.map((c) => (
+        <Card key={c.title} title={c.title} sub={c.sub}>
+          <TrendChart c={c} />
+        </Card>
+      ))}
+
+      {lists.length > 1 && (
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {lists.slice(1).map((c) => (
+            <Card key={c.title} title={c.title} sub={c.sub}>
+              <BarList c={c} />
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {d.table && (
+        <Card
+          title={d.table.title}
+          sub={d.table.sub}
+          action={
+            d.table.page && onOpenTab ? (
+              <button type="button" onClick={() => onOpenTab(d.table?.page as string)} className="text-xs text-sky-400 hover:text-sky-300">
+                Open page →
+              </button>
+            ) : undefined
+          }
+        >
+          {d.table.rows.length === 0 ? (
+            <p className="text-xs text-slate-500">{d.table.empty}</p>
+          ) : (
+            <div className="-mx-1 overflow-x-auto">
+              <table className="w-full min-w-[480px] text-left text-xs">
+                <thead>
+                  <tr className="text-[11px] uppercase tracking-wider text-slate-500">
+                    {d.table.columns.map((c) => (
+                      <th key={c} className="px-1 pb-2 font-semibold">
+                        {c}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800">
+                  {d.table.rows.map((r, i) => (
+                    <tr key={i} onClick={() => open(r.entity_type, r.id)} className={r.entity_type && r.id ? "cursor-pointer hover:bg-slate-800/40" : ""}>
+                      {r.cells.map((cell, j) => (
+                        <td key={j} className={`px-1 py-2 ${j === 0 ? "font-medium text-slate-200" : "text-slate-400"}`}>
+                          {typeof cell === "number" && d.table?.money_columns?.includes(j) ? money(cell) : String(cell)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+      )}
+    </div>
+  );
+}
+
+const DASH_KEY = "brt360.dashboard.kind";
+
+/** The Dashboard page: the one for the user's desk (Sales, Customer service, Field & delivery, Finance, IT & platform),
+ * picked from their role - with a switch to the others they may open. */
+export default function DashboardPage({ onOpenTab }: { onOpenTab?: (page: string) => void }) {
+  const [home, setHome] = useState<HomeDashboards | null>(null);
+  const [kind, setKind] = useState<string | null>(null);
+  const [days, setDays] = useState(30);
+  const [error, setError] = useState("");
+  // the last one picked is remembered per user - never another user's choice on a shared browser
+  const keyFor = (h: HomeDashboards) => `${DASH_KEY}.${h.user_id}`;
+  useEffect(() => {
+    homeDashboards()
+      .then((h) => {
+        setHome(h);
+        let saved: string | null = null;
+        try {
+          saved = localStorage.getItem(keyFor(h));
+        } catch {
+          /* private window */
+        }
+        setKind(saved && h.available.some((a) => a.key === saved) ? saved : h.default);
+      })
+      .catch((e) => setError(e instanceof Error ? e.message : "Could not load your dashboard."));
+  }, []);
+  const choose = (k: string) => {
+    setKind(k);
+    try {
+      if (home) localStorage.setItem(keyFor(home), k);
+    } catch {
+      /* private window - the role's one next time */
+    }
+  };
+  if (error) return <p className="page text-sm text-red-400">{error}</p>;
+  const current = home?.available.find((a) => a.key === kind);
+  return (
+    <div className="page space-y-6">
+      <div className="flex flex-wrap items-end gap-3">
+        <div className="min-w-0 flex-1">
+          <h1 className="text-2xl font-bold text-slate-100">{current && current.key !== "sales" ? `${current.label} dashboard` : "Dashboard"}</h1>
+          <p className="mt-1 text-xs text-slate-400 sm:text-sm">
+            {current?.description}
+            {home && kind === home.default && <span className="text-slate-500"> · your home dashboard ({home.why})</span>}
+          </p>
+        </div>
+        <div className="flex rounded-lg border border-slate-700 bg-slate-900/60 p-0.5">
+          {[7, 30, 90].map((n) => (
+            <button key={n} type="button" onClick={() => setDays(n)} className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${days === n ? "bg-sky-600 text-white" : "text-slate-400 hover:text-slate-200"}`}>
+              {n}d
+            </button>
+          ))}
+        </div>
+      </div>
+      {home && home.available.length > 1 && (
+        <div className="-mt-2 flex gap-1 overflow-x-auto border-b border-slate-800" role="tablist">
+          {home.available.map((a) => (
+            <button
+              key={a.key}
+              type="button"
+              role="tab"
+              aria-selected={a.key === kind}
+              title={a.description}
+              onClick={() => choose(a.key)}
+              className={`shrink-0 border-b-2 px-3 py-2 text-xs font-semibold transition ${a.key === kind ? "border-sky-500 text-sky-300" : "border-transparent text-slate-400 hover:text-slate-200"}`}
+            >
+              {a.label}
+              {a.key === home.default && <span className="ml-1 text-slate-500">🏠</span>}
+            </button>
+          ))}
+        </div>
+      )}
+      {kind === null ? <Loading /> : kind === "sales" ? <SalesDashboard days={days} /> : <DeskDashboard kind={kind} days={days} onOpenTab={onOpenTab} />}
     </div>
   );
 }

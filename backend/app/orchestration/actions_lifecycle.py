@@ -58,11 +58,11 @@ def build_int29_steps(db: Session, tenant_id: int, execution_id: int, entities: 
 
 
 def build_int30_steps(db: Session, tenant_id: int, execution_id: int, entities: dict[str, Any]) -> list[SagaStep]:
-    """INT-30 - Create a new revision of this quote."""
+    """INT-30 - Revise this quote: its next version under the same quote number, with every change asked for
+    (product, options, quantity, discount, term, site) - then Presales for a technical change, approval and the
+    revised proposal (crm_core/deal_revision.py)."""
 
     quote_id = entities["quote_id"]
-    new_discount_pct = entities.get("requested_discount_pct")
-    new_quantity = entities.get("quantity")
     state: dict[str, Any] = {}
 
     def step1() -> dict[str, Any]:
@@ -74,85 +74,22 @@ def build_int30_steps(db: Session, tenant_id: int, execution_id: int, entities: 
         definition = lifecycle_service.state_def(model, current)
         if definition.is_terminal:
             raise ValueError(f"Quote {quote.id} is {current} - a closed quote cannot be revised")
-        if definition.editable:
-            raise ValueError(
-                f"Quote {quote.id} is still editable (state '{current}') - revise it in place (INT-19) or update it (INT-29)"
-            )
         over = lifecycle_service.taken_over(db, tenant_id, "quote", quote)
         if over is not None:
-            raise ValueError(f"Quote {quote.id} can't be revised any more - {over[0]}; change the order instead")
+            raise ValueError(f"Quote {quote.id} can't be revised any more - {over[0]}; change the order instead (Change an order in flight)")
         state["quote"] = quote
         return {"quote_id": quote.id, "state": current}
 
     def step2() -> dict[str, Any]:
-        old: Quote = state["quote"]
-        discount = float(new_discount_pct) if new_discount_pct is not None else old.requested_discount_pct
-        new = Quote(
-            tenant_id=tenant_id,
-            opportunity_id=old.opportunity_id,
-            status=QuoteStatus.draft,
-            total_price=old.total_price,
-            requested_discount_pct=discount,
-            discount_justification=old.discount_justification,
-            revision_number=old.revision_number + 1,
-            revision_of_quote_id=old.id,
-        )
-        db.add(new)
-        db.flush()
-        from app.models.product_config import QuoteItemConfig, QuoteTerms
+        from app import capabilities
 
-        for item in old.items:
-            quantity = int(new_quantity) if new_quantity is not None and len(old.items) == 1 else item.quantity
-            new_item = QuoteItem(quote_id=new.id, product_offering_id=item.product_offering_id, quantity=quantity, unit_price=item.unit_price)
-            db.add(new_item)
-            db.flush()
-            # The product's configuration and the quote's own pricelist carry over.
-            old_config = db.query(QuoteItemConfig).filter(QuoteItemConfig.quote_item_id == item.id).first()
-            if old_config is not None:
-                db.add(QuoteItemConfig(quote_item_id=new_item.id, pricing_attributes_json=old_config.pricing_attributes_json,
-                                       technical_attributes_json=old_config.technical_attributes_json,
-                                       price_breakdown_json=old_config.price_breakdown_json))
-            from app.crm_core import instance_service
-            from app.models.catalog import ProductOffering
+        actor = int(entities["_actor_user_id"]) if entities.get("_actor_user_id") else None
+        out = capabilities.service("revision.revise_quote")(db, tenant_id, state["quote"], {k: v for k, v in entities.items() if not str(k).startswith("_")}, actor)
+        event_bus.publish(db, execution_id, "quote.revised_new_version", {"quote_id": out["quote_id"], "new_quote_id": out["new_quote_id"],
+                                                                          "revision": out["revision"]})
+        return out
 
-            offering = db.get(ProductOffering, item.product_offering_id)
-            old_instance = instance_service.get(db, tenant_id, "quote", old.id, offering.name) if offering else None
-            if old_instance is not None:
-                instance_service.take(db, tenant_id, "quote", new.id, offering.name, old_instance, new_item.id)
-        old_terms = db.query(QuoteTerms).filter(QuoteTerms.quote_id == old.id).first()
-        if old_terms is not None:
-            db.add(QuoteTerms(quote_id=new.id, price_list_id=old_terms.price_list_id))
-        db.flush()
-        db.refresh(new)
-        if new_discount_pct is not None or new_quantity is not None:
-            subtotal = sum(i.unit_price * i.quantity for i in new.items)
-            new.total_price = round(subtotal * (1 - discount / 100), 2)
-        else:  # priced as before - a negotiated price comes along
-            from app.crm_core import quote_override_service
-
-            quote_override_service.carry_over(db, old, new)
-        for key, value in custom_field_service.get_values(db, tenant_id, "quote", old.id).items():
-            defn = custom_field_service.definition_by_key(db, tenant_id, "quote", key)
-            if defn is not None and value is not None:
-                custom_field_service.set_value(db, tenant_id, "quote", new.id, defn, value)
-        old.status = QuoteStatus.superseded
-        old_meta = lifecycle_service.get_meta(db, tenant_id, "quote", old.id)
-        if old_meta.owner_user_id or old_meta.owner_position_id:
-            lifecycle_service.assign(
-                db, tenant_id, "quote", new.id, old_meta.owner_user_id, old_meta.owner_position_id,
-                f"Inherited from quote {old.id} (revision)", "revision",
-            )
-        db.flush()
-        event_bus.publish(db, execution_id, "quote.revised_new_version", {"quote_id": old.id, "new_quote_id": new.id})
-        return {
-            "quote_id": old.id,
-            "new_quote_id": new.id,
-            "revision_number": new.revision_number,
-            "total_price": new.total_price,
-            "status": new.status.value,
-        }
-
-    return [SagaStep("check_quote_locked", step1), SagaStep("create_revision", step2)]
+    return [SagaStep("check_quote_revisable", step1), SagaStep("create_revision", step2)]
 
 
 def build_int31_steps(db: Session, tenant_id: int, execution_id: int, entities: dict[str, Any]) -> list[SagaStep]:
@@ -245,6 +182,16 @@ def build_int32_steps(db: Session, tenant_id: int, execution_id: int, entities: 
             "manual",
             include_related=include,
         )
+        if state["user"] is not None:
+            # the new owner is now the deal's Account Manager - the process hands it back to them, not the
+            # previous one, after Presales (CRM-BUG-010)
+            from app.crm_core import process_service
+
+            opp = state["obj"] if state["entity_type"] == "opportunity" else \
+                getattr(state["obj"], "opportunity", None) if state["entity_type"] == "lead" and include else None
+            if opp is not None:
+                process_service.opportunity_config(opp, create=True).account_manager_user_id = state["user"].id
+                db.flush()
         event_bus.publish(db, execution_id, f"{state['entity_type']}.assigned", outcome)
         return outcome
 

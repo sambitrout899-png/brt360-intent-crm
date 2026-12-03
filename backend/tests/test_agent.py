@@ -80,6 +80,52 @@ def test_a_made_up_id_never_beats_the_record_an_earlier_step_creates(client):
     assert out["steps"][2]["entities_used"]["lead_id"] != 12345
 
 
+def _ai_plan(client, monkeypatch, steps, goal="goal"):
+    """agent.plan() with the AI model's draft fixed to `steps`."""
+    from app.models.auth import User, UserRole
+    from app.orchestration import agent
+
+    monkeypatch.setattr(agent, "_llm_plan", lambda *a, **k: [dict(s, entities=dict(s.get("entities") or {})) for s in steps])
+    with client.TestSessionLocal() as db:
+        user = db.query(User).filter(User.role == UserRole.admin).first()
+        return agent.plan(db, user.tenant_id, user, goal, prefer_ai=True)
+
+
+def test_a_new_prospect_feeds_the_lead_steps_after_it(client, monkeypatch):
+    """Prospect, then "add a product to a lead" wired to a lead the prospect step never makes ("$1.lead_id"):
+    the step becomes Generate a lead for that prospect, with the product - nothing to ask but what wasn't said."""
+    plan = _ai_plan(client, monkeypatch, [
+        {"text": "Add a B2B prospect Khem Bahadur", "intent_type": "INT-15", "entities": {"name": "Khem Bahadur", "segment": "B2B"}},
+        {"text": "add Fibre Home 100 Mbps to the lead", "intent_type": "INT-16",
+         "entities": {"lead_id": "$1.lead_id", "offering_name": "Fibre Home 100 Mbps"}},
+    ])
+    assert [s["intent_type"] for s in plan["steps"]] == ["INT-15", "INT-46"], plan["steps"]
+    lead = plan["steps"][1]
+    assert lead["entities"] == {"products": ["Fibre Home 100 Mbps"]}
+    assert {"field": "party_id", "from_step": 1} in lead["needs"]
+
+    # the same, wired to the prospect's party number as if it were a lead ("$1.party_id") - a lead field never takes it
+    plan = _ai_plan(client, monkeypatch, [
+        {"text": "Add a B2C prospect Asha Rao", "intent_type": "INT-15", "entities": {"name": "Asha Rao", "segment": "B2C"}},
+        {"text": "add IPTV Plus to the lead", "intent_type": "INT-16", "entities": {"lead_id": "$1.party_id", "offering_name": "IPTV Plus"}},
+    ])
+    assert [s["intent_type"] for s in plan["steps"]] == ["INT-15", "INT-46"], plan["steps"]
+    assert plan["steps"][1]["entities"] == {"products": ["IPTV Plus"]}
+    # a step's form, filled from an earlier step, isn't checked against the database before that step has run
+    form = client.post("/api/intents/prepare", json={"intent_type": "INT-16", "entities": {"lead_id": "$1.lead_id", "offering_name": "IPTV Plus"}}).json()
+    assert not [b for b in form.get("blockers", []) if "pre-check" in b["message"] or "could not be found" in b["message"]], form.get("blockers")
+
+    # a lead step with no lead made yet gets one generated before it; references follow their steps
+    plan = _ai_plan(client, monkeypatch, [
+        {"text": "Add prospect Zeta", "intent_type": "INT-15", "entities": {"name": "Zeta"}},
+        {"text": "approve the lead", "intent_type": "INT-17", "entities": {"decision": "approve"}},
+        {"text": "quote it", "intent_type": "INT-05", "entities": {"opportunity_id": "$2.opportunity_id", "offering_name": "Fiber 500 Bundle"}},
+    ])
+    assert [s["intent_type"] for s in plan["steps"]] == ["INT-15", "INT-46", "INT-17", "INT-05"], plan["steps"]
+    assert plan["steps"][3]["entities"].get("opportunity_id") == "$3.opportunity_id"
+    assert {"field": "lead_id", "from_step": 2} in plan["steps"][2]["needs"]
+
+
 def test_the_plan_drops_made_up_ids_and_orders_steps_by_what_they_need(client, monkeypatch):
     from app.intent_engine import classifier
 
